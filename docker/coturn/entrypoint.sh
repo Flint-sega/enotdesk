@@ -47,11 +47,14 @@ static-auth-secret=$TURN_SECRET
 realm=$REALM
 min-port=49160
 max-port=49999
-no-tls
-no-dtls
 no-multicast-peers
 no-cli
 EOF
+# no-tls/no-dtls — только когда TLS_PORT пуст: безусловная запись выше не давала
+# включиться TLS даже с сертификатами (выключатель перекрывал tls-listening-port)
+if [ -z "$TLS_PORT" ]; then
+  printf 'no-tls\nno-dtls\n' >> /run/turnserver.conf
+fi
 if [ -n "$TLS_PORT" ]; then
   printf 'tls-listening-port=%s\ncert=%s\npkey=%s\n' "$TLS_PORT" "$TLS_CERT" "$TLS_KEY" >> /run/turnserver.conf
 fi

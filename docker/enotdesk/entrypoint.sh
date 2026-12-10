@@ -53,9 +53,11 @@ if [ -n "${DOMAIN:-}" ]; then
       '
     )"
   fi
-  if [ -n "${TURN_TLS_PORT:-}" ]; then
-    ENOT_TURN_TLS_HOST="${TURN_TLS_HOST:-$DOMAIN}"
-    ENOT_TURN_TLS_PORT="$TURN_TLS_PORT"
+  # Гейт по ENOT_TURN_TLS_PORT: compose передаёт в этот контейнер только ENOT_*
+  # (${TURN_TLS_*:-}); сырые переменные из .env приходят лишь coturn — гейт по
+  # сырой был мёртв, и HOST без автоподстановки ронял сервер (fail-fast app.mjs).
+  if [ -n "${ENOT_TURN_TLS_PORT:-}" ]; then
+    ENOT_TURN_TLS_HOST="${ENOT_TURN_TLS_HOST:-$DOMAIN}"
   fi
 elif [ -n "${ENOT_TURN_SECRET:-}" ]; then
   # Волна A (100%): без домена TURN тоже отдаём — по публичному IP из
@@ -81,9 +83,9 @@ elif [ -n "${ENOT_TURN_SECRET:-}" ]; then
         '
       )"
     fi
-    if [ -n "${TURN_TLS_PORT:-}" ]; then
-      ENOT_TURN_TLS_HOST="${TURN_TLS_HOST:-$TURN_HOST}"
-      ENOT_TURN_TLS_PORT="$TURN_TLS_PORT"
+    # Тот же гейт по ENOT_TURN_TLS_PORT (см. ветку DOMAIN выше)
+    if [ -n "${ENOT_TURN_TLS_PORT:-}" ]; then
+      ENOT_TURN_TLS_HOST="${ENOT_TURN_TLS_HOST:-$TURN_HOST}"
     fi
   else
     echo "ENOTDESK: ни DOMAIN, ни адрес в ENOT_PUBLIC_URL не заданы — TURN клиенту не отдан (нужен публичный адрес); coturn запущен, но простаивает." >&2

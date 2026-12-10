@@ -36,6 +36,28 @@ test('install-server.sh и docker: диапазон ретрансляции 491
   assert.match(entry, /^max-port=49999$/m, 'docker-coturn — тот же диапазон');
 });
 
+test('docker coturn entrypoint: no-tls/no-dtls пишутся только при пустом TURN_TLS_PORT (иначе TLS не включается даже с сертификатами)', () => {
+  const entry = readFileSync(path.join(import.meta.dirname, '..', '..', 'docker', 'coturn', 'entrypoint.sh'), 'utf8');
+  const heredoc = entry.slice(entry.indexOf('cat > /run/turnserver.conf <<EOF'), entry.indexOf('\nEOF\n'));
+  assert.ok(!/\bno-(tls|dtls)\b/.test(heredoc), 'выключатели не в безусловном heredoc');
+  assert.match(
+    entry,
+    /if \[ -z "\$TLS_PORT" \]; then\n {2}printf 'no-tls\\nno-dtls\\n' >> \/run\/turnserver\.conf/,
+    'выключатели — под условием пустого TLS_PORT',
+  );
+});
+
+test('docker enotdesk entrypoint: гейты TLS-подстановки по ENOT_TURN_TLS_PORT, HOST дефолтится из DOMAIN/TURN_HOST', () => {
+  const entry = readFileSync(path.join(import.meta.dirname, '..', '..', 'docker', 'enotdesk', 'entrypoint.sh'), 'utf8');
+  // Сырой TURN_TLS_PORT в контейнер enotdesk не передаётся (compose отдаёт только
+  // ENOT_*): гейт по нему мёртв — HOST не подставлялся, сервер падал на fail-fast
+  assert.doesNotMatch(entry, /(?<!ENOT_)TURN_TLS_PORT/, 'в enotdesk-контейнере сырого TURN_TLS_PORT нет');
+  const gates = [...entry.matchAll(/if \[ -n "\$\{ENOT_TURN_TLS_PORT:-\}" \]; then/g)];
+  assert.equal(gates.length, 2, 'оба гейта (ветка DOMAIN и ветка без него) — по ENOT_TURN_TLS_PORT');
+  assert.match(entry, /ENOT_TURN_TLS_HOST="\$\{ENOT_TURN_TLS_HOST:-\$DOMAIN\}"/, 'ветка DOMAIN: HOST из DOMAIN');
+  assert.match(entry, /ENOT_TURN_TLS_HOST="\$\{ENOT_TURN_TLS_HOST:-\$TURN_HOST\}"/, 'ветка без DOMAIN: HOST из TURN_HOST');
+});
+
 test('install-server.sh: конфиг coturn создаётся 0600 до записи секрета (ревью 1.13, 24.10)', () => {
   const at = script.indexOf('install -m 0600 /dev/null "$TURN_CONF"');
   assert.ok(at > 0, 'нужен install -m 0600 до записи');

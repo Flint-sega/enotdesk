@@ -290,6 +290,9 @@ async function turnUrlVariants(url) {
   try {
     const m = /^(turns?):([^:/?]+)(:\d+)?(\?.*)?$/.exec(url);
     if (!m) return [url];
+    // turns: клиент проверяет сертификат по имени хоста: turns:IP ломает SNI,
+    // а IP-литерал turns: и так скрыт от клиента — вариант только для голого turn:
+    if (m[1] === 'turns') return [url];
     const host = m[2];
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return [url]; // уже IP-литерал
     const cached = turnIpCache.get(host);

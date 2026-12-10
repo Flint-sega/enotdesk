@@ -215,6 +215,18 @@ test('rtc-config: резолвящийся hostname получает IP-вари
   await inst.close();
 });
 
+test('rtc-config: turns: URL не получает IP-вариант (сертификат проверяется по имени хоста, turns:IP ломает SNI)', async (t) => {
+  const dbPath = tmpDb(t);
+  const { inst, base } = await startServer(t, { dbPath, turnUrls: 'turns:localhost:443?transport=tcp', turnUsername: 'enot', turnPassword: 'secret-кред' });
+  const reg = await api(base, 'POST', '/sessions');
+  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  assert.equal(cfg.status, 200);
+  // localhost резолвится в 127.0.0.1 — для голого turn: вариант бы добавился,
+  // но turns: клиент проверяет по имени хоста: второго адреса быть не должно
+  assert.deepEqual(cfg.json.iceServers[0].urls, ['turns:localhost:443?transport=tcp']);
+  await inst.close();
+});
+
 // Изоляция реального dist/ проекта: собранный pack:mac артефакт не должен ни ломать
 // тест (дистрибутив не пуст), ни удаляться тестом. Спрятать → прогнать → вернуть.
 function isolateDist(t) {
