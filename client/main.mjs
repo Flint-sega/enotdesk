@@ -16,7 +16,7 @@ import { createInputGate } from './lib/protocol.mjs';
 import { createNativeInput, loadPlatformAdapter } from './lib/native-input.mjs';
 import { createInputPipeline } from './lib/input-pipeline.mjs';
 import { createInputArbiter } from './lib/input-arbiter.mjs';
-import { INPUT_KEYS } from './lib/protocol.mjs';
+import { INPUT_KEYS, GUEST_INVITE_RE } from './lib/protocol.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
 import { resolveServerUrl, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
 import { safeCode, resolveInstallSource, buildInstallScript, installWorkRoot, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
@@ -1461,7 +1461,7 @@ function registerIpc() {
       if (api !== currentApi || currentApi.hostSessionId !== payload?.sessionId) return { status: 409 };
       const { invite, expiresAt } = result.body;
       const urls = operatorWindowUrls(settings.serverUrl);
-      if (!urls || typeof invite !== 'string' || !/^\d{9}\.[A-Za-z0-9_-]{43}$/.test(invite)) {
+      if (!urls || typeof invite !== 'string' || !GUEST_INVITE_RE.test(invite)) {
         throw new Error('Invalid guest invitation');
       }
       clipboard.writeText(`${urls.operator}#guest=${encodeURIComponent(invite)}`);

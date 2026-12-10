@@ -7,7 +7,7 @@
 import { $, text, show, hide, setBusy, applyI18n, roleName } from '../client/renderer/dom.js';
 import { state, endReasonText } from '../client/renderer/state.js';
 import { t, setLocale, getLocale } from '../client/lib/i18n.mjs';
-import { INPUT_KEYS, validateOutgoingSignal } from '../client/lib/protocol.mjs';
+import { INPUT_KEYS, validateOutgoingSignal, GUEST_INVITE_RE } from '../client/lib/protocol.mjs';
 import { parseChatMessage, chatMessage } from '../client/lib/chat.mjs';
 import { parseClipMessage, clipMessage } from '../client/lib/clipboard-sync.mjs';
 import {
@@ -42,14 +42,14 @@ const guestOnly = document.body.dataset.guestOnly === '1';
 
 function parseGuestInvite(input) {
   let code = input.trim();
-  if (!/^\d{9}\.[A-Za-z0-9_-]{43}$/.test(code)) {
+  if (!GUEST_INVITE_RE.test(code)) {
     try {
       const url = new URL(code);
       if (url.origin !== location.origin || url.pathname !== '/operator') return null;
       code = new URLSearchParams(url.hash.slice(1)).get('guest') ?? '';
     } catch { return null; }
   }
-  return /^\d{9}\.[A-Za-z0-9_-]{43}$/.test(code) ? code : null;
+  return GUEST_INVITE_RE.test(code) ? code : null;
 }
 
 function readRoleCookie() {

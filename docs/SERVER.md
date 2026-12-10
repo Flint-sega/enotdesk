@@ -154,6 +154,8 @@ chmod 0600 /etc/enotdesk/enotdesk.env
 
 `ENOT_PUBLIC_URL` подставляется в ссылки на страницах `/invite` и `/downloads`. TURN обычно настраивает установщик (раздел 9); если TURN внешний, допишите `ENOT_TURN_URLS`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD` (имена — в `.env.example`) и перезапустите сервис.
 
+Отдельный гостевой режим без аккаунтов включается `ENOT_GUEST_ONLY=1` (см. `.env.example`): наружу остаются только страницы и API гостевой помощи, всё прочее — логин, машины, релей, `/downloads` — отвечает 404.
+
 Сборки для `/downloads` лежат в каталоге `ENOT_DIST_DIR` (установщик по умолчанию задаёт `/var/lib/enotdesk/dist` и сохраняет это значение при обновлениях; при ручном запуске `<рабочий каталог>/dist`) — загрузите их, например: `scp dist/EnotDesk-* root@<server>:/var/lib/enotdesk/dist/`. Страница и API показывают только реально загруженные файлы из allowlist (`EnotDesk*.exe`, `EnotDesk*.zip`, `EnotDesk*.dmg`, `EnotDesk*.AppImage`); отсутствующие платформы отмечаются как «сборка ещё не готова».
 
 ### 2.6. systemd

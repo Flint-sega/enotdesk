@@ -2,6 +2,15 @@
 // Публичный шов: валидация ограниченного JSON-протокола (interfaces.md, frozen).
 // main-процесс — авторитетная проверка; используется и в тестах без Electron.
 
+// Гостевое приглашение «<9-значный id сеанса>.<43 символа base64url>»: сервер
+// выдаёт его в /sessions/:id/guest-invite, клиент копирует ссылку, веб-оператор
+// разбирает из поля. Формат один для сервера, клиента и веб-оператора; из того
+// же тела собран WS-токен гранта «g.<id>.<secret>». У обоих match[1] — id сеанса.
+const GUEST_ID = '\\d{9}';
+const GUEST_SECRET = '[A-Za-z0-9_-]{43}';
+export const GUEST_INVITE_RE = new RegExp(`^(${GUEST_ID})\\.${GUEST_SECRET}$`);
+export const GUEST_GRANT_TOKEN_RE = new RegExp(`^g\\.(${GUEST_ID})\\.${GUEST_SECRET}$`);
+
 // Единственный источник истины по допустимым клавишам: его читает main
 // (валидация и выдача рендереру через permissions()), рендерер не дублирует.
 export const INPUT_KEYS = new Set([

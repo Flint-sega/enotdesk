@@ -35,6 +35,8 @@ services:
       DOMAIN: ${DOMAIN:-}
       ENOT_PUBLIC_URL: ${ENOT_PUBLIC_URL:-}
       ENOT_GUEST_HELP: ${ENOT_GUEST_HELP:-0}
+      # Только гостевой режим (ENOT_GUEST_ONLY=1): наружу лишь гостевая помощь, остальное 404 — см. .env.example
+      # ENOT_GUEST_ONLY: ${ENOT_GUEST_ONLY:-0}
       ENOT_TURN_URLS: ${ENOT_TURN_URLS:-}
       ENOT_TURN_USERNAME: ${TURN_USERNAME:-}
       ENOT_TURN_PASSWORD: ${TURN_PASSWORD:-}

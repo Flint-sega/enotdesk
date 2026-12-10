@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, startServer, wsAuth, wsConnect } from './util.mjs';
+import { api, adminLogin, startServer, wsAuth, wsConnect } from './util.mjs';
 
 async function startHelp(base) {
   const created = await api(base, 'POST', '/sessions', { body: {} });
@@ -68,7 +68,7 @@ test('the standalone pilot exposes only guest help and issues TURN credentials a
   const { base, port } = await startServer(t, {
     guestOnly: true,
     turnUrls: 'turn:203.0.113.1:13478?transport=tcp',
-    turnSecret: 'test-only-turn-secret-for-guest-pilot',
+    turnSecret: 'test-only-turn-secret',
   });
   const health = await api(base, 'GET', '/health');
   assert.equal(health.json.guestOnly, true);
@@ -156,4 +156,68 @@ test('replacing an invitation invalidates the old link and the new one expires',
   assert.equal((await redeem(first.json.invite)).status, 404);
   now += 5 * 60 * 1000 + 1;
   assert.equal((await redeem(second.json.invite)).status, 404);
+});
+
+test('guest claim is rate limited per IP: 12 attempts, then 429', async (t) => {
+  const { base } = await startServer(t, { guestHelp: true, leaseMs: 15_000 });
+  // Формат приглашения верный, а самого приглашения нет: лимитер стоит ДО
+  // проверки, значит 12 попыток дают 404, тринадцатая — 429.
+  const absent = { invite: `123456789.${'a'.repeat(43)}` };
+  const attempt = () => api(base, 'POST', '/guest/claim', { body: absent });
+  const attempts = await Promise.all(Array.from({ length: 12 }, attempt));
+  assert.deepEqual(attempts.map((r) => r.status), Array(12).fill(404));
+  const limited = await attempt();
+  assert.equal(limited.status, 429);
+  assert.equal(limited.json.error.code, 'rate_limited');
+});
+
+test('the host decision before the guest signaling is 409 guest_connecting', async (t) => {
+  const { base, port } = await startServer(t, { guestHelp: true, leaseMs: 15_000 });
+  const { sessionId, hostToken } = await startHelp(base);
+  const invitation = await api(base, 'POST', `/sessions/${sessionId}/guest-invite`, { token: hostToken });
+  assert.equal(invitation.status, 201);
+  const claim = await api(base, 'POST', '/guest/claim', { body: { invite: invitation.json.invite } });
+  assert.equal(claim.status, 201);
+  const { claimId, token } = claim.json;
+  // Гость ещё не в /signal: allow хоста не одобряет сеанс втихую, а честно 409.
+  const early = await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: hostToken, body: { claimId, allow: true } });
+  assert.equal(early.status, 409);
+  assert.equal(early.json.error.code, 'guest_connecting');
+  const guest = wsConnect(port);
+  const ready = await wsAuth(guest, { type: 'auth', role: 'operator', sessionId, claimId, token });
+  assert.equal(ready.state, 'pending-consent', 'ранний allow не одобрил сеанс');
+  // После WS-attach гостя то же решение проходит — 409 был именно про attach.
+  const late = await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: hostToken, body: { claimId, allow: true } });
+  assert.equal(late.status, 200);
+  await guest.wait((m) => m.type === 'approved');
+});
+
+test('a live guest grant blocks regular operator claims', async (t) => {
+  const { base, dbPath } = await startServer(t, { guestHelp: true, leaseMs: 15_000 });
+  const { sessionId, hostToken, password } = await startHelp(base);
+  const invitation = await api(base, 'POST', `/sessions/${sessionId}/guest-invite`, { token: hostToken });
+  assert.equal(invitation.status, 201);
+  const claim = await api(base, 'POST', '/guest/claim', { body: { invite: invitation.json.invite } });
+  assert.equal(claim.status, 201);
+  // ID+пароль сеанса верные, но грант гостя жив: обычный оператор не пролезает
+  // мимо единственного одобренного зрителя (даже с анонсом pending-consent).
+  const admin = await adminLogin(dbPath, base);
+  const blocked = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal(blocked.status, 400);
+  assert.equal(blocked.json.error.code, 'bad_request');
+});
+
+test('an expired or malformed guest invitation is 404 guest_invite_unavailable', async (t) => {
+  let now = Date.now();
+  const { base } = await startServer(t, { guestHelp: true, leaseMs: 15_000, nowMs: () => now });
+  const { sessionId, hostToken } = await startHelp(base);
+  const invitation = await api(base, 'POST', `/sessions/${sessionId}/guest-invite`, { token: hostToken });
+  assert.equal(invitation.status, 201);
+  now += 5 * 60 * 1000 + 1; // за TTL приглашения (5 минут)
+  const expired = await api(base, 'POST', '/guest/claim', { body: { invite: invitation.json.invite } });
+  assert.equal(expired.status, 404);
+  assert.equal(expired.json.error.code, 'guest_invite_unavailable');
+  const malformed = await api(base, 'POST', '/guest/claim', { body: { invite: 'это не приглашение' } });
+  assert.equal(malformed.status, 404);
+  assert.equal(malformed.json.error.code, 'guest_invite_unavailable');
 });

@@ -36,10 +36,6 @@ async function showOperatorWindowState(st) {
   else if (st.state === 'closed') text($('op-window-status'), t('opwin.closed'));
   else if (st.state === 'error') {
     const server = (await enot.getSettings().catch(() => null))?.serverUrl ?? '';
-    if (st.reason === 'pilot-server-required') {
-      text($('op-window-error'), t('pilot.serverRequired'));
-      return;
-    }
     text($('op-window-error'), st.reason === 'server-outdated'
       ? t('opwin.outdated', { server, version: st.version ?? '?' })
       : t('opwin.unreachable', { server }));
@@ -181,12 +177,6 @@ enot.onSignal(async (msg) => {
   const s = await enot.getSettings();
   initLocale(s.locale); // сохранённый выбор, иначе системная локаль, фолбэк en
   document.documentElement.lang = getLocale();
-  if (s.guestPilot) {
-    document.body.classList.add('guest-pilot');
-    for (const el of document.querySelectorAll('[data-pilot-i18n]')) el.dataset.i18n = el.dataset.pilotI18n;
-    $('tab-operator').dataset.i18nAriaLabel = 'pilot.help';
-    $('view-operator').dataset.i18nAriaLabel = 'pilot.help';
-  }
   applyI18n(); // статическая разметка переводится после выбора языка
   if (s.version) { // футер только с фактической версией — без выдуманных чисел
     text($('app-version'), s.version);

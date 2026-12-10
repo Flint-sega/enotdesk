@@ -2,13 +2,6 @@
 // fetch, поэтому CSP рендерера обходится без connect-src file: (SEC-005).
 // Ключи 1:1 с прежним en.json; паритет с ru проверяет контракт-тест.
 export default {
-  "pilot.help": "Help someone",
-  "pilot.step1": "The app will prepare a help session",
-  "pilot.step2": "Send the link to the person helping you",
-  "pilot.wait": "Waiting for a connection. The link expires after five minutes and opens this session only.",
-  "pilot.operatorIntro": "Paste the link from the person you are helping and wait for them to approve the connection.",
-  "pilot.open": "Open connection form",
-  "pilot.serverRequired": "Enter the EnotDesk Guest Pilot server address in settings.",
   "app.tabHelp": "Get help",
   "app.tabOperator": "Operator",
   "app.codename": "Crumb",

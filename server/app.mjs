@@ -13,6 +13,7 @@ import { createMachinesStore, sanitizeInventory } from './machines.mjs';
 import { createWebhooks } from './webhooks.mjs';
 import { page, downloadsHtml, inviteHtml, operatorPage, isInsecurePage } from './pages.mjs';
 import { t, pickLocale } from '../client/lib/i18n.mjs';
+import { GUEST_INVITE_RE, GUEST_GRANT_TOKEN_RE } from '../client/lib/protocol.mjs';
 import {
   hashPassword, verifyPasswordAsync, newToken, sha256,
   sessionPassword, newSessionId, newClaimId,
@@ -367,6 +368,16 @@ function validateContactInput(body) {
 function bearer(req) {
   const [scheme, token] = (req.headers.authorization || '').split(' ');
   return scheme === 'Bearer' ? token || null : null;
+}
+
+// Сравнение hex-хеша приглашения/гранта с sha256 от предъявленного токена —
+// постоянное время, как в релее и WS-токенах (2377). Формат даёт равные длины
+// (64 hex-символа), но length-check с ранним false — страховка от мусора в БД:
+// timingSafeEqual на буферах разной длины бросает исключение.
+function hashEq(storedHex, token) {
+  const expected = Buffer.from(storedHex);
+  const given = Buffer.from(sha256(token));
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
 
 function pilotRoute(method, pathname) {
@@ -833,10 +844,10 @@ export function createServer(opts = {}) {
 
   function guestSession(token, session = null) {
     if (!cfg.guestHelp || typeof token !== 'string') return null;
-    const match = /^g\.(\d{9})\.[A-Za-z0-9_-]{43}$/.exec(token);
+    const match = GUEST_GRANT_TOKEN_RE.exec(token);
     if (!match || (session && session.id !== match[1])) return null;
     const grant = guestGrants.get(match[1]);
-    if (!grant || grant.hash !== sha256(token) || (grant.attachBy !== null && grant.attachBy <= cfg.nowMs())) return null;
+    if (!grant || !hashEq(grant.hash, token) || (grant.attachBy !== null && grant.attachBy <= cfg.nowMs())) return null;
     const s = session ?? db.prepare('SELECT * FROM sessions WHERE id = ?').get(match[1]);
     if (!s || s.machine_id || s.claim_id !== grant.claimId || s.operator_id
       || !['pending-consent', 'approved'].includes(s.state)) return null;
@@ -1536,11 +1547,11 @@ export function createServer(opts = {}) {
       if (!cfg.limits.guestClaim.take(ip(req))) return err(res, 429, 'rate_limited', 'Слишком много попыток подключения');
       const invalid = () => err(res, 404, 'guest_invite_unavailable', 'Приглашение недействительно или истекло');
       const invite = body?.invite;
-      const match = typeof invite === 'string' ? /^(\d{9})\.[A-Za-z0-9_-]{43}$/.exec(invite) : null;
+      const match = typeof invite === 'string' ? GUEST_INVITE_RE.exec(invite) : null;
       if (!match) return invalid();
       const id = match[1];
       const pending = guestInvites.get(id);
-      if (!pending || pending.expiresAt <= cfg.nowMs() || pending.hash !== sha256(invite)) return invalid();
+      if (!pending || pending.expiresAt <= cfg.nowMs() || !hashEq(pending.hash, invite)) return invalid();
       const claimId = newClaimId();
       const now = new Date().toISOString();
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
