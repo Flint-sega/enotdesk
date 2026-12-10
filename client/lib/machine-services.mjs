@@ -7,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import * as fs from 'node:fs';
 import { parseChatMessage } from './chat.mjs';
+import { isPlainFile } from './programdata-acl.mjs';
 import {
   parseFileControl, createFileReceiver, fileAccept, fileReject,
   sanitizeFileName, FILE_MAX,
@@ -94,8 +95,23 @@ export function createMachineServices({
         return;
       }
       const buf = Buffer.from(await blob.arrayBuffer());
+      // Волна F: папка общая (%PUBLIC%\EnotDesk Files — Windows; mkdtemp-папки
+      // «любой пользователь мог заранее» нет, но ссылку подложить может любой).
+      // mkdir и write следуют симлинкам: каталог-ссылка или кандидат-ссылка
+      // уводят запись SYSTEM в чужой файл. Честный отказ, не throw.
+      const dirCheck = plainDir(fsImpl, dir);
+      if (!dirCheck.ok) {
+        log.warn?.(`Служба: папка файлов не безопасна (${dirCheck.reason}) — запись отклонена`);
+        notify('⚠ Не удалось сохранить файл');
+        return;
+      }
       fsImpl.mkdirSync(dir, { recursive: true });
       const target = uniquePath(fsImpl, dir, name);
+      if (!isPlainFile(target, fsImpl)) {
+        log.warn?.(`Служба: в папке файлов ссылка «${path.basename(target)}» — запись отклонена`);
+        notify('⚠ Не удалось сохранить файл');
+        return;
+      }
       fsImpl.writeFileSync(target, buf);
       notify(`📁 Файл сохранён: ${path.basename(target)}`);
     } catch (e) {
@@ -112,6 +128,21 @@ export function createMachineServices({
   }
 
   return { handleChannel, filesDir: dir };
+}
+
+// Листовой каталог: либо не существует (mkdirSync создаст сам), либо настоящий
+// каталог без ссылки; промежуточные компоненты (%PUBLIC%) админ-зона Windows /
+// собственный home агента — проверяется последний компонент.
+function plainDir(fsApi, dir) {
+  try {
+    const st = fsApi.lstatSync(dir);
+    if (st.isSymbolicLink()) return { ok: false, reason: 'symlink-dir' };
+    if (!st.isDirectory()) return { ok: false, reason: 'not-a-directory' };
+    return { ok: true };
+  } catch (e) {
+    if (e?.code === 'ENOENT') return { ok: true };
+    return { ok: false, reason: e?.code ?? 'lstat-failed' };
+  }
 }
 
 function uniquePath(fsImpl, dir, name) {

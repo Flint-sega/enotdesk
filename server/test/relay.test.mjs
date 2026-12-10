@@ -48,6 +48,83 @@ test('relay: upload по hostToken → 201, скачивание по ссылк
   inst.close();
 });
 
+// Волна E (выход 1.0): страница клиента помощи живёт на file:// — относительная
+// ссылка релея там превращалась в file:///api/... и файл был мёртв именно у
+// получателя. С publicUrl сервер обязан отдавать абсолютную ссылку, WS-релей
+// file-link обязан пропускать её counterpart-стороне; без publicUrl —
+// относительная (веб-оператор same-origin и так работает).
+
+test('relay: с publicUrl url абсолютный — скачивание и WS file-link работают', async (t) => {
+  const PUB = 'https://relay.example.com';
+  const dbPath = tmpDb(t);
+  const { inst, base, port } = await startServer(t, { dbPath, publicUrl: PUB });
+  const admin = await adminLogin(dbPath, base);
+  const reg = await api(base, 'POST', '/sessions');
+  const { sessionId, password, hostToken } = reg.json;
+  const host = wsConnect(port);
+  await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
+  const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal(claim.status, 201);
+  const op = wsConnect(port);
+  await wsAuth(op, { type: 'auth', role: 'operator', sessionId, token: admin.token, claimId: claim.json.claimId });
+
+  const payload = Buffer.from('через publicUrl', 'utf8');
+  const res = await fetch(base + '/api/v1/relay', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${hostToken}`,
+      'content-type': 'application/octet-stream',
+      'x-file-name': 'pub.txt',
+    },
+    body: payload,
+  });
+  assert.equal(res.status, 201, 'upload 201');
+  const up = await res.json();
+  // Ожидаемая форма собрана из известного base и ответа сервера, не из кода
+  assert.equal(up.url, `${PUB}/api/v1/relay/${up.id}?token=${up.token}`, 'абсолютная ссылка из publicUrl');
+
+  // файл по пути абсолютной ссылки доступен (домен PUB тестовый и не резолвится,
+  // поэтому функциональную проверку скачивания делаем на локальном origin)
+  const pub = new URL(up.url);
+  const dl = await fetch(`${base}${pub.pathname}${pub.search}`);
+  assert.equal(dl.status, 200, 'скачивание по пути абсолютной ссылки');
+  assert.equal(Buffer.from(await dl.arrayBuffer()).toString('utf8'), payload.toString('utf8'));
+
+  // WS file-link с абсолютной ссылкой проходит релей counterpart-стороне
+  const gotP = op.wait((m) => m.type === 'file-link');
+  host.send(JSON.stringify({ type: 'file-link', name: up.name, size: payload.length, url: up.url }));
+  const got = await gotP;
+  assert.equal(got.url, up.url, 'абсолютная ссылка дошла оператору');
+  assert.equal(got.name, up.name);
+  inst.close();
+});
+
+test('relay: без publicUrl url относительный (регрессия file://-фикса)', async (t) => {
+  const dbPath = tmpDb(t);
+  const { inst, base, port } = await startServer(t, { dbPath });
+  const admin = await adminLogin(dbPath, base);
+  const reg = await api(base, 'POST', '/sessions');
+  const { sessionId, password, hostToken } = reg.json;
+  const host = wsConnect(port);
+  await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
+  await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+
+  const res = await fetch(base + '/api/v1/relay', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${hostToken}`,
+      'content-type': 'application/octet-stream',
+      'x-file-name': 'rel.txt',
+    },
+    body: Buffer.from('относительная ссылка', 'utf8'),
+  });
+  assert.equal(res.status, 201, 'upload 201');
+  const up = await res.json();
+  assert.ok(up.url.startsWith('/api/v1/relay/'), 'относительная ссылка без publicUrl');
+  assert.ok(!up.url.includes('://'), 'ссылка не абсолютная');
+  inst.close();
+});
+
 test('relay: кириллическое имя (encoded) сохраняется корректно', async (t) => {
   const dbPath = tmpDb(t);
   const { inst, base, port } = await startServer(t, { dbPath });

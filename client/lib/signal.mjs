@@ -102,10 +102,18 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
 
     // file-link (v0.4.0): ссылка на файл в резервном релее — сервер релеит её
     // counterpart-стороне; allowlist полей, размер/имя ограничивает сервер.
+    // Ссылка — путь релея ИЛИ абсолютный URL с этим путём: при publicUrl сервер
+    // отдаёт абсолютную (file://-фикс), отправитель возвращает то, что выдал
+    // сервер. Строгую границу (только publicUrl) держит сервер на приёме.
     sendFileLink({ name, size, url }) {
       if (typeof name !== 'string' || !name || name.length > 120) throw new Error('Некорректное имя файла');
       if (!Number.isInteger(size) || size < 1) throw new Error('Некорректный размер файла');
-      if (typeof url !== 'string' || !url.startsWith('/api/v1/relay/') || url.length > 500) throw new Error('Некорректная ссылка');
+      const isRelayUrl = (u) => {
+        if (typeof u !== 'string' || u.length > 500) return false;
+        if (u.startsWith('/api/v1/relay/')) return true;
+        try { return new URL(u).pathname.startsWith('/api/v1/relay/'); } catch { return false; }
+      };
+      if (!isRelayUrl(url)) throw new Error('Некорректная ссылка');
       if (!ws || ws.readyState !== 1) throw new Error('Сигнальное соединение закрыто');
       ws.send(JSON.stringify({ type: 'file-link', name, size, url }));
     },
@@ -145,13 +153,16 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
       }));
     },
 
-    // extra — allowlist-расширение heartbeat (R09): только termActive boolean,
-    // прочие поля не уходят; без аргумента сообщение как раньше.
+    // extra — allowlist-расширение heartbeat: termActive (R09) и защищённый
+    // рабочий стол машины (P2-8: secureDesktop boolean, secureInputs — счётчик
+    // ввода на нём за сеанс); прочие поля не уходят; без аргумента — как раньше.
     heartbeat(extra) {
       if (!ws || ws.readyState !== 1) return;
       const payload = { type: 'heartbeat' };
-      if (extra && typeof extra === 'object' && typeof extra.termActive === 'boolean') {
-        payload.termActive = extra.termActive;
+      if (extra && typeof extra === 'object') {
+        if (typeof extra.termActive === 'boolean') payload.termActive = extra.termActive;
+        if (typeof extra.secureDesktop === 'boolean') payload.secureDesktop = extra.secureDesktop;
+        if (Number.isSafeInteger(extra.secureInputs) && extra.secureInputs >= 0) payload.secureInputs = extra.secureInputs;
       }
       ws.send(JSON.stringify(payload));
     },

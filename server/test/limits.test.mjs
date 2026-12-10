@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer, api, adminLogin, tmpDb, wsConnect } from './util.mjs';
-import { RateLimiter } from '../app.mjs';
+import { RateLimiter, createServer } from '../app.mjs';
 
 async function setup(t) {
   const dbPath = tmpDb(t);
@@ -176,6 +176,31 @@ test('rtc-config: без токена 401; с hostToken и TURN-конфигом
   await inst.close();
 });
 
+test('rtc-config: N-5 добавляет TURN/TLS URL для TCP 443 и сохраняет старые transport-ы', async (t) => {
+  const dbPath = tmpDb(t);
+  const { inst, base } = await startServer(t, {
+    dbPath,
+    publicUrl: 'https://support.example.com',
+    turnUrls: 'stun:support.example.com:3478,turn:support.example.com:3478?transport=tcp',
+    turnTlsPort: 443,
+    turnSecret: 'turn-secret-443',
+  });
+  const reg = await api(base, 'POST', '/sessions');
+  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  assert.equal(cfg.status, 200);
+  const urls = cfg.json.iceServers[0].urls;
+  assert.ok(urls.includes('turns:support.example.com:443?transport=tcp'));
+  assert.ok(urls.includes('turn:support.example.com:3478?transport=tcp'));
+  await inst.close();
+});
+
+test('rtc-config: ошибочный TURN/TLS порт отклоняется при старте, не отдаёт поломанную конфигурацию', () => {
+  assert.throws(
+    () => createServer({ publicUrl: 'https://support.example.com', turnTlsPort: 0 }),
+    /ENOT_TURN_TLS_PORT/,
+  );
+});
+
 test('rtc-config: резолвящийся hostname получает IP-вариант рядом с оригиналом', async (t) => {
   const dbPath = tmpDb(t);
   const { inst, base } = await startServer(t, { dbPath, turnUrls: 'turn:localhost:3478', turnUsername: 'enot', turnPassword: 'secret-кред' });
@@ -187,6 +212,18 @@ test('rtc-config: резолвящийся hostname получает IP-вари
   assert.ok(urls.includes('turn:127.0.0.1:3478'), `IP-вариант добавлен: ${JSON.stringify(urls)}`);
   // кред один на оба адреса (use-auth-secret не зависит от адреса)
   assert.equal(cfg.json.iceServers[0].username, 'enot');
+  await inst.close();
+});
+
+test('rtc-config: turns: URL не получает IP-вариант (сертификат проверяется по имени хоста, turns:IP ломает SNI)', async (t) => {
+  const dbPath = tmpDb(t);
+  const { inst, base } = await startServer(t, { dbPath, turnUrls: 'turns:localhost:443?transport=tcp', turnUsername: 'enot', turnPassword: 'secret-кред' });
+  const reg = await api(base, 'POST', '/sessions');
+  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  assert.equal(cfg.status, 200);
+  // localhost резолвится в 127.0.0.1 — для голого turn: вариант бы добавился,
+  // но turns: клиент проверяет по имени хоста: второго адреса быть не должно
+  assert.deepEqual(cfg.json.iceServers[0].urls, ['turns:localhost:443?transport=tcp']);
   await inst.close();
 });
 

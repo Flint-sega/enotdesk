@@ -136,11 +136,19 @@ enot.onSignal(async (msg) => {
       text($('client-live-note'), '');
       break;
     case 'file-link':
-      // резервный релей: ссылка на файл (TTL 3 суток) — показать получателю
+      // резервный релей: ссылка на файл (TTL 3 суток) — показать получателю.
+      // Страница живёт на file://: относительный /api/... становился
+      // file:///api/... и файл был мёртв — резолвим против адреса сервера
+      // (тот же origin, куда ходят все API-запросы). Абсолютная ссылка
+      // (publicUrl на сервере) проходит через new URL без изменений;
+      // сервер пуст или крив — оставляем как пришло.
       if (msg.url && msg.name) {
+        const relayServer = (await enot.getSettings().catch(() => null))?.serverUrl ?? '';
+        let href = msg.url;
+        try { href = new URL(msg.url, relayServer || undefined).href; } catch { /* без базы — как есть */ }
         const box = $('client-file-prompt');
         const a = document.createElement('a');
-        a.href = msg.url;
+        a.href = href;
         a.download = msg.name;
         a.className = 'note';
         a.textContent = t('files.relayLink', { name: msg.name });

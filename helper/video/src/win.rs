@@ -6,7 +6,7 @@
 
 use windows::core::{Interface, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GENERIC_ALL, GENERIC_READ, HANDLE, HGLOBAL, HMODULE, LPARAM,
+    CloseHandle, GetLastError, GENERIC_ALL, HANDLE, HGLOBAL, HMODULE, LPARAM,
     POINT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
@@ -32,7 +32,8 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapEncoderNoCache,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag2, PROPBAG2};
 use windows::Win32::System::Com::{
@@ -85,6 +86,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // Progress marker of the last DXGI call inside make_dup() (see make_dup for
 // the encoding). Read by the stdout ticker: if a call wedges, the tick keeps
 // flowing (separate thread) and names the exact stuck call.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 static DUP_OP: AtomicU8 = AtomicU8::new(0);
@@ -1078,18 +1080,21 @@ fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> (bool, String) {
 }
 
 /// Product positioning path (rev-3b, X-series fact): the absolute move goes
-/// through SetCursorPos in virtual-desktop pixels. SendInput absolute moves
-/// are REJECTED by the system (return 0) on Basic Display Adapter VMs in both
-/// spawn contexts, while SetCursorPos on the same attached thread demonstrably
-/// moves the cursor. Buttons, wheel and keys stay on SendInput until the
-/// rev-3b matrix says otherwise.
+/// through SetCursorPos. SendInput absolute moves are REJECTED by the system
+/// (return 0) on Basic Display Adapter VMs in both spawn contexts, while
+/// SetCursorPos on the same attached thread demonstrably moves the cursor.
+/// Normalized coordinates map onto the PRIMARY monitor (origin 0,0,
+/// SM_CXSCREEN/SM_CYSCREEN): that is exactly the region the DXGI/GDI capture
+/// streams to the operator, so the cursor always lands on the watched picture
+/// instead of being stretched over the whole virtual desktop. Buttons, wheel
+/// and keys stay on SendInput until the rev-3b matrix says otherwise.
 pub fn mouse_move_cursor(x01: f64, y01: f64) -> (bool, String) {
-    let (vx, vy, cx, cy) = virtual_desktop_metrics();
-    if cx == 0 || cy == 0 {
-        return (false, "zero virtual desktop metrics".into());
+    let (w, h) = primary_screen_size();
+    if w == 0 || h == 0 {
+        return (false, "zero primary screen metrics".into());
     }
-    let x_px = vx as f64 + (x01 * cx as f64).round();
-    let y_px = vy as f64 + (y01 * cy as f64).round();
+    let x_px = (x01 * w as f64).round();
+    let y_px = (y01 * h as f64).round();
     unsafe {
         match SetCursorPos(x_px as i32, y_px as i32) {
             Ok(()) => (true, String::new()),
@@ -1242,24 +1247,145 @@ pub fn consent_running() -> bool {
     }
 }
 
-/// Lock/secure-desktop indicator: OpenInputDesktop fails (or returns NULL)
-/// exactly when the input desktop is not ours to open (lock screen, UAC).
-pub fn input_desktop_locked() -> bool {
+/// UOI_NAME of a desktop handle; None on error (the caller decides the
+/// verdict). Zero access handles are enough for the query.
+fn user_object_name(h: HANDLE) -> Option<String> {
     unsafe {
-        // GENERIC_READ is the documented minimum for an openability probe of
-        // the input desktop; the handle is closed immediately via CloseDesktop.
-        let want = DESKTOP_ACCESS_FLAGS(GENERIC_READ.0);
-        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, want) {
-            Err(_) => true, // could not open: secure desktop is active
-            Ok(h) => {
-                if h.is_invalid() {
-                    true
-                } else {
-                    let _ = CloseDesktop(h);
-                    false
+        let mut buf = [0u16; 96];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(h, UOI_NAME, Some(buf.as_mut_ptr().cast()), 192, Some(&mut needed))
+            .is_ok()
+        {
+            let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    }
+}
+
+/// The session input desktop's NAME via a handle-free open (zero access is
+/// enough to query UOI_NAME, same as the D3 check in input_desktop_name_matches).
+/// None on error.
+fn input_desktop_name() -> Option<String> {
+    unsafe {
+        let input_desk =
+            match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0)) {
+                Ok(h) if !h.is_invalid() => h,
+                _ => return None,
+            };
+        let n = user_object_name(HANDLE(input_desk.0));
+        let _ = CloseDesktop(input_desk);
+        n
+    }
+}
+
+// Anchor for the lock indicator: the NAME of the desktop the helper's main
+// thread carried at startup, i.e. the PROCESS startup desktop (lpDesktop
+// "winsta0\default" of client/lib/session-spawn.mjs). SetThreadDesktop is
+// per-thread, so attaches elsewhere (input thread startup, capture-thread
+// follow, D3 re-attach) never move it.
+static INPUT_DESKTOP_ANCHOR: OnceLock<String> = OnceLock::new();
+
+/// One anchor capture: a throwaway thread reads ITS OWN desktop name. A new
+/// thread inherits the desktop of the CREATING thread, so this is a clean
+/// process-startup name only when called from a thread that never attached --
+/// main() before any attach-capable thread exists. Returns None on spawn
+/// failure or timeout; the two syscalls involved are non-blocking, the 2 s
+/// cap is a wedge guard for the calling path (v0.6.0 приёмка).
+fn capture_desktop_anchor() -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let spawned = std::thread::Builder::new()
+        .name("desktop-anchor".into())
+        .spawn(move || {
+            unsafe {
+                if let Ok(h) = GetThreadDesktop(GetCurrentThreadId()) {
+                    if let Some(n) = user_object_name(HANDLE(h.0)) {
+                        let _ = tx.send(n);
+                    }
                 }
             }
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+/// Capture the lock-indicator anchor NOW. MUST be called from main() BEFORE
+/// the attach-capable threads start (the input thread attaches at its first
+/// line; the capture loop follows the input desktop before every duplication
+/// recreation): a capture taken later runs on a thread whose desktop may
+/// already BE the input desktop, and on a locked-console start that name is
+/// "Winlogon" -- pinned forever by the OnceLock, inverting locked for the
+/// whole session (review cf10598). Failure is non-fatal: main.rs logs it and
+/// the probe degrades (see desktop_anchor_name, where the poisoning risk of
+/// a late capture is spelled out).
+pub fn init_input_desktop_anchor() -> bool {
+    if INPUT_DESKTOP_ANCHOR.get().is_some() {
+        return true;
+    }
+    match capture_desktop_anchor() {
+        Some(a) => {
+            let _ = INPUT_DESKTOP_ANCHOR.set(a);
+            true
         }
+        None => false,
+    }
+}
+
+/// The anchor name for input_desktop_locked: the OnceLock set by
+/// init_input_desktop_anchor() in main(). Only when that init failed does
+/// this capture on the fly -- and a capture taken HERE runs on the calling
+/// (capture) thread, which may already be attached, so the name can be
+/// poisoned ("Winlogon") on a locked-console start; it is kept as best effort
+/// until a clean capture succeeds. The last resort is the calling thread's
+/// own desktop name, i.e. exactly the attach-following semantics this probe
+/// deliberately avoids. Do NOT move capture_desktop_anchor() to any other
+/// call site: only main() pre-attach is a clean source.
+fn desktop_anchor_name() -> Option<String> {
+    if let Some(a) = INPUT_DESKTOP_ANCHOR.get() {
+        return Some(a.clone());
+    }
+    if let Some(a) = capture_desktop_anchor() {
+        let _ = INPUT_DESKTOP_ANCHOR.set(a.clone());
+        return Some(a);
+    }
+    unsafe {
+        GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(|h| user_object_name(HANDLE(h.0)))
+    }
+}
+
+/// Lock/secure-desktop indicator: the input desktop's NAME is compared with a
+/// fixed anchor, captured once in main() BEFORE any attach-capable thread
+/// starts (see init_input_desktop_anchor / desktop_anchor_name; reviews of
+/// the W-5 fix). Why not GetThreadDesktop of the CALLING thread: this function
+/// runs on the capture thread, which itself re-attaches to the current input
+/// desktop before every duplication recreation (ENOT_VIDEO_FOLLOW default on,
+/// ADR 0036) -- after the first attach caller==input even on Winlogon and the
+/// probe would always report unlocked. An openability probe is useless under
+/// SYSTEM anyway: OpenInputDesktop successfully opens even Winlogon. On the
+/// documented spawn paths (agent service / client start the helper via
+/// CreateProcessAsUserW, session-spawn with lpDesktop "winsta0\default") the
+/// startup desktop is the console session's WinSta0\Default (or the service
+/// station's "Default" under SYSTEM-in-session-0) -- both discriminate
+/// against the secure desktop, so a "Winlogon" anchor can only come from a
+/// capture taken AFTER an attach (the marked degraded retry inside
+/// desktop_anchor_name), never from the clean init. Mismatch (Winlogon vs
+/// anchor) => locked; match => not locked. Any failure to open, read a name
+/// or get an anchor is conservatively reported as locked=true. UAC consent.exe
+/// is tracked separately by consent_running().
+pub fn input_desktop_locked() -> bool {
+    let input_name = input_desktop_name();
+    let anchor = match desktop_anchor_name() {
+        Some(a) => a,
+        None => return true, // cannot tell: conservative
+    };
+    match input_name {
+        Some(n) => n != anchor,
+        None => true,
     }
 }
 
@@ -1423,4 +1549,47 @@ pub fn set_cursor_pos_probe(x: i32, y: i32) -> String {
 /// manual diagnostics and stays.
 pub fn set_cursor_pos_xy(x: i32, y: i32) -> bool {
     unsafe { SetCursorPos(x, y).is_ok() }
+}
+
+// ---------------------------------------------------------------------------
+// Journal file under %ProgramData%\EnotDesk (security review 22.10, P2-5).
+// The helper may run as SYSTEM (ADR 0036), and ProgramData lets any user
+// pre-create subfolders: a junction in place of the folder, or a symlink or a
+// hard link in place of the log, would turn our append into a SYSTEM write to
+// someone else's file. The service hardens the folder on start
+// (client/lib/programdata-acl.mjs); here every open re-checks the path, so a
+// failed hardening means "no file log", never "write through a link".
+// ---------------------------------------------------------------------------
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Open `dir\name` for append only if neither the folder nor the file is a
+/// reparse point (junction, symlink) and the file has exactly one link.
+pub fn open_journal(dir: &str, name: &str) -> Option<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    let dmeta = std::fs::symlink_metadata(dir).ok()?;
+    if !dmeta.is_dir() || dmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(format!("{dir}\\{name}"))
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle belongs to `f`, alive for the whole call.
+    let ok = unsafe {
+        GetFileInformationByHandle(HANDLE(f.as_raw_handle() as *mut core::ffi::c_void), &mut info)
+    };
+    if ok.is_err() || info.nNumberOfLinks != 1 {
+        return None;
+    }
+    Some(f)
 }

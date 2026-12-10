@@ -24,6 +24,14 @@ function fakeFs() {
     mkdirSync(p) { files.set(`dir:${p}`, true); },
     writeFileSync(p, buf) { files.set(p, Buffer.from(buf)); },
     existsSync(p) { return files.has(p); },
+    // как real fs для guard'ов machine-services: папка/файл в Map — не ссылки
+    lstatSync(p) {
+      if (files.has(`dir:${p}`)) return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false, nlink: 1 };
+      if (files.has(p)) return { isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true, nlink: 1 };
+      const e = new Error('ENOENT');
+      e.code = 'ENOENT';
+      throw e;
+    },
   };
 }
 
@@ -177,4 +185,53 @@ test('файлы: мусорное имя/путь в name — basename+сани
   const keys = [...fsImpl.files.keys()].filter((k) => !k.startsWith('dir:'));
   assert.equal(keys.length, 1);
   assert.equal(keys[0], path.join(svc.filesDir, 'evil.txt'), 'запись только в общую папку, путь нейтрализован');
+});
+
+// Волна F: mkdir и write следуют симлинкам — в общей папке %PUBLIC% любой
+// пользователь мог заранее подложить каталог- или файл-ссылку. Честный отказ,
+// не throw и не запись в цель ссылки.
+test('файлы: папка-ссылка вместо общего каталога — запись отклонена', async () => {
+  const fsImpl = fakeFs();
+  const { svc, calls } = services({ fsImpl });
+  const ch = fakeDc();
+  svc.handleChannel('file', ch);
+  fsImpl.lstatSync = (p) => {
+    if (p === svc.filesDir) return { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false, nlink: 1 };
+    const e = new Error('ENOENT');
+    e.code = 'ENOENT';
+    throw e;
+  };
+  ch.onmessage({ data: fileMeta('ll1', 'f.bin', 2) });
+  ch.onmessage({ data: new Uint8Array([1, 2]).buffer });
+  ch.onmessage({ data: fileDone('ll1') });
+  await new Promise((r) => setImmediate(r));
+  assert.equal([...fsImpl.files.keys()].some((k) => !k.startsWith('dir:')), false, 'через ссылку ничего не пишется');
+  assert.ok(calls.warn.at(-1).includes('не безопасна'), 'причина отказа в журнале');
+  assert.equal(calls.notify.at(-1), '⚠ Не удалось сохранить файл', 'честный тост отказа');
+});
+
+test('файлы: кандидат-файл — ссылка (в т.ч. висячая) — запись отклонена', async () => {
+  const fsImpl = fakeFs();
+  const { svc, calls } = services({ fsImpl });
+  const ch = fakeDc();
+  svc.handleChannel('file', ch);
+  const target = path.join(svc.filesDir, 'f.bin');
+  fsImpl.lstatSync = (p) => {
+    if (p === svc.filesDir) {
+      const e = new Error('ENOENT');
+      e.code = 'ENOENT';
+      throw e; // папки ещё нет — mkdirSync её создаст
+    }
+    if (p === target) return { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false, nlink: 1 };
+    const e = new Error('ENOENT');
+    e.code = 'ENOENT';
+    throw e;
+  };
+  ch.onmessage({ data: fileMeta('ll2', 'f.bin', 2) });
+  ch.onmessage({ data: new Uint8Array([3, 4]).buffer });
+  ch.onmessage({ data: fileDone('ll2') });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fsImpl.files.has(target), false, 'висячая ссылка не разворачивается в запись по цели');
+  assert.ok(calls.warn.at(-1).includes('ссылка'), 'причина отказа называет ссылку');
+  assert.equal(calls.notify.at(-1), '⚠ Не удалось сохранить файл');
 });

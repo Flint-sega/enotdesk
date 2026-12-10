@@ -290,6 +290,9 @@ async function turnUrlVariants(url) {
   try {
     const m = /^(turns?):([^:/?]+)(:\d+)?(\?.*)?$/.exec(url);
     if (!m) return [url];
+    // turns: клиент проверяет сертификат по имени хоста: turns:IP ломает SNI,
+    // а IP-литерал turns: и так скрыт от клиента — вариант только для голого turn:
+    if (m[1] === 'turns') return [url];
     const host = m[2];
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return [url]; // уже IP-литерал
     const cached = turnIpCache.get(host);
@@ -308,6 +311,33 @@ async function turnUrlVariants(url) {
   } catch {
     return [url];
   }
+}
+
+function publicHost(publicUrl) {
+  try {
+    const raw = String(publicUrl ?? '').trim();
+    if (!raw) return '';
+    const u = new URL(/^[a-z]+:\/\//i.test(raw) ? raw : `https://${raw}`);
+    return u.hostname;
+  } catch {
+    return '';
+  }
+}
+
+function turnTlsUrl(host, port) {
+  const h = String(host ?? '').trim();
+  const p = Number(port);
+  if (!h || !Number.isInteger(p) || p < 1 || p > 65535) return null;
+  const wireHost = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+  return `turns:${wireHost}:${p}?transport=tcp`;
+}
+
+function withTurnTlsUrl(urls, { host, port } = {}) {
+  const extra = turnTlsUrl(host, port);
+  if (!extra) return String(urls ?? '');
+  const current = String(urls ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (!current.some((x) => x.toLowerCase() === extra.toLowerCase())) current.push(extra);
+  return current.join(',');
 }
 
 const CONTACT_LIMITS = { name: 120, notes: 2000, tags: 10, tag: 30 };
@@ -340,14 +370,24 @@ function bearer(req) {
 }
 
 export function createServer(opts = {}) {
+  const publicUrl = opts.publicUrl ?? '';
+  const turnTlsPort = opts.turnTlsPort ?? process.env.ENOT_TURN_TLS_PORT ?? '';
+  const turnTlsHost = opts.turnTlsHost ?? process.env.ENOT_TURN_TLS_HOST ?? publicHost(publicUrl);
+  if (String(turnTlsPort).trim() && !turnTlsUrl(turnTlsHost, turnTlsPort)) {
+    throw new Error('ENOT_TURN_TLS_PORT/ENOT_TURN_TLS_HOST: нужен порт 1..65535 и имя хоста');
+  }
   const cfg = {
     dbPath: opts.dbPath ?? ':memory:',
     host: opts.host ?? '127.0.0.1',
     port: opts.port ?? 0,
     version: opts.version ?? '0.0.0',
     distDir: opts.distDir || process.env.ENOT_DIST_DIR || path.join(process.cwd(), 'dist'),
-    publicUrl: opts.publicUrl ?? '',
-    turnUrls: opts.turnUrls ?? '',
+    publicUrl,
+    // N-5: явный TURN over TLS URL. Сервер не угадывает сертификаты и не
+    // меняет внешний edge: coturn/edge должны быть настроены отдельно.
+    // При порте 443 это позволяет клиенту работать из сети, где разрешён
+    // только TCP 443; без заданного порта старый 3478-контур не меняется.
+    turnUrls: withTurnTlsUrl(opts.turnUrls ?? '', { host: turnTlsHost, port: turnTlsPort }),
     turnUsername: opts.turnUsername ?? '',
     turnPassword: opts.turnPassword ?? '',
     // секрет TURN (coturn use-auth-secret): задан — /rtc-config раздаёт
@@ -560,7 +600,12 @@ export function createServer(opts = {}) {
     db.prepare(`INSERT INTO relay_files (id, name, size, path, token_hash, created_by, created_at, expires_at)
                 VALUES (?,?,?,?,?,?,?,?)`)
       .run(id, name, total, filePath, sha256(dlToken), actor, new Date(cfg.nowMs()).toISOString(), expiresAt);
-    return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `/api/v1/relay/${id}?token=${dlToken}` });
+    // Ссылка получателю: страница клиента помощи живёт на file:// — относительный
+    // /api/... там становился file:///api/... и файл был мёртв. publicUrl задан —
+    // абсолютный (как у инвайтов); нет — относительный (веб-оператор same-origin
+    // и так работает). Формат и токен не меняются, только base.
+    const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
+    return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `${relayBase}/api/v1/relay/${id}?token=${dlToken}` });
   }
 
   function endSession(sessionId, reason) {
@@ -1531,7 +1576,29 @@ export function createServer(opts = {}) {
       const isHost = token && s.host_token_hash === sha256(token);
       const operator = authUser(req);
       const isOperator = operator && s.operator_id === operator.id;
-      if (!isHost && !isOperator) return err(res, 403, 'forbidden', 'Недостаточно прав для этого сеанса');
+      if (!isHost && !isOperator) {
+        // Мультиоператор (v0.4.0): /end от присоединённого — это его ВЫХОД из
+        // сеанса, а не завершение для всех. Удаляем его запись из
+        // session_operators и гасим его WS; хост получит operator-left и снимет
+        // его персональный pc. endSession/аудит остаются только primary/host.
+        const joinedRow = operator
+          ? db.prepare('SELECT claim_id FROM session_operators WHERE session_id = ? AND user_id = ?').get(s.id, operator.id)
+          : null;
+        if (!joinedRow) return err(res, 403, 'forbidden', 'Недостаточно прав для этого сеанса');
+        db.prepare('DELETE FROM session_operators WHERE session_id = ? AND user_id = ?').run(s.id, operator.id);
+        const rt = live.get(s.id);
+        let leftSocket = false;
+        for (const [opWs, meta] of rt?.opSockets ?? []) {
+          if (meta.userId !== operator.id) continue;
+          // запись убираем сами: close-обработчик увидит has(ws)=false и не
+          // задвоит operator-left и не решит, что оператор «пропал»
+          rt.opSockets.delete(opWs);
+          try { opWs.close(1000, 'left'); } catch { /* уже закрыт */ }
+          leftSocket = true;
+        }
+        if (leftSocket && rt?.hostWs) send(rt.hostWs, { type: 'operator-left', claimId: joinedRow.claim_id ?? null });
+        return ok(res, 200, { ok: true, left: true });
+      }
       // reason idle — только хосту (таймаут бездействия v0.4.0); остальным 'ended'
       const reason = isHost && body?.reason === 'idle' ? 'idle' : 'ended';
       const changed = endSession(s.id, reason);
@@ -2331,6 +2398,39 @@ export function createServer(opts = {}) {
       }
     });
 
+    function secureDesktopAudit(rt, s, msg) {
+      const base = { unattended: true, machineId: s.machine_id };
+      const count = Number.isSafeInteger(msg.secureInputs) && msg.secureInputs >= 0 ? msg.secureInputs : null;
+      // Счётчик secureInputs у агента накопительный за весь процесс
+      // (client/lib/agent.mjs), а rt пересоздаётся на каждый сеанс: первый
+      // heartbeat сеанса с валидным счётчиком — базовая линия, дельта со старых
+      // сеансов в журнал не пишется (ревью 16.11: иначе фантомное security.input
+      // о вводе, которого в этом сеансе не было; ниже count > prev на базовой
+      // линии ложно, т.к. prev === count).
+      if (count !== null && rt.secureInputs === undefined) rt.secureInputs = count;
+      const prev = rt.secureInputs ?? 0;
+      let left = false; // ввод этого heartbeat'а уже учтён записью выхода
+      if (typeof msg.secureDesktop === 'boolean' && msg.secureDesktop !== (rt.secureDesktop ?? false)) {
+        rt.secureDesktop = msg.secureDesktop;
+        if (msg.secureDesktop) {
+          rt.secureEnterInputs = prev;
+          rt.secureInputLogged = false;
+          auditLog(db, s.machine_id, 'security.desktop.enter', s.id, base);
+        } else {
+          const inputs = Math.max(0, (count ?? prev) - (rt.secureEnterInputs ?? prev));
+          auditLog(db, s.machine_id, 'security.desktop.leave', s.id, { ...base, inputs });
+          left = true;
+        }
+      }
+      if (count !== null && count > prev && !left) {
+        if (!rt.secureDesktop || !rt.secureInputLogged) {
+          auditLog(db, s.machine_id, 'security.input', s.id, { ...base, inputs: count - prev });
+        }
+        if (rt.secureDesktop) rt.secureInputLogged = true;
+      }
+      if (count !== null) rt.secureInputs = Math.max(prev, count);
+    }
+
     function handleMessage(ws, raw) {
       let msg;
       try { msg = JSON.parse(raw.toString('utf8')); } catch { return send(ws, { type: 'error', code: 'bad_message', message: 'Некорректное сообщение' }); }
@@ -2358,6 +2458,12 @@ export function createServer(opts = {}) {
             host: !s.machine_id, unattended: !!s.machine_id, ...(s.machine_id ? { machineId: s.machine_id } : {}),
           });
         }
+        // P2-8 (ревью 22.10): защищённый рабочий стол машины (экран входа и
+        // блокировки, UAC). Пишутся переходы и первый ввод за период, не каждый
+        // heartbeat; события security.* пишутся всегда (ADR 0034). Ввод мог
+        // пройти между двумя heartbeat'ами (короткое окно UAC) — тогда рост
+        // счётчика пишется и без перехода.
+        if (rtBeat && s.machine_id) secureDesktopAudit(rtBeat, s, msg);
         // частый стук не нагружает БД: lease пишем не чаще половины интервала
         if (rtBeat && rtBeat.lastBeat && nowMs - rtBeat.lastBeat < cfg.heartbeatMs / 2) {
           return send(ws, { type: 'heartbeat' });
@@ -2381,7 +2487,13 @@ export function createServer(opts = {}) {
         if (!isHost && !rt.opSockets?.has(ws)) return ws.close(4002, 'bad-message');
         const name = typeof msg.name === 'string' ? msg.name.slice(0, 120) : '';
         const size = Number.isInteger(msg.size) && msg.size > 0 && msg.size <= 200 * 1024 * 1024 ? msg.size : 0;
-        const url = typeof msg.url === 'string' && msg.url.startsWith('/api/v1/relay/') && msg.url.length <= 500 ? msg.url : '';
+        // Ссылка релея: относительный путь ИЛИ абсолютный от publicUrl — upload
+        // при заданном publicUrl отдаёт абсолютную (file://-фикс страницы клиента
+        // помощи), отправители возвращают серверу то, что он сам выдал.
+        const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
+        const isRelayUrl = (u) => u.startsWith('/api/v1/relay/') ||
+          (relayBase !== '' && u.startsWith(`${relayBase}/api/v1/relay/`));
+        const url = typeof msg.url === 'string' && msg.url.length <= 500 && isRelayUrl(msg.url) ? msg.url : '';
         if (!name || !size || !url) return;
         const out = { type: 'file-link', name, size, url };
         if (isHost) { for (const opWs of rt.opSockets.keys()) send(opWs, out); }

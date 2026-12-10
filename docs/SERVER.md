@@ -9,7 +9,7 @@
 - Исходящий интернет: nodejs.org (tarball Node 24) и npm registry (зависимости).
 - Порт сервера: `8080` по умолчанию для тестового HTTP-режима, либо `80`/`443` при TLS через Caddy.
 - Для TURN (coturn) и TLS (Caddy), которые установщик ставит по умолчанию, нужен работающий `apt` и исходящий доступ к репозиториям Debian/Ubuntu и Caddy; флаги `--no-turn` / `--no-tls` отключают их.
-- Порты TURN: `3478` tcp/udp (сигналинг) и `49160–49999`/udp (relay) — откройте их в файрволе или группе безопасности облака (установщик умеет сам, см. `--open-firewall`). Один сеанс с одним оператором занимает около 5 портов ретрансляции (замер 22.10.2026), так что диапазон рассчитан примерно на 165 одновременных сеансов. Установки до 0.6.29 имели диапазон 49160–49200 (около 7 сеансов) — расширьте его: `install-server.sh --update <архив сервера> --reset-turn` и откройте новые порты в файрволе.
+- Порты TURN: `3478` tcp/udp (сигналинг) и `49160–49999`/udp (relay) — откройте их в файрволе или группе безопасности облака (установщик умеет сам, см. `--open-firewall`). Для сетей, где разрешён только TCP 443, TURN/TLS можно включить отдельным `turns:`-входом; для него нужны сертификат coturn и отдельный TCP/SNI edge или отдельный IP, если на том же адресе Caddy уже занимает 443. Один сеанс с одним оператором занимает около 5 портов ретрансляции (замер 22.10.2026), так что диапазон рассчитан примерно на 165 одновременных сеансов. Установки до 0.6.29 имели диапазон 49160–49200 (около 7 сеансов) — расширьте его: `install-server.sh --update <архив сервера> --reset-turn` и откройте новые порты в файрволе.
 - Свободное место: ~300 МБ на Node.js + релиз + `node_modules`.
 - Ресурсы: 2 vCPU и 2 ГБ памяти хватает с запасом — на такой ВМ сервер держал 1000 агентов и 60 одновременных сеансов с p95 API ≤121 мс, ~230 МБ памяти и ~34% одного ядра (нагрузочный прогон 23.10.2026, `npm run load`; без TLS и Caddy). Свою площадку можно проверить тем же скриптом: `LOAD_AGENTS=… LOAD_SESSIONS=… npm run load`.
 - Архитектура x86_64 (установщик ставит tarball `linux-x64`; на arm64 Node ставится вручную).
@@ -78,7 +78,7 @@ export ENOT_DEPLOY_PROTO=http
 ./scripts/deploy-server.sh
 ```
 
-Скрипт собирает tar.gz (`server/`, `client/lib/i18n.mjs`, `client/locales/`, `assets/`, `package.json`, `package-lock.json`, `scripts/install-server.sh`), копирует его в `/tmp/enotdesk-install/` на сервере и запускает установку под `nohup` (лог — `/tmp/enotdesk-install/install.log` на сервере): обрыв SSH установку не прерывает. Локально скрипт опрашивает лог каждые 5 секунд (до 10 минут) и ждёт health. В конце печатает health-URL и следующую команду — создание администратора (шаг 4).
+Скрипт собирает tar.gz (`server/`, `hub/`, `assets/`, `web/`, `client/lib/`, `client/renderer/`, `client/locales/`, `package.json`, `package-lock.json`, `scripts/install-server.sh`), копирует его в `/tmp/enotdesk-install/` на сервере и запускает установку под `nohup` (лог — `/tmp/enotdesk-install/install.log` на сервере): обрыв SSH установку не прерывает. Локально скрипт опрашивает лог каждые 5 секунд (до 10 минут) и ждёт health. В конце печатает health-URL и следующую команду — создание администратора (шаг 4).
 
 Установщик по умолчанию сам ставит TURN (coturn) и TLS (Caddy, авто-HTTPS) — раздел 9. Отключить: `--no-turn` / `--no-tls`; посмотреть план без изменений: `--dry-run`.
 
@@ -117,10 +117,10 @@ install -d -m 0755 /etc/enotdesk
 
 ### 2.3. Релиз
 
-На локальной машине из корня репозитория:
+На локальной машине из корня репозитория — состав тот же, что собирает `scripts/deploy-server.sh` (без `client/lib/` сервер не стартует: он импортирует `client/lib/i18n.mjs` и `client/lib/file-transfer.mjs`):
 
 ```bash
-tar czf /tmp/enotdesk-app.tar.gz server package.json package-lock.json
+tar czf /tmp/enotdesk-app.tar.gz server hub assets web package.json package-lock.json scripts/install-server.sh client/lib client/renderer client/locales
 scp /tmp/enotdesk-app.tar.gz root@<server-ip>:/tmp/
 ```
 
@@ -154,7 +154,7 @@ chmod 0600 /etc/enotdesk/enotdesk.env
 
 `ENOT_PUBLIC_URL` подставляется в ссылки на страницах `/invite` и `/downloads`. TURN обычно настраивает установщик (раздел 9); если TURN внешний, допишите `ENOT_TURN_URLS`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD` (имена — в `.env.example`) и перезапустите сервис.
 
-Сборки для `/downloads` лежат в каталоге `ENOT_DIST_DIR` (установщик по умолчанию задаёт `/var/lib/enotdesk/dist` и сохраняет это значение при обновлениях; при ручном запуске `<рабочий каталог>/dist`) — загрузите их, например: `scp dist/EnotDesk-* root@<server>:/var/lib/enotdesk/dist/`. Страница и API показывают только реально загруженные файлы из allowlist (`EnotDesk*.exe`, `EnotDesk*.zip`, `EnotDesk*.AppImage`); отсутствующие платформы отмечаются как «сборка ещё не готова».
+Сборки для `/downloads` лежат в каталоге `ENOT_DIST_DIR` (установщик по умолчанию задаёт `/var/lib/enotdesk/dist` и сохраняет это значение при обновлениях; при ручном запуске `<рабочий каталог>/dist`) — загрузите их, например: `scp dist/EnotDesk-* root@<server>:/var/lib/enotdesk/dist/`. Страница и API показывают только реально загруженные файлы из allowlist (`EnotDesk*.exe`, `EnotDesk*.zip`, `EnotDesk*.dmg`, `EnotDesk*.AppImage`); отсутствующие платформы отмечаются как «сборка ещё не готова».
 
 ### 2.6. systemd
 
@@ -518,12 +518,12 @@ journalctl -u enotdesk -p err              # только ошибки
 
 Установщик `install-server.sh` по умолчанию сам разворачивает TURN и TLS — вручную ставить ничего не нужно:
 
-- **TURN (coturn)**: apt-пакет; `/etc/turnserver.conf` с `use-auth-secret` и `static-auth-secret` (секрет генерируется один раз и хранится в env-файле `/etc/enotdesk/enotdesk.env`, 0600, как `ENOT_TURN_SECRET` — повторные запуски дают те же креды); realm и `external-ip` берутся из `ENOT_PUBLIC_URL`; креды для клиентов (`ENOT_TURN_URLS`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD`) пишутся в тот же env-файл. Порты: `3478` tcp/udp, relay `49160–49999`/udp. Существующий `/etc/turnserver.conf` без пометки EnotDesk сохраняется как `*.bak-<штамп>`. Повторные запуски и `--update` уже настроенный стек не пересоздают (только обновляют env-файл), внешний TURN с `ENOT_TURN_URLS` в env не трогают; принудительная перенастройка — `--reset-turn`.
+- **TURN (coturn)**: apt-пакет; `/etc/turnserver.conf` с `use-auth-secret` и `static-auth-secret` (секрет генерируется один раз и хранится в env-файле `/etc/enotdesk/enotdesk.env`, 0600, как `ENOT_TURN_SECRET` — повторные запуски дают те же креды); realm и `external-ip` берутся из `ENOT_PUBLIC_URL`; креды для клиентов (`ENOT_TURN_URLS`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD`) пишутся в тот же env-файл. Порты: `3478` tcp/udp, relay `49160–49999`/udp. При явном `ENOT_TURN_TLS_PORT` установщик добавляет `turns:<host>:<port>?transport=tcp`, включает TLS в coturn и сохраняет `ENOT_TURN_TLS_HOST`, `ENOT_TURN_TLS_CERT`, `ENOT_TURN_TLS_KEY`, `ENOT_TURN_TLS_LISTEN_IP`; сертификат и ключ должны быть доступны coturn. `443` на том же IP, где Caddy принимает HTTPS, отклоняется без отдельного IP или внешнего TCP/SNI edge. Оговорка: `listening-ip` в coturn задаётся один на процесс — глобально, поэтому `ENOT_TURN_TLS_LISTEN_IP` переопределяет адрес и дефолтного `3478`, а не только TLS; для схемы «TLS на отдельном IP» DNS-имя TURN-хоста и URL в `ENOT_TURN_URLS` (включая `turn:`) должны указывать на этот второй IP — иначе дефолтный TURN-канал `turn:<хост>:3478` на основном IP перестаёт отвечать. Существующий `/etc/turnserver.conf` без пометки EnotDesk сохраняется как `*.bak-<штамп>`. Повторные запуски и `--update` уже настроенный стек не пересоздают (только обновляют env-файл), внешний TURN с `ENOT_TURN_URLS` в env не трогают; принудительная перенастройка — `--reset-turn`.
 - **TLS (Caddy)**: apt-пакет из официального репозитория; `/etc/caddy/Caddyfile` — `домен → reverse_proxy 127.0.0.1:PORT`, сертификат Let's Encrypt автоматически; сервер переводится на `ENOT_HOST=127.0.0.1`, публичный URL — `https://<домен>`. Существующий `Caddyfile` без пометки EnotDesk сохраняется как `*.bak-<штамп>`. Управляемый `Caddyfile` перезаписывается при каждом `--update`/деплое, поэтому другие сайты на этом же Caddy кладите отдельными файлами `/etc/caddy/sites.d/<имя>.caddy` — последней строкой он делает `import /etc/caddy/sites.d/*.caddy`, и они переживают деплой.
 - Домен берётся из `ENOT_PUBLIC_URL` (например, `ENOT_PUBLIC_URL=https://example.com`). Если домена нет — TLS честно пропускается с предупреждением в логе установки (незащищённый локальный http-режим), TURN при этом ставится (realm = IP).
 - Отказ: `--no-turn` и/или `--no-tls`; план без изменений: `--dry-run`.
 
-Безопасность значений: `ENOT_PUBLIC_URL` проверяется на формат `[https?://]host[:port][/]` (только буквы, цифры, точка, дефис) до любой записи в `Caddyfile`/`turnserver.conf` — значения с посторонними символами установщик честно отклоняет. Значения env-файла пишутся в одинарных кавычках с экранированием (`KEY='value'`, `'` → `'\''`): содержимое переменной не может «выехать» за пределы своей строки (systemd раскрывает кавычки сам). Tarball перед распаковкой валидируется: допускаются только пути из сборки `deploy-server.sh` (`server/`, `assets/`, `client/lib/i18n.mjs`, `client/locales/`, `package.json`, `package-lock.json`, `scripts/install-server.sh`); абсолютные пути, `..` и symlink/hardlink-записи отклоняются с честной ошибкой. Дампы `--backup` складываются в `/var/lib/enotdesk/backups` с правами 0700.
+Безопасность значений: `ENOT_PUBLIC_URL` проверяется на формат `[https?://]host[:port][/]` (только буквы, цифры, точка, дефис) до любой записи в `Caddyfile`/`turnserver.conf` — значения с посторонними символами установщик честно отклоняет. Значения env-файла пишутся в одинарных кавычках с экранированием (`KEY='value'`, `'` → `'\''`): содержимое переменной не может «выехать» за пределы своей строки (systemd раскрывает кавычки сам). Tarball перед распаковкой валидируется: допускаются только пути из сборки `deploy-server.sh` (`server/`, `hub/`, `assets/`, `web/`, `client/lib/`, `client/renderer/`, `client/locales/`, `package.json`, `package-lock.json`, `scripts/install-server.sh`); абсолютные пути, `..` и symlink/hardlink-записи отклоняются с честной ошибкой. Дампы `--backup` складываются в `/var/lib/enotdesk/backups` с правами 0700.
 
 Проверка после установки:
 
@@ -622,6 +622,15 @@ TURN_PASSWORD="$(printf '%s' "$TURN_USERNAME" | openssl dgst -sha1 -hmac "$TURN_
 # ENOT_TURN_URLS=stun:example.com:3478,turn:example.com:3478?transport=udp,turn:example.com:3478?transport=tcp
 # ENOT_TURN_USERNAME=$TURN_USERNAME
 # ENOT_TURN_PASSWORD=$TURN_PASSWORD
+# Для TCP-only сетей добавьте TURN/TLS (сертификат должен быть fullchain PEM):
+# ENOT_TURN_TLS_PORT=443
+# ENOT_TURN_TLS_HOST=turn.example.com
+# ENOT_TURN_TLS_CERT=/etc/letsencrypt/live/turn.example.com/fullchain.pem
+# ENOT_TURN_TLS_KEY=/etc/letsencrypt/live/turn.example.com/privkey.pem
+# ENOT_TURN_TLS_LISTEN_IP=203.0.113.20  # отдельный IP, если Caddy уже слушает 443
+# Внимание: listening-ip в coturn задаётся глобально — ENOT_TURN_TLS_LISTEN_IP
+# переопределяет и дефолтный 3478, а не только TLS; для «TLS на отдельном IP»
+# DNS/ENOT_TURN_URLS должны указывать на этот второй IP.
 ```
 
 Порты в файрволе: `ufw allow 3478/tcp`, `ufw allow 3478/udp`, `ufw allow 49160:49999/udp`.
