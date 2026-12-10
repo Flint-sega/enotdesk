@@ -781,7 +781,9 @@ function scheduleSignalReconnect(auth, role) {
       signal = createSignalClient({ url: new URL('/signal', settings.serverUrl).toString().replace(/^http/, 'ws') });
       wireSignal(signal, auth, role);
       const ready = await signal.open(auth);
-      gate.onSignal(ready);
+      // ready уже дошёл до ворот через wireSignal (emit синхронно до продолжения
+      // await): повторная подача здесь выполнялась ПОСЛЕ replay-батча ready+approved
+      // и сбрасывала approved утверждённого сеанса (гонка ready+approved).
       reconnectGraceMs = typeof ready.graceMs === 'number' ? ready.graceMs : reconnectGraceMs;
       reconnectStartedAt = 0;
       if (role === 'host') {
@@ -856,7 +858,8 @@ function startSignal(params) {
   const auth = { role, sessionId, hostToken: api.hostToken };
   wireSignal(signal, auth, role);
   return signal.open(auth).then((ready) => {
-    gate.onSignal(ready);
+    // ready уже дошёл до ворот через wireSignal (emit синхронно до .then):
+    // повторная подача здесь сбрасывала бы approved (гонка ready+approved).
     reconnectGraceMs = typeof ready.graceMs === 'number' ? ready.graceMs : null;
     if (role === 'host') {
       heartbeatTimer = setInterval(() => signal?.heartbeat(), 5000);

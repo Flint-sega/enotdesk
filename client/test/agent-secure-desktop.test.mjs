@@ -91,6 +91,81 @@ test('агент: ввод на экран входа/UAC считается и 
   }
 });
 
+test('агент: счётчик secure-ввода накопительный — reconnect тем же токеном не обнуляет', async () => {
+  const heartbeats = [];
+  let handler = null;
+  let statusCb = null;
+  const pcs = [];
+  const makeSignalClient = () => ({
+    onMessage(cb) { handler = cb; return () => { handler = null; }; },
+    async open() { return { type: 'ready', role: 'host', sessionId: 780, state: 'waiting' }; },
+    heartbeat(extra) { heartbeats.push(extra); },
+    sendSignal() {}, sendMachineVideo() {}, close() {},
+  });
+  const api = {
+    register: async () => ({ status: 201, body: { token: 't', machineId: 'm' } }),
+    session: async () => ({ status: 200, body: { sessionId: 780, state: 'pending-consent' } }),
+    heartbeat: async () => ({ status: 200, body: {} }),
+    decision: async () => ({ status: 200, body: {} }),
+  };
+  const video = {
+    bind() {}, start() {}, stop() {},
+    onStatus(cb) { statusCb = cb; },
+    // присвоение onmessage гейтованному каналу включает обёртку noteSecureInput
+    handleInputChannel(ch) { ch.onmessage = () => {}; },
+  };
+  const agent = createAgent({
+    api,
+    signal: makeSignalClient,
+    native: { load() {}, end() {}, status: () => ({}) },
+    policy: { name: 'm', os: 'win32', version: '1', heartbeatMs: 10, backoffBaseMs: 1, backoffMaxMs: 2 },
+    video,
+    termHost: { isActive: () => false, handleChannel() {}, close() {} },
+    rtc: () => { const pc = fakePc(); pcs.push(pc); return pc; },
+  });
+  agent.start({ code: 'ONBOARD' });
+  const waitHandler = async () => {
+    for (let i = 0; i < 200 && !handler; i++) await tick(1);
+    assert.ok(handler, 'листенер сигналинга сеанса не зарегистрировался');
+  };
+  try {
+    // Сеанс 1: экран входа, 2 события ввода
+    await tick(30);
+    await waitHandler();
+    handler({ type: 'claim', claimId: 'c1' });
+    handler({ type: 'approved' });
+    handler({ type: 'signal', data: { description: { type: 'offer', sdp: 'v=0' } } });
+    await tick(5);
+    const input1 = fakeChannel('input');
+    pcs[0].ondatachannel({ channel: input1 });
+    statusCb({ state: 'running', helper: { state: 'running', locked: true, uac: false } });
+    input1.recv({ type: 'button', button: 'left', down: true });
+    input1.recv({ type: 'key', key: 'a', down: true });
+    await tick(25); // beat с secureInputs = 2
+    assert.ok(heartbeats.some((h) => h.secureInputs === 2), 'первый сеанс отдал 2 события');
+    // Обрыв: runSession = 'dropped', цикл переподключается тем же токеном
+    handler({ type: 'socket-closed' });
+    await tick(15);
+    // Сеанс 2 (replay approved): ещё 1 событие — счётчик 2+1, а не 0+1
+    await waitHandler();
+    handler({ type: 'claim', claimId: 'c2' });
+    handler({ type: 'approved' });
+    handler({ type: 'signal', data: { description: { type: 'offer', sdp: 'v=0' } } });
+    await tick(5);
+    assert.equal(pcs.length, 2, 'второй сеанс поднял свой pc');
+    const input2 = fakeChannel('input');
+    pcs[1].ondatachannel({ channel: input2 });
+    statusCb({ state: 'running', helper: { state: 'running', locked: true, uac: false } });
+    input2.recv({ type: 'button', button: 'right', down: true });
+    await tick(25);
+    const last = heartbeats.at(-1);
+    assert.equal(last.secureInputs, 3, 'счётчик пережил reconnect (2+1); сервер держит базовую линию от первого heartbeat');
+  } finally {
+    agent.stop();
+    await tick(5);
+  }
+});
+
 test('signal.heartbeat: secureDesktop/secureInputs — только правильных типов', async () => {
   const sent = [];
   const handlers = {};

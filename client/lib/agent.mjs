@@ -145,6 +145,11 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
   let attempt = 0;
   let backoffMs = 0;
   const gate = createInputGate();
+  // P2-8: состояние защищённого стола и счётчик ввода на нём — НА ВРЕМЯ ЖИЗНИ
+  // агента, не сеанса: сервер (secureDesktopAudit) считает счётчик накопительным
+  // за процесс и берёт базовую линию от первого heartbeat сеанса — обнуление на
+  // runSession/reconnect тем же токеном теряло события аудита после reconnect.
+  const secure = { desktop: false, inputs: 0 };
   let currentSignal = null;
   let machineBeat = null;
   let wake = null;
@@ -294,8 +299,8 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
     // P2-8 (ревью 22.10): ввод на защищённый рабочий стол (экран входа и
     // блокировки, окно UAC) — в журнал сервера. Состояние стола сообщает
     // хелпер (status: locked/uac), ввод считает хост; сервер пишет переходы
-    // по heartbeat (security.desktop.*, security.input).
-    const secure = { desktop: false, inputs: 0 };
+    // по heartbeat (security.desktop.*, security.input). Счётчик (secure)
+    // — на уровне createAgent: переживает сеансы и reconnect тем же токеном.
     const SECURE_INPUT_TYPES = new Set(['button', 'key', 'scroll']);
     const noteSecureInput = (m) => {
       if (!secure.desktop || typeof m?.data !== 'string') return;
