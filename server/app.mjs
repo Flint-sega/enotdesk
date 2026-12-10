@@ -1576,7 +1576,29 @@ export function createServer(opts = {}) {
       const isHost = token && s.host_token_hash === sha256(token);
       const operator = authUser(req);
       const isOperator = operator && s.operator_id === operator.id;
-      if (!isHost && !isOperator) return err(res, 403, 'forbidden', 'Недостаточно прав для этого сеанса');
+      if (!isHost && !isOperator) {
+        // Мультиоператор (v0.4.0): /end от присоединённого — это его ВЫХОД из
+        // сеанса, а не завершение для всех. Удаляем его запись из
+        // session_operators и гасим его WS; хост получит operator-left и снимет
+        // его персональный pc. endSession/аудит остаются только primary/host.
+        const joinedRow = operator
+          ? db.prepare('SELECT claim_id FROM session_operators WHERE session_id = ? AND user_id = ?').get(s.id, operator.id)
+          : null;
+        if (!joinedRow) return err(res, 403, 'forbidden', 'Недостаточно прав для этого сеанса');
+        db.prepare('DELETE FROM session_operators WHERE session_id = ? AND user_id = ?').run(s.id, operator.id);
+        const rt = live.get(s.id);
+        let leftSocket = false;
+        for (const [opWs, meta] of rt?.opSockets ?? []) {
+          if (meta.userId !== operator.id) continue;
+          // запись убираем сами: close-обработчик увидит has(ws)=false и не
+          // задвоит operator-left и не решит, что оператор «пропал»
+          rt.opSockets.delete(opWs);
+          try { opWs.close(1000, 'left'); } catch { /* уже закрыт */ }
+          leftSocket = true;
+        }
+        if (leftSocket && rt?.hostWs) send(rt.hostWs, { type: 'operator-left', claimId: joinedRow.claim_id ?? null });
+        return ok(res, 200, { ok: true, left: true });
+      }
       // reason idle — только хосту (таймаут бездействия v0.4.0); остальным 'ended'
       const reason = isHost && body?.reason === 'idle' ? 'idle' : 'ended';
       const changed = endSession(s.id, reason);

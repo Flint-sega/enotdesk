@@ -1,16 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { startServer, api, adminLogin, tmpDb, wsConnect, wsAuth } from './util.mjs';
 
 const OFFER = { description: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' } };
 const ANSWER = { description: { type: 'answer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n' } };
 const CAND = { candidate: { candidate: 'candidate:1 1 udp 1 127.0.0.1 5000 typ host', sdpMid: '0' } };
 
+async function makeOperator(base, admin, login) {
+  const inv = await api(base, 'POST', '/invites', { token: admin.token, body: { role: 'operator' } });
+  const password = 'Пароль-operator-123';
+  await api(base, 'POST', '/invites/accept', { body: { token: inv.json.token, login, name: 'Тест operator', password } });
+  const res = await api(base, 'POST', '/auth/login', { body: { login, password } });
+  return res.json;
+}
+
 async function setup(t) {
   const dbPath = tmpDb(t);
   const { base, port } = await startServer(t, { dbPath, leaseMs: 8000, heartbeatMs: 200, authTimeoutMs: 2000 });
   const admin = await adminLogin(dbPath, base);
-  return { base, port, admin };
+  return { base, port, admin, dbPath };
 }
 
 test('полный сценарий: register → claim → consent → WS relay → end', async (t) => {
@@ -180,4 +189,69 @@ test('attended: статус показа экрана клиента (machine-v
   const mv2 = await op.wait((m) => m.type === 'machine-video' && m.state === 'error');
   assert.equal(mv2.reason, 'capture-denied');
   host.close(); op.close();
+});
+
+// Мультиоператор (v0.4.0): /end от присоединённого — его ВЫХОД из сеанса
+// (left:true, сокет гасится, запись session_operators удаляется), сеанс для
+// primary и хоста жив; /end от primary по-прежнему завершает сеанс для всех.
+test('joined-оператор выходит через /end (left:true), сеанс жив; primary завершает сеанс', async (t) => {
+  const { base, port, admin, dbPath } = await setup(t);
+  const joinedOp = await makeOperator(base, admin, 'op-leave');
+  const reg = await api(base, 'POST', '/sessions');
+  const { sessionId, password, hostToken } = reg.json;
+  const host = wsConnect(port);
+  await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
+  const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  const { claimId } = claim.json;
+  const opWs = wsConnect(port);
+  await wsAuth(opWs, { type: 'auth', role: 'operator', sessionId, token: admin.token, claimId });
+  const approvedP = opWs.wait((m) => m.type === 'approved');
+  await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: hostToken, body: { claimId, allow: true } });
+  assert.equal((await approvedP).claimId, claimId);
+
+  // коллега присоединяется существующим join-путём по паролю сеанса
+  const joined = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: joinedOp.token, body: { password } });
+  assert.equal(joined.status, 201);
+  assert.equal(joined.json.joined, true);
+  const joinedWs = wsConnect(port);
+  assert.equal((await wsAuth(joinedWs, {
+    type: 'auth', role: 'operator', sessionId, token: joinedOp.token, claimId: joined.json.claimId,
+  })).state, 'approved');
+
+  // его /end — выход, не завершение: left:true, сокет закрыт, хост получил operator-left
+  const opLeftP = host.wait((m) => m.type === 'operator-left' && m.claimId === joined.json.claimId);
+  const joinedCloseP = joinedWs.closeCode();
+  const leave = await api(base, 'POST', `/sessions/${sessionId}/end`, { token: joinedOp.token, body: {} });
+  assert.equal(leave.status, 200);
+  assert.equal(leave.json.ok, true);
+  assert.equal(leave.json.left, true);
+  assert.equal(await joinedCloseP, 1000);
+  assert.equal((await opLeftP).claimId, joined.json.claimId);
+
+  // запись удалена из session_operators; повторный вход и повторный /end — отказ
+  const db = new DatabaseSync(dbPath);
+  try {
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM session_operators WHERE session_id = ?').get(sessionId).n, 0);
+  } finally { db.close(); }
+  const reJoin = wsConnect(port);
+  await reJoin.opened;
+  reJoin.send(JSON.stringify({ type: 'auth', role: 'operator', sessionId, token: joinedOp.token, claimId: joined.json.claimId }));
+  assert.equal(await reJoin.closeCode(), 4003);
+  const again = await api(base, 'POST', `/sessions/${sessionId}/end`, { token: joinedOp.token, body: {} });
+  assert.equal(again.status, 403);
+
+  // сеанс жив: primary получает сигналы хоста
+  const gotP = opWs.wait((m) => m.type === 'signal' && m.data.description?.type === 'offer');
+  host.send(JSON.stringify({ type: 'signal', data: OFFER }));
+  assert.equal((await gotP).data.description.sdp, OFFER.description.sdp);
+
+  // регресс: /end от primary завершает сеанс для всех
+  const endHP = host.wait((m) => m.type === 'ended');
+  const endOP = opWs.wait((m) => m.type === 'ended');
+  const end = await api(base, 'POST', `/sessions/${sessionId}/end`, { token: admin.token, body: {} });
+  assert.equal(end.status, 200);
+  assert.equal(end.json.ok, true);
+  assert.equal(end.json.left, undefined);
+  assert.equal((await endHP).reason, 'ended');
+  assert.equal((await endOP).reason, 'ended');
 });

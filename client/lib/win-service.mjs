@@ -14,6 +14,8 @@
 // Логика отделена от koffi-клея (createScmParentLogic) и тестируется на
 // инъекциях без koffi и без Windows.
 
+import path from 'node:path';
+import fs from 'node:fs';
 import { envDiagSlice, maskJoinTokens } from './svc-diag.mjs';
 
 const SERVICE_WIN32_OWN_PROCESS = 0x10;
@@ -36,10 +38,35 @@ const RESTART_CAP_MS = 30000;
 const STABLE_RESET_MS = 60000;
 const MAX_RESTART_ATTEMPTS = 5;
 
+// Маркер «идёт установка обновления» (п. волны F): клиент перед quitAndInstall
+// создаёт ProgramData\EnotDesk\update-in-progress — установщик гасит ребёнка и
+// сам останавливает службу. Пока маркер свеж (UPDATE_MARKER_FRESH_MS от mtime),
+// родитель НЕ перезапускает ребёнка поверх установщика; протухший маркер
+// (установка не завершилась штатно) игнорируется — агент запускается как обычно.
+export const UPDATE_MARKER_FRESH_MS = 120000;
+
+export function updateMarkerPath(env = process.env, platform = process.platform) {
+  if (platform !== 'win32') return null;
+  return path.win32.join(env.PROGRAMDATA || 'C:\\ProgramData', 'EnotDesk', 'update-in-progress');
+}
+
+// Свежесть по mtime, содержимое маркера не читается; lstat — сами ссылки
+// не следуем (папка ProgramData\EnotDesk защищена secureProgramDataDir).
+export function updateMarkerActive({ markerPath, fsApi = fs, now = () => Date.now(), freshMs = UPDATE_MARKER_FRESH_MS } = {}) {
+  if (!markerPath) return false;
+  try {
+    const st = fsApi.lstatSync(markerPath);
+    return now() - st.mtimeMs < freshMs;
+  } catch {
+    return false; // нет файла (или не читается) — установка не идёт
+  }
+}
+
 // Создаёт обработчики жизненного цикла службы. Все побочные эффекты — через
 // инъекции: setStatus(code, {waitHint}) — SetServiceStatus; spawnChild(onExit) /
-// killChild() — управление дочерним процессом; log — консоль/журнал.
-export function createScmParentLogic({ setStatus = () => {}, spawnChild = () => {}, killChild = () => {}, log = console } = {}) {
+// killChild() — управление дочерним процессом; updateInProgress() — маркер
+// установки обновления; log — консоль/журнал.
+export function createScmParentLogic({ setStatus = () => {}, spawnChild = () => {}, killChild = () => {}, updateInProgress = () => false, log = console } = {}) {
   const state = {
     statusHandle: null,
     childRunning: false,
@@ -56,6 +83,20 @@ export function createScmParentLogic({ setStatus = () => {}, spawnChild = () => 
   const onChildExit = () => {
     state.childRunning = false;
     if (state.stopping) return;
+    // Идёт установка обновления: ребёнка гасит установщик и затем остановит
+    // службу сам — не перекрываем его заново spawned агентом. Попытка в счёт
+    // рестартов не идёт; через окно свежести маркера (если установщик не
+    // остановил службу) перезапуск всё же происходит — иначе служба висела бы
+    // «RUNNING» с мёртвым ребёнком навсегда.
+    if (updateInProgress()) {
+      log.warn?.(`[svc] дочерний агент завершился при установке обновления — перезапуск отложен на ${UPDATE_MARKER_FRESH_MS} мс`);
+      clearRestart();
+      state.restartTimer = setTimeout(() => {
+        state.restartTimer = null;
+        spawnOnce();
+      }, UPDATE_MARKER_FRESH_MS);
+      return;
+    }
     if (state.startedAt && Date.now() - state.startedAt > STABLE_RESET_MS) state.restartAttempt = 0;
     if (state.restartAttempt >= MAX_RESTART_ATTEMPTS) {
       // Перманентное падение ребёнка: честный STOPPED вместо вечного «RUNNING»
@@ -223,6 +264,7 @@ export async function runAsScmParent({ serviceName = 'EnotDeskAgent', childArgv 
 
   const logic = createScmParentLogic({
     setStatus,
+    updateInProgress: () => updateMarkerActive({ markerPath: updateMarkerPath() }),
     spawnChild: (onExit) => {
       // argv может нести join-ссылку с одноразовым токеном — в лог он не идёт
       // (контракт svc-diag, ревью v0.4.6: маска была только в main.mjs)

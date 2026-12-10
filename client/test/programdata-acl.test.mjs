@@ -152,3 +152,20 @@ test('svc-diag: не пишет в журнал-ссылку и в папку-с
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Волна F (P2-5): первая строка svc-diag идёт в буфер и сбрасывается в
+// svc-ветке ПОСЛЕ secureProgramDataDir — SYSTEM не пишет в ProgramData до
+// выставления прав. main.mjs под Electron не исполняется — source-контракт.
+test('main.mjs: svc-diag первая строка — буфер, сброс в svc-ветке после ACL', () => {
+  const main = fs.readFileSync(path.join(import.meta.dirname, '..', 'main.mjs'), 'utf8');
+  // маркер пид-строки буферизуется, а не пишется сразу
+  const pidLine = main.indexOf("svcDiagDefer('main', `pid=");
+  const branchStart = main.indexOf("process.env.EDESK_AGENT_SVC === '1'");
+  assert.ok(pidLine > 0 && branchStart > pidLine, 'буфер заведён до ветки службы');
+  assert.doesNotMatch(main.slice(0, branchStart), /svcDiag\.write\('main', `pid=/, 'до ветки службы прямой записи нет');
+  const branch = main.slice(branchStart, main.indexOf('EDESK_AGENT_SVC не доставлен'));
+  const aclCall = branch.indexOf('const acl = secureProgramDataDir();');
+  const flush = branch.indexOf('pendingSvcDiag.splice(0)) svcDiag.write(tag, msg)');
+  assert.ok(aclCall > 0, 'svc-ветка вызывает secureProgramDataDir');
+  assert.ok(flush > aclCall, 'сброс буфера — ПОСЛЕ выставления ACL');
+});

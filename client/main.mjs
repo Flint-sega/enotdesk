@@ -37,6 +37,7 @@ import {
   shouldNotify as chatWidgetShouldNotify,
 } from './lib/chat-widget.mjs';
 import { createSessionSpawner, helperLaunchPlan } from './lib/session-spawn.mjs';
+import { updateMarkerPath } from './lib/win-service.mjs';
 import { createVideoHost } from './lib/video-host.mjs';
 import { inputEventToCommands } from './lib/input-translate.mjs';
 import { resolveConsoleUser, noNewPrivs } from './lib/console-user.mjs';
@@ -62,9 +63,16 @@ const bootMarks = { imports: Math.round(performance.now()) };
 // Environment REG_MULTI_SZ не доставлен процессу (гипотеза №1) либо диспетчер
 // отверг таблицу (№2б); различаем по следующим строкам.
 const svcDiag = createSvcDiag();
+// Волна F (P2-5): первая строка диагностики больше не пишется в ProgramData
+// ДО выставления прав — она буферизуется. В svc-ветке сброс идёт ПОСЛЕ
+// secureProgramDataDir (SYSTEM не пишет в ProgramData до ACL); на остальных
+// путях сброс сразу после ветки службы (у ребёнка родитель уже выставил ACL,
+// у GUI-клиента — прежнее поведение, SYSTEM там нет).
+const pendingSvcDiag = [];
+const svcDiagDefer = (tag, msg) => { pendingSvcDiag.push([tag, msg]); };
 // argv может нести join-ссылку с одноразовым токеном — в лог он не идёт
 // (контракт svc-diag: секреты не пишутся, ревью v0.4.4)
-svcDiag.write('main', `pid=${process.pid} exec="${process.execPath}" argv=${maskJoinTokens(JSON.stringify(process.argv))} env[${envDiagSlice()}]`);
+svcDiagDefer('main', `pid=${process.pid} exec="${process.execPath}" argv=${maskJoinTokens(JSON.stringify(process.argv))} env[${envDiagSlice()}]`);
 
 // Локаль (лаба 05.10 + ревизия 06.10): принудительный --lang=en-US здесь
 // ЗАПРЕЩЁН. app.getLocale() до ready возвращает пустую строку у ВСЕХ (проба на
@@ -111,6 +119,8 @@ try {
 if (process.env.EDESK_AGENT_SVC === '1' && process.platform === 'win32') {
   // P2-5 (ревью 22.10): до первой записи от SYSTEM — права на ProgramData\EnotDesk
   const acl = secureProgramDataDir();
+  // ACL выставлен — теперь можно писать: буфер первой строки + отчёт об ACL
+  for (const [tag, msg] of pendingSvcDiag.splice(0)) svcDiag.write(tag, msg);
   svcDiag.write('svc', 'svc-ветка вошла (EDESK_AGENT_SVC=1 доставлен)');
   svcDiag.write('svc', `ProgramData\\EnotDesk: ${acl.ok ? 'права выставлены' : `права НЕ выставлены (шаг ${acl.step}: ${acl.error})`}${acl.moved ? `; подменённая папка отодвинута в ${acl.moved}` : ''}${acl.removed.length ? `; удалены ссылки: ${acl.removed.join(', ')}` : ''}`);
   try {
@@ -133,6 +143,7 @@ if (process.env.EDESK_AGENT_SVC === '1' && process.platform === 'win32') {
 // пошёл как обычный GUI-клиент, SCM не дождётся отчёта (7009/1053).
 // Ребёнок службы (EDESK_AGENT=1, SESSIONNAME=Services унаследованы) сюда тоже
 // доходит штатно — это НЕ сигнал о недоставке (ревью v0.4.4).
+for (const [tag, msg] of pendingSvcDiag.splice(0)) svcDiag.write(tag, msg);
 if (process.platform === 'win32' && process.env.EDESK_AGENT !== '1' && process.argv.some((a) => /EnotDesk\.exe/i.test(a)) && process.env.SESSIONNAME === 'Services') {
   svcDiag.write('main', `ВНИМАНИЕ: svc-ветка НЕ вошла, запущены как служба. env[${envDiagSlice()}]`);
 }
@@ -315,6 +326,10 @@ function startJoin(parsed) {
   const saved = saveSettings();
   if (!saved.ok) console.error(`[enotdesk] join: не удалось сохранить адрес сервера: ${saved.error}`);
   api = makeApi();
+  // Волна F: смена сервера — как в enot:setServerUrl — окно оператора показывает
+  // страницу прежнего сервера, закрываем (в join-пути чека не было: оператор
+  // оставался залогинен на старый сервер после его подмены)
+  if (operatorOrigin && operatorWindowUrls(settings.serverUrl)?.origin !== operatorOrigin) closeOperatorWindow();
   pendingJoin = { server: settings.serverUrl, token: parsed.token };
   if (win && !win.isDestroyed()) {
     // Гвард (приёмка 02.10): во время одобренного сеанса окно — рабочий инструмент
@@ -679,6 +694,26 @@ function startAgentUpdater(agent) {
   let downloaded = null;
   let installing = false;
   let idleTimer = null;
+  // Маркер «идёт установка обновления» (Windows, ProgramData\EnotDesk\update-in-progress):
+  // quitAndInstall гасит этот процесс и запускает установщик — пока маркер свеж,
+  // SCM-родитель (win-service.mjs) не перезапускает ребёнка поверх установщика.
+  // Снимается при ошибке установки (onError/синхронный throw) и на старте агента.
+  const markerPath = updateMarkerPath();
+  const markUpdateInProgress = (on, why) => {
+    if (!markerPath) return; // не Windows — родитель перезапускает без окна
+    try {
+      if (on) {
+        fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+        fs.writeFileSync(markerPath, `${pkg.version ?? ''}\n${new Date().toISOString()}\n`);
+      } else {
+        fs.rmSync(markerPath, { force: true });
+      }
+      bootLog.write('update', `агент: маркер установки ${on ? 'выставлен' : 'снят'} (${why})`);
+    } catch (e) {
+      bootLog.write('update', `агент: маркер установки не ${on ? 'выставлен' : 'снят'} (${e?.message ?? e})`);
+    }
+  };
+  markUpdateInProgress(false, 'старт агента'); // мог остаться от прошлой установки
   const installWhenIdle = () => {
     if (!downloaded || installing) return;
     const state = agent?.status?.();
@@ -689,9 +724,11 @@ function startAgentUpdater(agent) {
     installing = true;
     bootLog.write('update', `агент: версия ${downloaded} скачана, активных сеансов нет — запускаю установку`);
     try {
+      markUpdateInProgress(true, `версия ${downloaded}`);
       autoUpdater.quitAndInstall(true, true);
     } catch (e) {
       installing = false;
+      markUpdateInProgress(false, `quitAndInstall ошибка (${e?.message ?? e})`);
       bootLog.write('update', `агент: quitAndInstall ошибка (${e?.message ?? e})`);
     }
   };
@@ -705,7 +742,15 @@ function startAgentUpdater(agent) {
     installWhenIdle();
     if (!idleTimer) idleTimer = setInterval(installWhenIdle, 15_000);
   };
-  const onError = (e) => bootLog.write('update', `агент: ошибка updater (${e?.message ?? e})`);
+  const onError = (e) => {
+    bootLog.write('update', `агент: ошибка updater (${e?.message ?? e})`);
+    if (installing) {
+      // асинхронный сбой electron-updater при quitAndInstall уходит сюда — флаг
+      // «идёт установка» не должен залипать навсегда
+      installing = false;
+      markUpdateInProgress(false, 'ошибка updater');
+    }
+  };
   autoUpdater.on('update-available', onAvailable);
   autoUpdater.on('update-downloaded', onDownloaded);
   autoUpdater.on('error', onError);

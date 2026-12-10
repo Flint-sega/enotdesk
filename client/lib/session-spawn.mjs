@@ -128,24 +128,46 @@ export function createSessionSpawner({ koffi, log = console, tokenMode = 'user' 
       }
       try {
         const utf16 = (s) => Buffer.concat([Buffer.from(s, 'utf16le'), Buffer.from([0, 0])]);
-        // plain-объект: _Inout_ — koffi пакует вход (cb, lpDesktop) и пишет выход
-        const si = {
-          cb: koffi.sizeof('EdeskStartupInfoW'),
-          lpReserved: null,
-          lpDesktop: utf16(desktop),
-          lpTitle: null,
-          dwX: 0, dwY: 0, dwXSize: 0, dwYSize: 0,
-          dwXCountChars: 0, dwYCountChars: 0, dwFillAttribute: 0, dwFlags: 0,
-          wShowWindow: 0, cbReserved2: 0, lpReserved2: null,
-          hStdInput: null, hStdOutput: null, hStdError: null,
+        // plain-объект: _Inout_ — koffi пакует вход (cb, lpDesktop) и пишет выход.
+        // Свежие si/pi на каждую попытку: koffi пишет в них выход CreateProcess,
+        // переиспользование структуры после отказа — мусор вместо хэндлов.
+        const attempt = (tok) => {
+          const si = {
+            cb: koffi.sizeof('EdeskStartupInfoW'),
+            lpReserved: null,
+            lpDesktop: utf16(desktop),
+            lpTitle: null,
+            dwX: 0, dwY: 0, dwXSize: 0, dwYSize: 0,
+            dwXCountChars: 0, dwYCountChars: 0, dwFillAttribute: 0, dwFlags: 0,
+            wShowWindow: 0, cbReserved2: 0, lpReserved2: null,
+            hStdInput: null, hStdOutput: null, hStdError: null,
+          };
+          const pi = { hProcess: null, hThread: null, dwProcessId: 0, dwThreadId: 0 };
+          return { pi, ok: dll.createAsUser(tok, utf16(exePath), utf16(commandLine),
+            null, null, false, CREATE_FLAGS, null, null, si, pi) };
         };
-        const pi = { hProcess: null, hThread: null, dwProcessId: 0, dwThreadId: 0 };
-        const spawned = dll.createAsUser(token, utf16(exePath), utf16(commandLine),
-          null, null, false, CREATE_FLAGS, null, null, si, pi);
-        if (!spawned) return { ok: false, reason: 'create-failed' };
-        try { dll.closeHandle(pi.hProcess); } catch { /* хэндл не выделился */ }
-        try { dll.closeHandle(pi.hThread); } catch { /* хэндл не выделился */ }
-        return tokenMode === 'system' ? { ok: true, pid: pi.dwProcessId, token: kind } : { ok: true, pid: pi.dwProcessId };
+        let r = attempt(token);
+        let finalKind = kind;
+        // Волна F: отказ createAsUser от SYSTEM не значит «нет сеанса» — рабочий
+        // стол/политика могли отвергнуть именно SYSTEM. Один честный повтор с
+        // токеном пользователя (прежний путь ADR 0027) вместо провала сеанса.
+        if (!r.ok && kind === 'system') {
+          log.warn?.('session-spawn: CreateProcessAsUser от SYSTEM не удался — один повтор с токеном пользователя');
+          const userBuf = Buffer.alloc(8); // место под HANDLE (_Out_)
+          if (dll.queryUserToken(sessionId, userBuf)) {
+            const userToken = koffi.decode(userBuf, 0, 'void *');
+            try {
+              r = attempt(userToken);
+              if (r.ok) finalKind = 'user';
+            } finally {
+              try { dll.closeHandle(userToken); } catch { /* токен уже мёртв */ }
+            }
+          }
+        }
+        if (!r.ok) return { ok: false, reason: 'create-failed' };
+        try { dll.closeHandle(r.pi.hProcess); } catch { /* хэндл не выделился */ }
+        try { dll.closeHandle(r.pi.hThread); } catch { /* хэндл не выделился */ }
+        return tokenMode === 'system' ? { ok: true, pid: r.pi.dwProcessId, token: finalKind } : { ok: true, pid: r.pi.dwProcessId };
       } finally {
         try { dll.closeHandle(token); } catch { /* токен уже мёртв */ }
       }

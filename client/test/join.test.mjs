@@ -234,3 +234,16 @@ test('main.mjs: смена сервера по join-ссылке — тольк�
   assert.match(confirm, /return r\.response === 0;/);
   assert.match(confirm, /catch \{\s*return false;/, 'нет диалога — сервер не меняется');
 });
+
+// Волна F: join-путь закрывал окно оператора не так, как IPC-путь setServerUrl —
+// окно оператора оставалось на странице прежнего сервера после подмены адреса.
+test('main.mjs: startJoin закрывает окно оператора с origin прежнего сервера (как enot:setServerUrl)', () => {
+  const mainJs = readFileSync(path.join(root, 'main.mjs'), 'utf8');
+  const startJoin = mainJs.slice(mainJs.indexOf('function startJoin(parsed)'), mainJs.indexOf('function flushPendingInvite'));
+  assert.match(startJoin, /settings\.serverUrl = parsed\.server;/);
+  assert.match(startJoin, /operatorWindowUrls\(settings\.serverUrl\)\?\.origin !== operatorOrigin\)[\s\S]{0,120}closeOperatorWindow\(\)/,
+    'join-путь сверяет origin окна оператора и закрывает его');
+  const ipc = mainJs.slice(mainJs.indexOf("ipcMain.handle('enot:setServerUrl'"), mainJs.indexOf("ipcMain.handle('enot:installAgentService'"));
+  assert.match(ipc, /operatorWindowUrls\(settings\.serverUrl\)\?\.origin !== operatorOrigin\) closeOperatorWindow\(\)/,
+    'IPC-путь — эталон чека, формы не должны разойтись');
+});

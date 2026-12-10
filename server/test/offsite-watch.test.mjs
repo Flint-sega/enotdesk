@@ -237,8 +237,11 @@ test('watch-server check: дополнительная база — возрас
   dump(fresh, 'tk-', 5);
   const stale = extraDir(s, 'stale');
   dump(stale, 'tk-', 30);
+  // WATCH_DISK_MAX=100: diskUsedPct в status — реальная занятость диска стенда;
+  // на машине с полным диском проверка «диск занят» красила тесты, которые
+  // приёмкой её не считают. WATCH_DISK_MAX поддержан watch-server.sh (default 90).
   const cfg = conf(s.dir, [`WATCH_URL=${h.base}`, 'WATCH_SSH=root@server', `WATCH_SSH_BIN=${s.ssh}`,
-    `WATCH_PING_CHECK=${h.base}/ping/c`, 'WATCH_RETRY_SEC=0']);
+    `WATCH_PING_CHECK=${h.base}/ping/c`, 'WATCH_RETRY_SEC=0', 'WATCH_DISK_MAX=100']);
 
   let r = await run('bash', [WATCH, 'check', cfg], { ...s.env, ENOT_OFFSITE_EXTRA: `${fresh}/tk-` });
   assert.equal(r.code, 0, r.stdout.toString() + r.stderr);
@@ -260,8 +263,10 @@ test('watch-server check: всё в порядке — пинг успеха; he
   const s = stand(t);
   const h = await fakeHttp(t);
   dump(s.backups, 'enotdesk-', 4);
+  // WATCH_DISK_MAX=100 — как в тесте доп. базы: реальная занятость диска стенда
+  // не должна красить тест, проверяющий health/пинг
   const cfg = conf(s.dir, [`WATCH_URL=${h.base}`, `WATCH_SSH=root@server`, `WATCH_SSH_BIN=${s.ssh}`,
-    `WATCH_PING_CHECK="${h.base}/ping/check-uuid"`, 'WATCH_RETRY_SEC=0']);
+    `WATCH_PING_CHECK="${h.base}/ping/check-uuid"`, 'WATCH_RETRY_SEC=0', 'WATCH_DISK_MAX=100']);
   let r = await run('bash', [WATCH, 'check', cfg], s.env);
   assert.equal(r.code, 0, r.stdout.toString() + r.stderr);
   assert.equal(h.pings.at(-1).url, '/ping/check-uuid');

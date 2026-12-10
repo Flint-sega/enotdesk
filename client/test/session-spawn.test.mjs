@@ -49,7 +49,10 @@ function makeKoffi(script) {
                 const pi = args[10];
                 script.gotSi = si;
                 script.gotToken = args[0];
+                (script.tokens ??= []).push(args[0]);
+                script.createCalls = (script.createCalls ?? 0) + 1;
                 if (script.spawnOk === false) return false;
+                if (script.spawnFailFirst && script.createCalls <= script.spawnFailFirst) return false;
                 pi.dwProcessId = script.spawnPid ?? 4242;
                 return true;
               }
@@ -156,6 +159,41 @@ test('tokenMode system без вошедшего пользователя: SYSTE
   const { spawnInConsoleSession } = createSessionSpawner({ koffi: koffiMock, tokenMode: 'system' });
   const r = await spawnInConsoleSession({ exePath: 'C:\\x\\helper.exe', commandLine: 'x --token abc' });
   assert.equal(r.ok, true, 'экран входа без пользователя — хелпер всё равно запускается');
+});
+
+// Волна F: отказ createAsUser с полученным SYSTEM-токеном — один повтор с
+// токеном пользователя (прежний путь ADR 0027), а не провал сеанса.
+test('tokenMode system: createAsUser от SYSTEM отказал — один повтор с токеном пользователя', async () => {
+  const warns = [];
+  const script = { ...SCRIPT, spawnFailFirst: 1 };
+  const { koffiMock } = makeKoffi(script);
+  const { spawnInConsoleSession } = createSessionSpawner({ koffi: koffiMock, tokenMode: 'system', log: { warn: (m) => warns.push(m) } });
+  const r = await spawnInConsoleSession({ exePath: 'C:\\x\\helper.exe', commandLine: 'x --token abc' });
+  assert.deepEqual(r, { ok: true, pid: 4242, token: 'user' }, 'сеанс запущен, режим токена — пользователь');
+  assert.deepEqual(script.tokens, [0x5252, 0xdeadbeef], 'первая попытка SYSTEM-дубликатом, вторая — токеном пользователя');
+  assert.equal(script.createCalls, 2, 'ровно один повтор, не каскад');
+  assert.ok(script.closed.includes(0xdeadbeef), 'токен пользователя закрыт после попытки');
+  assert.ok(script.closed.includes(0x5151) && script.closed.includes(0x5252), 'свой токен и дубликат закрыты');
+  assert.match(warns.join(' '), /повтор с токеном пользователя/);
+});
+
+test('tokenMode system: обе попытки отказали — честный create-failed', async () => {
+  const script = { ...SCRIPT, spawnOk: false };
+  const { koffiMock } = makeKoffi(script);
+  const { spawnInConsoleSession } = createSessionSpawner({ koffi: koffiMock, tokenMode: 'system' });
+  const r = await spawnInConsoleSession({ exePath: 'C:\\x\\helper.exe', commandLine: 'x --token abc' });
+  assert.deepEqual(r, { ok: false, reason: 'create-failed' });
+  assert.equal(script.createCalls, 2, 'повтор был, но оба отказа');
+  assert.ok(script.closed.includes(0xdeadbeef), 'токен пользователя закрыт и при отказе');
+});
+
+test('tokenMode user: createAsUser отказал — повтора нет, create-failed', async () => {
+  const script = { ...SCRIPT, spawnOk: false };
+  const { koffiMock } = makeKoffi(script);
+  const { spawnInConsoleSession } = createSessionSpawner({ koffi: koffiMock, tokenMode: 'user' });
+  const r = await spawnInConsoleSession({ exePath: 'C:\\x\\helper.exe', commandLine: 'x --token abc' });
+  assert.deepEqual(r, { ok: false, reason: 'create-failed' });
+  assert.equal(script.createCalls, 1, 'повтор только для system-режима');
 });
 
 test('helperLaunchPlan: SYSTEM только из Program Files; портативка/ProgramData — токен пользователя (security-review 21.10)', () => {
