@@ -86,6 +86,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // Progress marker of the last DXGI call inside make_dup() (see make_dup for
 // the encoding). Read by the stdout ticker: if a call wedges, the tick keeps
 // flowing (separate thread) and names the exact stuck call.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 static DUP_OP: AtomicU8 = AtomicU8::new(0);
@@ -1246,47 +1247,109 @@ pub fn consent_running() -> bool {
     }
 }
 
-/// Lock/secure-desktop indicator: the input desktop's NAME is compared with
-/// the calling thread's desktop name (GetThreadDesktop + GetUserObjectInformationW
-/// UOI_NAME, the same pattern as input_desktop_name_matches below). Under
-/// SYSTEM an openability probe is useless: OpenInputDesktop successfully opens
-/// even Winlogon, so "opened" would always report unlocked while the operator
-/// stares at the lock screen. A name mismatch (Winlogon vs Default) is the
-/// reliable secure/lock signal. Any failure to open or read a name is
-/// conservatively reported as locked=true. UAC consent.exe is tracked
-/// separately by consent_running().
-pub fn input_desktop_locked() -> bool {
+/// UOI_NAME of a desktop handle; None on error (the caller decides the
+/// verdict). Zero access handles are enough for the query.
+fn user_object_name(h: HANDLE) -> Option<String> {
     unsafe {
-        let thread_desk = match GetThreadDesktop(GetCurrentThreadId()) {
-            Ok(h) => h,
-            Err(_) => return true,
-        };
-        // Zero access is enough to query UOI_NAME (same as the D3 check below).
-        // The thread desktop handle must NOT be closed (system-owned).
+        let mut buf = [0u16; 96];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(h, UOI_NAME, Some(buf.as_mut_ptr().cast()), 192, Some(&mut needed))
+            .is_ok()
+        {
+            let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    }
+}
+
+/// The session input desktop's NAME via a handle-free open (zero access is
+/// enough to query UOI_NAME, same as the D3 check in input_desktop_name_matches).
+/// None on error.
+fn input_desktop_name() -> Option<String> {
+    unsafe {
         let input_desk =
             match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0)) {
                 Ok(h) if !h.is_invalid() => h,
-                _ => return true,
+                _ => return None,
             };
-        let name = |h: HANDLE| -> Option<String> {
-            let mut buf = [0u16; 96];
-            let mut needed = 0u32;
-            if GetUserObjectInformationW(h, UOI_NAME, Some(buf.as_mut_ptr().cast()), 192, Some(&mut needed))
-                .is_ok()
-            {
-                let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
-                Some(String::from_utf16_lossy(&buf[..len]))
-            } else {
-                None
-            }
-        };
-        let (thread_name, input_name) =
-            (name(HANDLE(thread_desk.0)), name(HANDLE(input_desk.0)));
+        let n = user_object_name(HANDLE(input_desk.0));
         let _ = CloseDesktop(input_desk);
-        match (thread_name, input_name) {
-            (Some(a), Some(b)) => a != b,
-            _ => true,
+        n
+    }
+}
+
+// Anchor for the lock indicator: the NAME of the desktop a freshly spawned
+// thread lands on, i.e. the PROCESS startup desktop. SetThreadDesktop is
+// per-thread, so no attach anywhere in this process (input thread startup,
+// capture-thread follow, D3 re-attach) can move the default away from it.
+static INPUT_DESKTOP_ANCHOR: OnceLock<String> = OnceLock::new();
+
+/// The anchor name for input_desktop_locked. Captured ONCE by a throwaway
+/// thread that never attaches; if that capture fails (spawn/panic/timeout --
+/// the two syscalls involved are non-blocking), the attempt is retried on the
+/// next call. A persistent failure degrades to the calling thread's own
+/// desktop name, i.e. exactly the attach-following semantics this probe
+/// deliberately avoids, until an anchor succeeds.
+fn desktop_anchor_name() -> Option<String> {
+    if let Some(a) = INPUT_DESKTOP_ANCHOR.get() {
+        return Some(a.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let spawned = std::thread::Builder::new()
+        .name("desktop-anchor".into())
+        .spawn(move || {
+            unsafe {
+                if let Ok(h) = GetThreadDesktop(GetCurrentThreadId()) {
+                    if let Some(n) = user_object_name(HANDLE(h.0)) {
+                        let _ = tx.send(n);
+                    }
+                }
+            }
+        });
+    if spawned.is_ok() {
+        // Wedge guard for the STATUS path (v0.6.0 приёмка), not an expected
+        // failure mode: the probe thread cannot block on these calls.
+        if let Ok(a) = rx.recv_timeout(Duration::from_secs(2)) {
+            let _ = INPUT_DESKTOP_ANCHOR.set(a.clone());
+            return Some(a);
         }
+    }
+    unsafe {
+        GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(|h| user_object_name(HANDLE(h.0)))
+    }
+}
+
+/// Lock/secure-desktop indicator: the input desktop's NAME is compared with a
+/// fixed anchor (see INPUT_DESKTOP_ANCHOR / desktop_anchor_name). Why not
+/// GetThreadDesktop of the CALLING thread: this function runs on the capture
+/// thread, which itself re-attaches to the current input desktop before every
+/// duplication recreation (ENOT_VIDEO_FOLLOW default on, ADR 0036) -- after
+/// the first attach caller==input even on Winlogon and the probe would always
+/// report unlocked (review of the W-5 fix). An openability probe is useless
+/// under SYSTEM anyway: OpenInputDesktop successfully opens even Winlogon.
+/// On the documented spawn paths (agent service / client start the helper via
+/// CreateProcessAsUserW without an lpDesktop override) the process startup
+/// desktop is the console session's WinSta0\Default (or the service station's
+/// "Default" under SYSTEM-in-session-0) -- both discriminate against the
+/// secure desktop, so a "Winlogon" anchor would require the helper to be
+/// literally started ON Winlogon (e.g. by winlogon.exe), which is not a spawn
+/// path we have. Mismatch (Winlogon vs anchor) => locked; match => not
+/// locked. Any failure to open, read a name or get an anchor is conservatively
+/// reported as locked=true. UAC consent.exe is tracked separately by
+/// consent_running().
+pub fn input_desktop_locked() -> bool {
+    let input_name = input_desktop_name();
+    let anchor = match desktop_anchor_name() {
+        Some(a) => a,
+        None => return true, // cannot tell: conservative
+    };
+    match input_name {
+        Some(n) => n != anchor,
+        None => true,
     }
 }
 
