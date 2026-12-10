@@ -1280,22 +1280,20 @@ fn input_desktop_name() -> Option<String> {
     }
 }
 
-// Anchor for the lock indicator: the NAME of the desktop a freshly spawned
-// thread lands on, i.e. the PROCESS startup desktop. SetThreadDesktop is
-// per-thread, so no attach anywhere in this process (input thread startup,
-// capture-thread follow, D3 re-attach) can move the default away from it.
+// Anchor for the lock indicator: the NAME of the desktop the helper's main
+// thread carried at startup, i.e. the PROCESS startup desktop (lpDesktop
+// "winsta0\default" of client/lib/session-spawn.mjs). SetThreadDesktop is
+// per-thread, so attaches elsewhere (input thread startup, capture-thread
+// follow, D3 re-attach) never move it.
 static INPUT_DESKTOP_ANCHOR: OnceLock<String> = OnceLock::new();
 
-/// The anchor name for input_desktop_locked. Captured ONCE by a throwaway
-/// thread that never attaches; if that capture fails (spawn/panic/timeout --
-/// the two syscalls involved are non-blocking), the attempt is retried on the
-/// next call. A persistent failure degrades to the calling thread's own
-/// desktop name, i.e. exactly the attach-following semantics this probe
-/// deliberately avoids, until an anchor succeeds.
-fn desktop_anchor_name() -> Option<String> {
-    if let Some(a) = INPUT_DESKTOP_ANCHOR.get() {
-        return Some(a.clone());
-    }
+/// One anchor capture: a throwaway thread reads ITS OWN desktop name. A new
+/// thread inherits the desktop of the CREATING thread, so this is a clean
+/// process-startup name only when called from a thread that never attached --
+/// main() before any attach-capable thread exists. Returns None on spawn
+/// failure or timeout; the two syscalls involved are non-blocking, the 2 s
+/// cap is a wedge guard for the calling path (v0.6.0 приёмка).
+fn capture_desktop_anchor() -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let spawned = std::thread::Builder::new()
         .name("desktop-anchor".into())
@@ -1308,13 +1306,50 @@ fn desktop_anchor_name() -> Option<String> {
                 }
             }
         });
-    if spawned.is_ok() {
-        // Wedge guard for the STATUS path (v0.6.0 приёмка), not an expected
-        // failure mode: the probe thread cannot block on these calls.
-        if let Ok(a) = rx.recv_timeout(Duration::from_secs(2)) {
-            let _ = INPUT_DESKTOP_ANCHOR.set(a.clone());
-            return Some(a);
+    if spawned.is_err() {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+/// Capture the lock-indicator anchor NOW. MUST be called from main() BEFORE
+/// the attach-capable threads start (the input thread attaches at its first
+/// line; the capture loop follows the input desktop before every duplication
+/// recreation): a capture taken later runs on a thread whose desktop may
+/// already BE the input desktop, and on a locked-console start that name is
+/// "Winlogon" -- pinned forever by the OnceLock, inverting locked for the
+/// whole session (review cf10598). Failure is non-fatal: main.rs logs it and
+/// the probe degrades (see desktop_anchor_name, where the poisoning risk of
+/// a late capture is spelled out).
+pub fn init_input_desktop_anchor() -> bool {
+    if INPUT_DESKTOP_ANCHOR.get().is_some() {
+        return true;
+    }
+    match capture_desktop_anchor() {
+        Some(a) => {
+            let _ = INPUT_DESKTOP_ANCHOR.set(a);
+            true
         }
+        None => false,
+    }
+}
+
+/// The anchor name for input_desktop_locked: the OnceLock set by
+/// init_input_desktop_anchor() in main(). Only when that init failed does
+/// this capture on the fly -- and a capture taken HERE runs on the calling
+/// (capture) thread, which may already be attached, so the name can be
+/// poisoned ("Winlogon") on a locked-console start; it is kept as best effort
+/// until a clean capture succeeds. The last resort is the calling thread's
+/// own desktop name, i.e. exactly the attach-following semantics this probe
+/// deliberately avoids. Do NOT move capture_desktop_anchor() to any other
+/// call site: only main() pre-attach is a clean source.
+fn desktop_anchor_name() -> Option<String> {
+    if let Some(a) = INPUT_DESKTOP_ANCHOR.get() {
+        return Some(a.clone());
+    }
+    if let Some(a) = capture_desktop_anchor() {
+        let _ = INPUT_DESKTOP_ANCHOR.set(a.clone());
+        return Some(a);
     }
     unsafe {
         GetThreadDesktop(GetCurrentThreadId())
@@ -1324,23 +1359,24 @@ fn desktop_anchor_name() -> Option<String> {
 }
 
 /// Lock/secure-desktop indicator: the input desktop's NAME is compared with a
-/// fixed anchor (see INPUT_DESKTOP_ANCHOR / desktop_anchor_name). Why not
-/// GetThreadDesktop of the CALLING thread: this function runs on the capture
-/// thread, which itself re-attaches to the current input desktop before every
-/// duplication recreation (ENOT_VIDEO_FOLLOW default on, ADR 0036) -- after
-/// the first attach caller==input even on Winlogon and the probe would always
-/// report unlocked (review of the W-5 fix). An openability probe is useless
-/// under SYSTEM anyway: OpenInputDesktop successfully opens even Winlogon.
-/// On the documented spawn paths (agent service / client start the helper via
-/// CreateProcessAsUserW without an lpDesktop override) the process startup
-/// desktop is the console session's WinSta0\Default (or the service station's
-/// "Default" under SYSTEM-in-session-0) -- both discriminate against the
-/// secure desktop, so a "Winlogon" anchor would require the helper to be
-/// literally started ON Winlogon (e.g. by winlogon.exe), which is not a spawn
-/// path we have. Mismatch (Winlogon vs anchor) => locked; match => not
-/// locked. Any failure to open, read a name or get an anchor is conservatively
-/// reported as locked=true. UAC consent.exe is tracked separately by
-/// consent_running().
+/// fixed anchor, captured once in main() BEFORE any attach-capable thread
+/// starts (see init_input_desktop_anchor / desktop_anchor_name; reviews of
+/// the W-5 fix). Why not GetThreadDesktop of the CALLING thread: this function
+/// runs on the capture thread, which itself re-attaches to the current input
+/// desktop before every duplication recreation (ENOT_VIDEO_FOLLOW default on,
+/// ADR 0036) -- after the first attach caller==input even on Winlogon and the
+/// probe would always report unlocked. An openability probe is useless under
+/// SYSTEM anyway: OpenInputDesktop successfully opens even Winlogon. On the
+/// documented spawn paths (agent service / client start the helper via
+/// CreateProcessAsUserW, session-spawn with lpDesktop "winsta0\default") the
+/// startup desktop is the console session's WinSta0\Default (or the service
+/// station's "Default" under SYSTEM-in-session-0) -- both discriminate
+/// against the secure desktop, so a "Winlogon" anchor can only come from a
+/// capture taken AFTER an attach (the marked degraded retry inside
+/// desktop_anchor_name), never from the clean init. Mismatch (Winlogon vs
+/// anchor) => locked; match => not locked. Any failure to open, read a name
+/// or get an anchor is conservatively reported as locked=true. UAC consent.exe
+/// is tracked separately by consent_running().
 pub fn input_desktop_locked() -> bool {
     let input_name = input_desktop_name();
     let anchor = match desktop_anchor_name() {
