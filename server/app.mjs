@@ -600,7 +600,12 @@ export function createServer(opts = {}) {
     db.prepare(`INSERT INTO relay_files (id, name, size, path, token_hash, created_by, created_at, expires_at)
                 VALUES (?,?,?,?,?,?,?,?)`)
       .run(id, name, total, filePath, sha256(dlToken), actor, new Date(cfg.nowMs()).toISOString(), expiresAt);
-    return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `/api/v1/relay/${id}?token=${dlToken}` });
+    // Ссылка получателю: страница клиента помощи живёт на file:// — относительный
+    // /api/... там становился file:///api/... и файл был мёртв. publicUrl задан —
+    // абсолютный (как у инвайтов); нет — относительный (веб-оператор same-origin
+    // и так работает). Формат и токен не меняются, только base.
+    const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
+    return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `${relayBase}/api/v1/relay/${id}?token=${dlToken}` });
   }
 
   function endSession(sessionId, reason) {
@@ -2460,7 +2465,13 @@ export function createServer(opts = {}) {
         if (!isHost && !rt.opSockets?.has(ws)) return ws.close(4002, 'bad-message');
         const name = typeof msg.name === 'string' ? msg.name.slice(0, 120) : '';
         const size = Number.isInteger(msg.size) && msg.size > 0 && msg.size <= 200 * 1024 * 1024 ? msg.size : 0;
-        const url = typeof msg.url === 'string' && msg.url.startsWith('/api/v1/relay/') && msg.url.length <= 500 ? msg.url : '';
+        // Ссылка релея: относительный путь ИЛИ абсолютный от publicUrl — upload
+        // при заданном publicUrl отдаёт абсолютную (file://-фикс страницы клиента
+        // помощи), отправители возвращают серверу то, что он сам выдал.
+        const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
+        const isRelayUrl = (u) => u.startsWith('/api/v1/relay/') ||
+          (relayBase !== '' && u.startsWith(`${relayBase}/api/v1/relay/`));
+        const url = typeof msg.url === 'string' && msg.url.length <= 500 && isRelayUrl(msg.url) ? msg.url : '';
         if (!name || !size || !url) return;
         const out = { type: 'file-link', name, size, url };
         if (isHost) { for (const opWs of rt.opSockets.keys()) send(opWs, out); }

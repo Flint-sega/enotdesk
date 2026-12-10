@@ -102,10 +102,18 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
 
     // file-link (v0.4.0): ссылка на файл в резервном релее — сервер релеит её
     // counterpart-стороне; allowlist полей, размер/имя ограничивает сервер.
+    // Ссылка — путь релея ИЛИ абсолютный URL с этим путём: при publicUrl сервер
+    // отдаёт абсолютную (file://-фикс), отправитель возвращает то, что выдал
+    // сервер. Строгую границу (только publicUrl) держит сервер на приёме.
     sendFileLink({ name, size, url }) {
       if (typeof name !== 'string' || !name || name.length > 120) throw new Error('Некорректное имя файла');
       if (!Number.isInteger(size) || size < 1) throw new Error('Некорректный размер файла');
-      if (typeof url !== 'string' || !url.startsWith('/api/v1/relay/') || url.length > 500) throw new Error('Некорректная ссылка');
+      const isRelayUrl = (u) => {
+        if (typeof u !== 'string' || u.length > 500) return false;
+        if (u.startsWith('/api/v1/relay/')) return true;
+        try { return new URL(u).pathname.startsWith('/api/v1/relay/'); } catch { return false; }
+      };
+      if (!isRelayUrl(url)) throw new Error('Некорректная ссылка');
       if (!ws || ws.readyState !== 1) throw new Error('Сигнальное соединение закрыто');
       ws.send(JSON.stringify({ type: 'file-link', name, size, url }));
     },
