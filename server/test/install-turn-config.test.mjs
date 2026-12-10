@@ -37,7 +37,8 @@ test('install-server.sh и docker: диапазон ретрансляции 491
 });
 
 test('docker coturn entrypoint: no-tls/no-dtls пишутся только при пустом TURN_TLS_PORT (иначе TLS не включается даже с сертификатами)', () => {
-  const entry = readFileSync(path.join(import.meta.dirname, '..', '..', 'docker', 'coturn', 'entrypoint.sh'), 'utf8');
+  // \r\n → \n: на windows-чекауте иначе slice heredoc глотает хвост файла (indexOf('\nEOF\n') = -1)
+  const entry = readFileSync(path.join(import.meta.dirname, '..', '..', 'docker', 'coturn', 'entrypoint.sh'), 'utf8').replace(/\r\n/g, '\n');
   const heredoc = entry.slice(entry.indexOf('cat > /run/turnserver.conf <<EOF'), entry.indexOf('\nEOF\n'));
   assert.ok(!/\bno-(tls|dtls)\b/.test(heredoc), 'выключатели не в безусловном heredoc');
   assert.match(
@@ -48,7 +49,8 @@ test('docker coturn entrypoint: no-tls/no-dtls пишутся только пр�
 });
 
 test('docker enotdesk entrypoint: гейты TLS-подстановки по ENOT_TURN_TLS_PORT, HOST дефолтится из DOMAIN/TURN_HOST', () => {
-  const entry = readFileSync(path.join(import.meta.dirname, '..', '..', 'docker', 'enotdesk', 'entrypoint.sh'), 'utf8');
+  // \r\n → \n: единое чтение с coturn-тестом выше (windows-чекаут отдаёт CRLF)
+  const entry = readFileSync(path.join(import.meta.dirname, '..', '..', 'docker', 'enotdesk', 'entrypoint.sh'), 'utf8').replace(/\r\n/g, '\n');
   // Сырой TURN_TLS_PORT в контейнер enotdesk не передаётся (compose отдаёт только
   // ENOT_*): гейт по нему мёртв — HOST не подставлялся, сервер падал на fail-fast
   assert.doesNotMatch(entry, /(?<!ENOT_)TURN_TLS_PORT/, 'в enotdesk-контейнере сырого TURN_TLS_PORT нет');
