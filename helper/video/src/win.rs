@@ -6,7 +6,7 @@
 
 use windows::core::{Interface, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GENERIC_ALL, GENERIC_READ, HANDLE, HGLOBAL, HMODULE, LPARAM,
+    CloseHandle, GetLastError, GENERIC_ALL, HANDLE, HGLOBAL, HMODULE, LPARAM,
     POINT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
@@ -1079,18 +1079,21 @@ fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> (bool, String) {
 }
 
 /// Product positioning path (rev-3b, X-series fact): the absolute move goes
-/// through SetCursorPos in virtual-desktop pixels. SendInput absolute moves
-/// are REJECTED by the system (return 0) on Basic Display Adapter VMs in both
-/// spawn contexts, while SetCursorPos on the same attached thread demonstrably
-/// moves the cursor. Buttons, wheel and keys stay on SendInput until the
-/// rev-3b matrix says otherwise.
+/// through SetCursorPos. SendInput absolute moves are REJECTED by the system
+/// (return 0) on Basic Display Adapter VMs in both spawn contexts, while
+/// SetCursorPos on the same attached thread demonstrably moves the cursor.
+/// Normalized coordinates map onto the PRIMARY monitor (origin 0,0,
+/// SM_CXSCREEN/SM_CYSCREEN): that is exactly the region the DXGI/GDI capture
+/// streams to the operator, so the cursor always lands on the watched picture
+/// instead of being stretched over the whole virtual desktop. Buttons, wheel
+/// and keys stay on SendInput until the rev-3b matrix says otherwise.
 pub fn mouse_move_cursor(x01: f64, y01: f64) -> (bool, String) {
-    let (vx, vy, cx, cy) = virtual_desktop_metrics();
-    if cx == 0 || cy == 0 {
-        return (false, "zero virtual desktop metrics".into());
+    let (w, h) = primary_screen_size();
+    if w == 0 || h == 0 {
+        return (false, "zero primary screen metrics".into());
     }
-    let x_px = vx as f64 + (x01 * cx as f64).round();
-    let y_px = vy as f64 + (y01 * cy as f64).round();
+    let x_px = (x01 * w as f64).round();
+    let y_px = (y01 * h as f64).round();
     unsafe {
         match SetCursorPos(x_px as i32, y_px as i32) {
             Ok(()) => (true, String::new()),
@@ -1243,23 +1246,46 @@ pub fn consent_running() -> bool {
     }
 }
 
-/// Lock/secure-desktop indicator: OpenInputDesktop fails (or returns NULL)
-/// exactly when the input desktop is not ours to open (lock screen, UAC).
+/// Lock/secure-desktop indicator: the input desktop's NAME is compared with
+/// the calling thread's desktop name (GetThreadDesktop + GetUserObjectInformationW
+/// UOI_NAME, the same pattern as input_desktop_name_matches below). Under
+/// SYSTEM an openability probe is useless: OpenInputDesktop successfully opens
+/// even Winlogon, so "opened" would always report unlocked while the operator
+/// stares at the lock screen. A name mismatch (Winlogon vs Default) is the
+/// reliable secure/lock signal. Any failure to open or read a name is
+/// conservatively reported as locked=true. UAC consent.exe is tracked
+/// separately by consent_running().
 pub fn input_desktop_locked() -> bool {
     unsafe {
-        // GENERIC_READ is the documented minimum for an openability probe of
-        // the input desktop; the handle is closed immediately via CloseDesktop.
-        let want = DESKTOP_ACCESS_FLAGS(GENERIC_READ.0);
-        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, want) {
-            Err(_) => true, // could not open: secure desktop is active
-            Ok(h) => {
-                if h.is_invalid() {
-                    true
-                } else {
-                    let _ = CloseDesktop(h);
-                    false
-                }
+        let thread_desk = match GetThreadDesktop(GetCurrentThreadId()) {
+            Ok(h) => h,
+            Err(_) => return true,
+        };
+        // Zero access is enough to query UOI_NAME (same as the D3 check below).
+        // The thread desktop handle must NOT be closed (system-owned).
+        let input_desk =
+            match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0)) {
+                Ok(h) if !h.is_invalid() => h,
+                _ => return true,
+            };
+        let name = |h: HANDLE| -> Option<String> {
+            let mut buf = [0u16; 96];
+            let mut needed = 0u32;
+            if GetUserObjectInformationW(h, UOI_NAME, Some(buf.as_mut_ptr().cast()), 192, Some(&mut needed))
+                .is_ok()
+            {
+                let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+                Some(String::from_utf16_lossy(&buf[..len]))
+            } else {
+                None
             }
+        };
+        let (thread_name, input_name) =
+            (name(HANDLE(thread_desk.0)), name(HANDLE(input_desk.0)));
+        let _ = CloseDesktop(input_desk);
+        match (thread_name, input_name) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
         }
     }
 }
