@@ -1453,7 +1453,20 @@ function registerIpc() {
     guard(e);
     if (typeof operation !== 'string') throw new Error('Некорректная операция');
     if (payload !== undefined && (payload === null || typeof payload !== 'object')) throw new Error('Некорректные данные запроса');
-    const result = await api.request(operation, payload ?? {});
+    const currentApi = api;
+    const result = await currentApi.request(operation, payload ?? {});
+    // Гостевая помощь без аккаунта: приглашение копируется в буфер как ссылка
+    // на /operator#guest=… — помощник открывает её в обычном браузере.
+    if (operation === 'session.guest-invite' && result.status === 201) {
+      if (api !== currentApi || currentApi.hostSessionId !== payload?.sessionId) return { status: 409 };
+      const { invite, expiresAt } = result.body;
+      const urls = operatorWindowUrls(settings.serverUrl);
+      if (!urls || typeof invite !== 'string' || !/^\d{9}\.[A-Za-z0-9_-]{43}$/.test(invite)) {
+        throw new Error('Invalid guest invitation');
+      }
+      clipboard.writeText(`${urls.operator}#guest=${encodeURIComponent(invite)}`);
+      return { status: 201, body: { expiresAt } };
+    }
     // Keep-awake на время помощи (тёмный экран/замороженный ввод на ночной
     // машине — приёмка 02.10): дисплей и система бодрствуют от создания сеанса
     // до его завершения; на не-Windows/без koffi — no-op внутри либы.
