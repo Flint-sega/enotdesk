@@ -1005,7 +1005,9 @@ async function sendFile(file) {
         headers: {
           authorization: `Bearer ${token}`,
           'content-type': 'application/octet-stream',
-          'x-file-name': file.name,
+          // имя в шапке — percent-encoding: сервер делает decodeURIComponent;
+          // кириллица сырыми байтами доезжала мокрей, % в имени терялся (F2)
+          'x-file-name': encodeURIComponent(file.name.slice(0, 200)),
         },
         body: buf,
       });

@@ -1220,6 +1220,29 @@ test('machines API: favorite POST/DELETE за RBAC; claim ставит lastClaim
   assert.equal(list2.json.items[0].favorite, false);
 });
 
+// F3 (ревью 11.12): «недавние сверху» по всей таблице, а не по текущей странице
+test('machines: sort=recent ставит недавно клеймленную машину выше страницы created_at', async (t) => {
+  const { base, admin } = await setup(t);
+  const ids = [];
+  for (const name of ['А-первая', 'Б-вторая', 'В-третья']) {
+    const { created } = await onboardAndRegister(base, admin, { name });
+    ids.push(created.machine.id);
+  }
+  // клеймим только последнюю по created_at (В): при limit=2 она не входит
+  // в первую страницу списка created_at, который раньше и сортировался
+  const claim = await api(base, 'POST', `/machines/${ids[2]}/claim`, { token: admin.token, body: { reason: 'Проверка F3' } });
+  assert.equal(claim.status, 201);
+  const recent = await api(base, 'GET', '/machines?sort=recent&limit=2', { token: admin.token });
+  assert.equal(recent.status, 200);
+  assert.equal(recent.json.items[0].id, ids[2], 'недавно клеймленная — первая, хотя она вне страницы created_at');
+  assert.equal(recent.json.items[1].id, ids[0], 'далее порядок регистрации');
+  const page2 = await api(base, 'GET', '/machines?sort=recent&limit=2&offset=2', { token: admin.token });
+  assert.deepEqual(page2.json.items.map((m) => m.id), [ids[1]], 'вторая страница recent — остаток по created_at');
+  // без sort — прежний порядок по created_at
+  const plain = await api(base, 'GET', '/machines?limit=2', { token: admin.token });
+  assert.deepEqual(plain.json.items.map((m) => m.id), [ids[0], ids[1]]);
+});
+
 // Ревью 10.10: лимит toast списывался ДО проверки аутентификации — аноним
 // выжигал IP-бакет (10/мин), общий с операторами за тем же egress. Как у
 // claim/wol: лимит только после auth+RBAC.

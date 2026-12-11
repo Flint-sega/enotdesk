@@ -32,6 +32,19 @@ test('relay: upload по hostToken → 201, скачивание по ссылк
   assert.equal(up.name, 'test-file.txt');
   assert.ok(up.url.startsWith('/api/v1/relay/'), 'относительная ссылка');
 
+  // F2 (ревью 11.12): имя в percent-encoding — кириллица и % доезжают честно
+  const ru = await fetch(base + '/api/v1/relay', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${hostToken}`,
+      'content-type': 'application/octet-stream',
+      'x-file-name': encodeURIComponent('Отчёт 50%.pdf'),
+    },
+    body: payload,
+  });
+  assert.equal(ru.status, 201);
+  assert.equal((await ru.json()).name, 'Отчёт 50%.pdf');
+
   // скачивание по токену
   const dl = await fetch(base + up.url);
   assert.equal(dl.status, 200);

@@ -1657,7 +1657,9 @@ export function createServer(opts = {}) {
       const s = hostTokenSession(req);
       if (!s || s.id !== m[1]) return err(res, 403, 'forbidden', 'Недостаточно прав для этого сеанса');
       const { claimId, allow } = body || {};
-      if (claimId !== s.claim_id || typeof allow !== 'boolean') {
+      // без claim'а (сеанс ещё waiting, claim_id NULL) или с чужим claimId — 400:
+      // approve с claimId: null ставил сеансу approved без оператора (ревью 11.12 F7)
+      if (!s.claim_id || claimId !== s.claim_id || typeof allow !== 'boolean') {
         return err(res, 400, 'bad_request', 'Некорректный запрос решения');
       }
       const guest = guestGrants.get(s.id);
@@ -1790,13 +1792,14 @@ export function createServer(opts = {}) {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (!['admin', 'operator'].includes(user.role)) return err(res, 403, 'forbidden', 'Недостаточно прав');
       const { limit, offset } = listParams(url);
-      const body = machinesStore.list({ limit, offset });
-      // W1: звезда «избранное» per-оператора; sort=recent — избранные первыми,
-      // затем по моменту последнего claim'а (без него — в хвост, порядок
-      // регистрации внутри групп сохраняется). Без sort — прежний порядок.
+      const recent = url.searchParams.get('sort') === 'recent';
+      const body = machinesStore.list({ limit, offset, recentOrder: recent });
+      // W1: звезда «избранное» per-оператора; sort=recent — избранные первыми
+      // на странице (SQL уже отдал «недавние» по всей таблице — F3), стабильный
+      // сорт сохраняет SQL-порядок внутри групп. Без sort — прежний порядок.
       const favs = machinesStore.favoritesOf(user.id);
       const items = body.items.map((m) => ({ ...m, favorite: favs.has(m.id) }));
-      if (url.searchParams.get('sort') === 'recent') {
+      if (recent) {
         const stamp = (m) => m.lastClaimAt ?? '';
         items.sort((a, b) => (Number(b.favorite) - Number(a.favorite))
           || stamp(b).localeCompare(stamp(a))

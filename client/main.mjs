@@ -1536,7 +1536,9 @@ function registerIpc() {
       headers: {
         authorization: `Bearer ${api.hostToken}`,
         'content-type': 'application/octet-stream',
-        'x-file-name': String(name ?? 'file').slice(0, 200),
+        // имя в шапке — percent-encoding: сервер делает decodeURIComponent;
+        // кириллица сырыми байтами доезжала мокрей, % в имени терялся (F2)
+        'x-file-name': encodeURIComponent(String(name ?? 'file').slice(0, 200)),
       },
       body: bytes,
     });
