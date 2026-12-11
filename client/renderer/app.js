@@ -118,6 +118,8 @@ enot.onSignal(async (msg) => {
       setI18nText($('client-connected').querySelector('h2'), 'data-i18n', guest ? 'client.connectedTitleGuest' : 'client.connectedTitle');
       const connectedIntro = document.querySelector('#client-connected [data-i18n-html^="client.connectedIntro"]');
       if (connectedIntro) setI18nText(connectedIntro, 'data-i18n-html', guest ? 'client.connectedIntroGuestHtml' : 'client.connectedIntroHtml');
+      // «оператор подключается» тоже не должно говорить о помощнике «оператор»
+      setI18nText($('connecting-intro'), 'data-i18n', guest ? 'client.helperConnecting' : 'client.operatorConnecting');
       text($('connected-operator'), document.getElementById('consent-operator').textContent);
       // «оператор видит ваш экран» — только когда захват пошёл и оператор на связи
       // (updateSeenStatus); на Wayland захват ещё ждёт системное окно GNOME (стенд 22.10)
