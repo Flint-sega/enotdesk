@@ -38,7 +38,6 @@ const CONNECT_ROLES = ['admin', 'operator'];
 let token = null;
 let guestToken = null;
 const guestHelp = document.body.dataset.guestHelp === '1';
-const guestOnly = document.body.dataset.guestOnly === '1';
 
 function parseGuestInvite(input) {
   let code = input.trim();
@@ -50,6 +49,14 @@ function parseGuestInvite(input) {
     } catch { return null; }
   }
   return GUEST_INVITE_RE.test(code) ? code : null;
+}
+
+// Ссылка помощи в адресе строки (#guest=…): приглашение читаем один раз и
+// убираем из адреса — по истории браузера и в реферере оно не расходится.
+function takeGuestHash() {
+  const value = new URLSearchParams(location.hash.slice(1)).get('guest');
+  if (value !== null) history.replaceState(null, '', location.pathname + location.search);
+  return value;
 }
 
 function readRoleCookie() {
@@ -330,7 +337,7 @@ function showConnectForm(message) {
   const wasGuest = state.connect?.guest === true;
   if (wasGuest) {
     guestToken = null;
-    if (!guestOnly) show($('btn-logout'));
+    show($('btn-logout'));
   }
   stopSignalReconnect(); // страница покидает сеанс — авто-переподключение не нужно
   graceEligible = false; // новый сеанс: право на грейс считается заново
@@ -503,7 +510,6 @@ async function doOperatorAnswer(offerSdp) {
   fileTx.cancel();
   const cfg = await api('GET', '/rtc-config');
   if (state.connect !== connection) return;
-  if (guestOnly && cfg.status !== 200) throw new Error('rtc-config');
   const pc = makePc(cfg.body?.iceServers ?? [], cfg.body?.iceTransportPolicy);
   state.pc = pc;
   // Каналы данных приходят от клиента-офферера (ADR 0014): answer не может
@@ -1558,7 +1564,11 @@ function wire() {
     try {
       const result = await api('POST', '/guest/claim', { invite });
       if (result.status !== 201) {
-        text($('guest-error'), result.status === 404 ? t('guest.invalid') : (result.body?.error?.message ?? t('common.serverError')));
+        // текст — из словаря страницы: её язык может отличаться от языка сервера
+        const code = result.body?.error?.code;
+        text($('guest-error'), code === 'guest_help_disabled' ? t('guest.disabled')
+          : result.status === 404 ? t('guest.invalid')
+            : (result.body?.error?.message ?? t('common.serverError')));
         return;
       }
       input.value = '';
@@ -1863,23 +1873,29 @@ function wire() {
   const lang = $('lang-select');
   if (lang) lang.value = getLocale();
   wire();
-  const urlInvite = new URLSearchParams(location.hash.slice(1)).get('guest');
-  if (urlInvite !== null) history.replaceState(null, '', location.pathname + location.search);
-  if (guestHelp) {
-    show($('guest-form'));
-    if (urlInvite !== null) {
-      const invite = parseGuestInvite(urlInvite);
-      if (invite) $('guest-link').value = invite;
-      else text($('guest-error'), t('guest.invalid'));
+  // Ссылка помощи (#guest=…) в адресе строки: и при загрузке, и когда её
+  // вставляют в уже открытую страницу — окно оператора в приложении повторно
+  // открывает ту же страницу, меняется только hash, перезагрузки нет.
+  let linkDisabled = false;
+  const linkValue = takeGuestHash();
+  if (linkValue !== null && !guestHelp) linkDisabled = true; // выключена администратором
+  if (guestHelp) show($('guest-form'));
+  window.addEventListener('hashchange', () => {
+    const value = takeGuestHash();
+    if (value === null) return;
+    if (!guestHelp) { text($('login-error'), t('guest.disabled')); return; }
+    if (state.connect) return; // живой сеанс ссылка не прерывает
+    if (token) {
+      // приглашение действует только для помощи без аккаунта — вошедшему оно не нужно
+      showLanding(currentRole);
+      text($('conn-error'), t('guest.loggedIn'));
+      return;
     }
-  }
-
-  if (guestOnly) {
-    hide($('btn-logout'));
-    showOnly('view-login');
-    if ($('guest-link').value) $('btn-guest').focus();
-    return;
-  }
+    const invite = parseGuestInvite(value);
+    text($('guest-error'), invite ? '' : t('guest.invalid'));
+    if (invite) $('guest-link').value = invite;
+    $('btn-guest').focus();
+  });
 
   // Страница отдаётся сервером по роли из cookie; bearer в памяти мог не
   // дожить до перезагрузки — сверяемся с /auth/me и показываем честное состояние.
@@ -1899,6 +1915,7 @@ function wire() {
     applyRoleUi(user.role);
     if (user.totpSetupRequired) requireTotpSetup();
     else showLanding(user.role);
+    if (linkValue !== null) text($('conn-error'), t(guestHelp ? 'guest.loggedIn' : 'guest.disabled'));
     return;
   }
   // Токена в памяти нет (перезагрузка страницы) или он истёк. Cookie хранит
@@ -1907,7 +1924,15 @@ function wire() {
   const hadRole = Boolean(readRoleCookie());
   forgetSession();
   showOnly('view-login');
-  if (guestHelp && $('guest-link').value) $('btn-guest').focus();
-  if (hadRole) text($('login-error'), t('web.session.expired'));
+  if (linkDisabled) text($('login-error'), t('guest.disabled'));
+  else {
+    if (hadRole) text($('login-error'), t('web.session.expired'));
+    if (guestHelp && linkValue !== null) {
+      const invite = parseGuestInvite(linkValue);
+      if (invite) $('guest-link').value = invite;
+      else text($('guest-error'), t('guest.invalid'));
+      $('btn-guest').focus();
+    }
+  }
   void initRemember();
 })();

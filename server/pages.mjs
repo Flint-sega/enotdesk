@@ -355,29 +355,25 @@ function inviteHtml(version, locale, insecure = false) {
 }
 
 // Браузерный оператор: разметка живёт в web/operator.html (её проверяет контракт-тест),
-// сервер подставляет только язык, заголовок и версию. JS-модули страницы отдаются
-// статикой app.mjs (/web, /client/lib, /client/renderer, /client/locales — allowlist).
+// сервер подставляет только язык, заголовок, версию и признак помощи по ссылке
+// (security.guestHelp). JS-модули страницы отдаются статикой app.mjs (/web,
+// /client/lib, /client/renderer, /client/locales — allowlist).
 let operatorHtmlCache = null;
 
-function operatorHtml(title, locale, version, guestHelp, guestOnly) {
+function operatorHtml(title, locale, version, guestHelp) {
   if (!operatorHtmlCache) {
     operatorHtmlCache = readFileSync(new URL('../web/operator.html', import.meta.url), 'utf8');
   }
-  const template = guestOnly
-    ? operatorHtmlCache.replace(/<!-- account-login-start -->[\s\S]*?<!-- account-login-end -->/, '')
-    : operatorHtmlCache;
-  return template
+  return operatorHtmlCache
     .replace('__TITLE__', esc(title))
     .replace('__VERSION__', esc(version))
     .replace('__LOCALE__', esc(locale))
-    .replace('__GUEST_HELP__', guestHelp ? '1' : '0')
-    .replace('__GUEST_ONLY__', guestOnly ? '1' : '0')
-    .replace('__OPERATOR_HOME__', guestOnly ? '/operator' : '/downloads');
+    .replace('__GUEST_HELP__', guestHelp ? '1' : '0');
 }
 
 // CSP повторяет desktop (никакого inline-кода), но странице нужны свои ES-модули,
 // same-origin fetch/WS и blob: для сохранения принятых файлов.
-function operatorPage(res, status, locale, title, version, guestHelp = false, guestOnly = false) {
+function operatorPage(res, status, locale, title, version, guestHelp = false) {
   res.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; media-src blob:",
@@ -385,7 +381,7 @@ function operatorPage(res, status, locale, title, version, guestHelp = false, gu
     'X-Frame-Options': 'DENY',
     'Cache-Control': 'no-store',
   });
-  res.end(operatorHtml(title, locale, version, guestHelp, guestOnly));
+  res.end(operatorHtml(title, locale, version, guestHelp));
 }
 
 export { esc, page, downloadsHtml, inviteHtml, operatorPage };

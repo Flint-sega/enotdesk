@@ -34,9 +34,9 @@ services:
       ENOT_DIST_DIR: /data/dist
       DOMAIN: ${DOMAIN:-}
       ENOT_PUBLIC_URL: ${ENOT_PUBLIC_URL:-}
-      ENOT_GUEST_HELP: ${ENOT_GUEST_HELP:-0}
-      # Только гостевой режим (ENOT_GUEST_ONLY=1): наружу лишь гостевая помощь, остальное 404 — см. .env.example
-      # ENOT_GUEST_ONLY: ${ENOT_GUEST_ONLY:-0}
+      # Помощь по ссылке без аккаунта: решает админ-панель (по умолчанию включена);
+      # ENOT_GUEST_HELP=0 — жёсткий запрет, панель его не отменяет (см. .env.example)
+      ENOT_GUEST_HELP: ${ENOT_GUEST_HELP:-}
       ENOT_TURN_URLS: ${ENOT_TURN_URLS:-}
       ENOT_TURN_USERNAME: ${TURN_USERNAME:-}
       ENOT_TURN_PASSWORD: ${TURN_PASSWORD:-}

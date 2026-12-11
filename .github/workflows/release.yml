@@ -36,6 +36,10 @@ jobs:
     env:
       # фид автообновления живёт по постоянному адресу последнего релиза этого репозитория
       ENOT_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/
+      # сервер по умолчанию официальной сборки (ADR 0039): вшивается в package.json
+      # как ENOT_BAKED_SERVER_URL, свежая установка не спрашивает адрес (ADR 0019);
+      # свой сервер по-прежнему задаётся файлом enotdesk-server.txt рядом с exe или в настройках
+      ENOT_SERVER_URL: https://support.ruenot.site
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
@@ -75,7 +79,7 @@ jobs:
       - name: Pack (macOS, zip and dmg)
         if: runner.os == 'macOS'
         shell: bash
-        run: npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" --mac --publish never
+        run: npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --mac --publish never
       - name: "Gate: подпись mac-сборки (если сертификат задан)"
         if: runner.os == 'macOS' && env.ENOT_MAC_SIGN_KEYCHAIN != ''
         shell: bash
@@ -100,8 +104,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" --win portable --publish never
-          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" --win nsis --publish never
+          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --win portable --publish never
+          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --win nsis --publish never
       # Гейт артефакта (лаба 05.10 + ревизия 06.10): «пустое окно» на не-русских
       # Windows = в сборке нет ни одного подходящего pak. Контракт на yml не
       # видит реальную сборку — проверяем unpacked-каталог, иначе job падает.
@@ -115,7 +119,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" --linux --publish never
+          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --linux --publish never
           # Постоянное имя для ссылок витрины (releases/latest/download/…): с 0.6.19
           # AppImage несёт версию в имени, и ссылка без версии отдавала 404.
           # Фид latest-linux.yml по-прежнему указывает на версионный файл.

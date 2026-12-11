@@ -21,10 +21,10 @@
 
 | Запрос | Кто | Что делает |
 |---|---|---|
-| `POST /sessions` | клиент (без входа) | Создаёт сеанс: `{hostId?, password?}` → `{sessionId, password, hostToken, expiresAt}`. 9-значный `hostId` — закреплённый ID ПК; прежний живой сеанс этого ID завершается (`superseded`). Лимит: 3 ждущих сеанса с адреса. |
+| `POST /sessions` | клиент (без входа) | Создаёт сеанс: `{hostId?, password?}` → `{sessionId, password, hostToken, expiresAt}`; пока на сервере включена помощь по ссылке — ещё `guestHelp: true` (клиент показывает кнопку ссылки). 9-значный `hostId` — закреплённый ID ПК; прежний живой сеанс этого ID завершается (`superseded`). Лимит: 3 ждущих сеанса с адреса. |
 | `POST /sessions/:id/claim` | оператор | `{password, contactId?}` по `sessionId` или `hostId` → `{sessionId, claimId, operator, state}`. Сеанс уже занят — присоединение вторым оператором (`joined: true`, свой `claimId`). |
-| `POST /sessions/:id/guest-invite` | хост (`hostToken`) | Одноразовое приглашение на ожидающий сеанс при `ENOT_GUEST_HELP=1`. Новый выпуск заменяет прежний. Срок действия пять минут. |
-| `POST /guest/claim` | гость с приглашением | Меняет `{invite}` на `{sessionId, claimId, token, operator, state}`. Сеанс переходит к запросу согласия хоста. |
+| `POST /sessions/:id/guest-invite` | хост (`hostToken`) | Одноразовое приглашение на ожидающий сеанс — помощь по ссылке без аккаунта (ADR 0039). Она включена по умолчанию; выключает администратор в панели (настройка `security.guestHelp`, действует сразу), `ENOT_GUEST_HELP=0` — жёсткий запрет развёртывания. Выключена — `403 guest_help_disabled`. Новый выпуск заменяет прежний. Срок действия пять минут. |
+| `POST /guest/claim` | гость с приглашением | Меняет `{invite}` на `{sessionId, claimId, token, operator, state}`. Сеанс переходит к запросу согласия хоста. Помощь по ссылке выключена — `403 guest_help_disabled`; неверное или истёкшее приглашение — `404 guest_invite_unavailable`; лимит 12 попыток в минуту с адреса (`429`). |
 | `GET /sessions/:id/connect` | оператор | Свой `claimId` для сеанса, закреплённого за оператором (one-click хаба, ADR 0024). |
 | `POST /sessions/:id/decision` | хост (`hostToken`) | `{claimId, allow}` — согласие или отказ (`denied`). |
 | `POST /sessions/:id/end` | хост, оператор или гость этого сеанса | Завершить (`ended`; хост может передать `reason: "idle"`). |
@@ -113,6 +113,7 @@
 | `password-changed` | Оператор сменил пароль — его сеансы закрыты. |
 | `totp-disabled` | Оператор выключил 2FA. |
 | `operator-revoked` | Оператора отключили или удалили. |
+| `guest-disabled` | Администратор сервера выключил помощь по ссылке — сеансы подключившихся помощников завершены (ADR 0039). |
 
 ## 6. Каналы данных
 

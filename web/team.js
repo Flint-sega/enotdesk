@@ -98,13 +98,23 @@ export async function renderTeam({ api, t, getMe = () => null, getLocale = () =>
 
 // ADR 0037 (Р11): переключатель «требовать 2FA у администраторов» — виден и
 // меняется только админом (сервер: GET admin/auditor, POST admin).
+// ADR 0039: рядом выключатель помощи по ссылке без аккаунта; guestHelpLocked —
+// запрещена настройкой сервера, галочка снята и заблокирована с пояснением.
 async function renderSecurity({ api }) {
   const box = document.getElementById('team-security');
   const box2 = document.getElementById('team-require-admin-totp');
+  const box3 = document.getElementById('team-allow-guest-help');
+  const locked = document.getElementById('team-guest-help-locked');
   if (!box || !box2) return;
   const r = await api('GET', '/settings/security');
   if (r.status !== 200) { box.classList.add('hidden'); return; }
   box2.checked = Boolean(r.body?.adminTotpRequired);
+  if (box3 && locked) {
+    const isLocked = r.body?.guestHelpLocked === true;
+    box3.checked = isLocked ? false : Boolean(r.body?.guestHelp);
+    box3.disabled = isLocked;
+    locked.classList.toggle('hidden', !isLocked);
+  }
   box.classList.remove('hidden');
 }
 
@@ -154,6 +164,21 @@ export function bindTeam({ api, t, showOnly, getMe, getLocale, onOpenMachines = 
     box.disabled = true;
     try {
       const r = await api('POST', '/settings/security', { adminTotpRequired: box.checked });
+      if (r.status !== 200) { fail(r); box.checked = !box.checked; }
+    } catch (e2) {
+      err().textContent = e2.message;
+      box.checked = !box.checked;
+    } finally {
+      box.disabled = false;
+    }
+  });
+  // ADR 0039: помощь по ссылке без аккаунта; отказ сервера — честная ошибка и
+  // возврат галочки. Выключение действует сразу (это делает сервер).
+  document.getElementById('team-allow-guest-help')?.addEventListener('change', async (e) => {
+    const box = e.target;
+    box.disabled = true;
+    try {
+      const r = await api('POST', '/settings/security', { guestHelp: box.checked });
       if (r.status !== 200) { fail(r); box.checked = !box.checked; }
     } catch (e2) {
       err().textContent = e2.message;
