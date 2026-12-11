@@ -9,6 +9,15 @@ export function hashPassword(password) {
   return `s1$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
+// Асинхронный хеш для путей запросов: scrypt ~50 мс — на анонимных и частых
+// маршрутах не блокирует event loop (ревью 11.12 SRV-05). Хеш идентичен
+// sync-версии; hashPassword остаётся для не-запросных путей (bootstrap, setPin).
+export async function hashPasswordAsync(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = await scryptAsync(password, salt, 64, SCRYPT);
+  return `s1$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
 export function verifyPassword(password, stored) {
   const [tag, saltHex, hashHex] = String(stored).split('$');
   if (tag !== 's1' || !saltHex || !hashHex) return false;
