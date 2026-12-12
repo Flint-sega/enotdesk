@@ -15,7 +15,7 @@ import { page, downloadsHtml, inviteHtml, operatorPage, isInsecurePage } from '.
 import { t, pickLocale } from '../client/lib/i18n.mjs';
 import { GUEST_INVITE_RE, GUEST_GRANT_TOKEN_RE } from '../client/lib/protocol.mjs';
 import {
-  hashPassword, verifyPasswordAsync, newToken, sha256,
+  hashPasswordAsync, verifyPasswordAsync, newToken, sha256,
   sessionPassword, newSessionId, newClaimId,
 } from './crypto.mjs';
 import {
@@ -26,6 +26,11 @@ import {
 const ROLES = ['admin', 'operator', 'auditor'];
 const SIGNAL_WINDOW_MS = 5000;
 const SIGNAL_MAX = 150;
+// Бюджет heartbeat'ов на сокет хоста за 10 с (ревью 11.12 SRV-04): рабочий ритм —
+// один heartbeat на heartbeatMs; запас ×4, но не меньше 30 — флуд не должен
+// писать пачки аудита и гнать БД.
+const HB_WINDOW_MS = 10_000;
+const hbBudget = (ms) => Math.max(30, Math.ceil((HB_WINDOW_MS / ms) * 4));
 
 function err(res, status, code, message) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1001,7 +1006,7 @@ export function createServer(opts = {}) {
         pwOk = await verifyPasswordAsync(password, user.password);
       } else {
         // фиктивная проверка: одноразово сгенерированный хеш, стоимость та же
-        dummyHash ??= hashPassword(`enotdesk-dummy-${crypto.randomUUID()}`);
+        dummyHash ??= await hashPasswordAsync(`enotdesk-dummy-${crypto.randomUUID()}`);
         await verifyPasswordAsync(password, dummyHash);
       }
       if (!pwOk) return fail();
@@ -1105,7 +1110,7 @@ export function createServer(opts = {}) {
       if (!row || !(await verifyPasswordAsync(oldPassword, row.password))) {
         return err(res, 403, 'wrong_password', t('err.wrong_password', {}, locale));
       }
-      db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashPassword(newPassword), user.id);
+      db.prepare('UPDATE users SET password = ? WHERE id = ?').run(await hashPasswordAsync(newPassword), user.id);
       // прочие сеансы выходят принудительно: старые токены умирают, текущий остаётся;
       // живые WS-сеансы, где пользователь — оператор, тоже рвём (WS-аутентификация одноразовая)
       const current = sha256(bearer(req) ?? '');
@@ -1156,7 +1161,7 @@ export function createServer(opts = {}) {
         // хеш нормализованного кода как пароль (scrypt, P2-6): при вводе регистр
         // и разделители не важны; несолёный sha256 больше не используется
         db.prepare('INSERT INTO totp_backup_codes (user_id, code_hash, created_at) VALUES (?,?,?)')
-          .run(user.id, hashPassword(normalizeBackupCode(c)), nowIso);
+          .run(user.id, await hashPasswordAsync(normalizeBackupCode(c)), nowIso);
       }
       auditLog(db, user.id, 'totp.setup', user.id, {});
       const otpauth = `otpauth://totp/EnotDesk%3A${encodeURIComponent(user.login)}?secret=${secret}&issuer=EnotDesk&algorithm=SHA1&digits=6&period=30`;
@@ -1332,7 +1337,7 @@ export function createServer(opts = {}) {
       try {
         db.prepare(`INSERT INTO users (id, login, name, role, active, password, created_at)
                     VALUES (?,?,?,?,1,?,?)`)
-          .run(crypto.randomUUID(), normLogin, name.trim(), inv.role, hashPassword(password), now);
+          .run(crypto.randomUUID(), normLogin, name.trim(), inv.role, await hashPasswordAsync(password), now);
       } catch {
         db.prepare('UPDATE invites SET used_at = NULL WHERE id = ?').run(inv.id); // откат приёма
         return err(res, 409, 'login_taken', 'Такой логин уже занят');
@@ -1540,8 +1545,10 @@ export function createServer(opts = {}) {
     if (p === '/sessions' && req.method === 'POST') {
       const clientIp = ip(req);
       if (!cfg.limits.sessions.take(clientIp)) return err(res, 429, 'rate_limited', 'Слишком много запросов, попробуйте позже');
-      // потолок «висящих» регистраций с одного адреса: без авторизации иначе копить мусор
-      const waiting = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state = 'waiting'").get(clientIp).c;
+      // потолок «висящих» регистраций с одного адреса: без авторизации иначе копить мусор.
+      // pending-consent считается тоже: иначе очередь «создал → клейм → создал»
+      // обходила потолок и выедала живые слоты сервера (ревью 11.12 SRV-03)
+      const waiting = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state IN ('waiting','pending-consent')").get(clientIp).c;
       if (waiting >= 3) return err(res, 429, 'rate_limited', 'Слишком много активных запросов, попробуйте позже');
       // Закреплённый ID ПК (просьба владельца, приёмка 02.10): клиент один раз
       // генерирует 9-значный hostId (settings.json) и шлёт его с каждым сеансом;
@@ -1565,7 +1572,7 @@ export function createServer(opts = {}) {
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
       db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id)
                   VALUES (?,?,?,'waiting',?,?,?,?)`)
-        .run(id, hashPassword(password), sha256(hostToken), now, lease, clientIp, hostId);
+        .run(id, await hashPasswordAsync(password), sha256(hostToken), now, lease, clientIp, hostId);
       auditLog(db, null, 'session.create', id, hostId ? { hostId } : {});
       return ok(res, 201, {
         sessionId: id, password, hostToken, expiresAt: lease,
@@ -1694,7 +1701,9 @@ export function createServer(opts = {}) {
       const s = hostTokenSession(req);
       if (!s || s.id !== m[1]) return err(res, 403, 'forbidden', 'Недостаточно прав для этого сеанса');
       const { claimId, allow } = body || {};
-      if (claimId !== s.claim_id || typeof allow !== 'boolean') {
+      // без claim'а (сеанс ещё waiting, claim_id NULL) или с чужим claimId — 400:
+      // approve с claimId: null ставил сеансу approved без оператора (ревью 11.12 F7)
+      if (!s.claim_id || claimId !== s.claim_id || typeof allow !== 'boolean') {
         return err(res, 400, 'bad_request', 'Некорректный запрос решения');
       }
       const guest = guestGrants.get(s.id);
@@ -1823,13 +1832,14 @@ export function createServer(opts = {}) {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (!['admin', 'operator'].includes(user.role)) return err(res, 403, 'forbidden', 'Недостаточно прав');
       const { limit, offset } = listParams(url);
-      const body = machinesStore.list({ limit, offset });
-      // W1: звезда «избранное» per-оператора; sort=recent — избранные первыми,
-      // затем по моменту последнего claim'а (без него — в хвост, порядок
-      // регистрации внутри групп сохраняется). Без sort — прежний порядок.
+      const recent = url.searchParams.get('sort') === 'recent';
+      const body = machinesStore.list({ limit, offset, recentOrder: recent });
+      // W1: звезда «избранное» per-оператора; sort=recent — избранные первыми
+      // на странице (SQL уже отдал «недавние» по всей таблице — F3), стабильный
+      // сорт сохраняет SQL-порядок внутри групп. Без sort — прежний порядок.
       const favs = machinesStore.favoritesOf(user.id);
       const items = body.items.map((m) => ({ ...m, favorite: favs.has(m.id) }));
-      if (url.searchParams.get('sort') === 'recent') {
+      if (recent) {
         const stamp = (m) => m.lastClaimAt ?? '';
         items.sort((a, b) => (Number(b.favorite) - Number(a.favorite))
           || stamp(b).localeCompare(stamp(a))
@@ -1899,6 +1909,13 @@ export function createServer(opts = {}) {
         }
         machinesStore.pinSucceeded(machine.id);
       }
+      // G1 (мультиоператор машинных сеансов, решение владельца 16.10): пароль
+      // уходит claim-нувшему оператору один раз — коллега подключается обычным
+      // join-путём attended (POST /sessions/:id/claim {password}). В аудит пароль
+      // не пишется (как и у attended), в БД — только хеш. Хеш считаем ДО
+      // критической секции: await внутри неё снова открывал гонку (SRV-05).
+      const password = sessionPassword(8);
+      const passwordHash = await hashPasswordAsync(password);
       // После await проверки PIN машину могли отозвать или занять параллельным claim'ом:
       // перепроверка и вставка сеанса — один синхронный участок без await (ревью 1.13, 24.10:
       // два claim'а с PIN оба проходили machine_busy, claim во время отзыва получал сеанс).
@@ -1915,14 +1932,9 @@ export function createServer(opts = {}) {
       const claimId = newClaimId();
       const nowIso = new Date().toISOString();
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
-      // G1 (мультиоператор машинных сеансов, решение владельца 16.10): пароль
-      // уходит claim-нувшему оператору один раз — коллега подключается обычным
-      // join-путём attended (POST /sessions/:id/claim {password}). В аудит пароль
-      // не пишется (как и у attended), в БД — только хеш.
-      const password = sessionPassword(8);
       db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, operator_id, claim_id, machine_id, created_at, started_at, lease_expires_at)
                   VALUES (?,?,?,?,?,?,?,?,?,?)`)
-        .run(sessionId, hashPassword(password), fresh.agent_token_hash, 'pending-consent',
+        .run(sessionId, passwordHash, fresh.agent_token_hash, 'pending-consent',
              user.id, claimId, machine.id, nowIso, nowIso, lease);
       auditLog(db, machine.id, 'machine.claim', sessionId, { unattended: true, reason, operatorId: user.id });
       // W1: водяной знак «недавние сверху» для панели машин оператора
@@ -2102,6 +2114,11 @@ export function createServer(opts = {}) {
       const machine = machinesStore.get(m[1]);
       if (!machine) return err(res, 404, 'not_found', t('machines.notFound', {}, locale));
       if (req.method === 'GET') return ok(res, 200, machinesStore.out(machine));
+      // F4 (ревью 11.12): как revoke — живые сеансы удалённой машины завершаются
+      // честной причиной, а не висят до истечения лизинга
+      for (const row of db.prepare("SELECT id FROM sessions WHERE machine_id = ? AND state != 'ended'").all(machine.id)) {
+        endSession(row.id, 'machine-revoked');
+      }
       machinesStore.delete(machine.id);
       auditLog(db, user.id, 'machine.delete', machine.id, { name: machine.name });
       return ok(res, 200, { ok: true });
@@ -2358,7 +2375,11 @@ export function createServer(opts = {}) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    // Сырой стук с кривым заголовком (Host: [ или GET //[]) ронял new URL вместе
+    // с процессом: ошибка разбора — просто порвать соединение (ревью 11.12 SRV-01)
+    let url;
+    try { url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); }
+    catch { socket.destroy(); return; }
     if (url.pathname !== '/signal') { socket.destroy(); return; }
     // лимит до всякой аутентификации: анонимный стук в /signal не держит
     // сокеты и рукопожатия (P2-3)
@@ -2486,7 +2507,7 @@ export function createServer(opts = {}) {
         return ws.close(4005, 'server-busy');
       }
       if (!rt) {
-        rt = { hostWs: null, opSockets: new Map(), operatorUserId: null, sigCount: 0, sigReset: 0, hostLostAt: null, opLostAt: null, opLostUser: null, lastBeat: 0, termActive: false, hostPingAt: null, hostPingCount: 0 };
+        rt = { hostWs: null, opSockets: new Map(), operatorUserId: null, sigCount: 0, sigReset: 0, hostLostAt: null, opLostAt: null, opLostUser: null, lastBeat: 0, termActive: false, hostPingAt: null, hostPingCount: 0, hbCount: 0, hbReset: 0 };
         live.set(s.id, rt);
       }
       let resumed;
@@ -2600,12 +2621,22 @@ export function createServer(opts = {}) {
         }
         if (rt.secureDesktop) rt.secureInputLogged = true;
       }
-      if (count !== null) rt.secureInputs = Math.max(prev, count);
+      if (count !== null && count < prev) {
+        // Счётчик пошёл назад — процесс агента перезапустился в живом сеансе
+        // (грейс-переподключение): перебазируем, иначе Math.max глотал бы ввод
+        // после рестарта (ревью 11.12 F1). Само падение счётчика в журнал не пишется.
+        rt.secureInputs = count;
+      } else if (count !== null) {
+        rt.secureInputs = Math.max(prev, count);
+      }
     }
 
     function handleMessage(ws, raw) {
       let msg;
       try { msg = JSON.parse(raw.toString('utf8')); } catch { return send(ws, { type: 'error', code: 'bad_message', message: 'Некорректное сообщение' }); }
+      // `null` (и любой не-объект) после JSON.parse: обращение к msg.type падало
+      // TypeError'ом в обработчике сокета — процесс умирал (ревью 11.12 SRV-02)
+      if (!msg || typeof msg !== 'object') return send(ws, { type: 'error', code: 'bad_message', message: 'Некорректное сообщение' });
       const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(session.id);
       if (!s || s.state === 'ended') return;
       if (msg.type === 'heartbeat') {
@@ -2620,6 +2651,16 @@ export function createServer(opts = {}) {
         if (rtBeat && rtBeat.hostLostAt != null) {
           rtBeat.hostLostAt = null;
           for (const opWs of rtBeat.opSockets.keys()) send(opWs, { type: 'resumed' });
+        }
+        // Бюджет heartbeat'ов (ревью 11.12 SRV-04): флуд чередующимся termActive
+        // раньше писал пачки аудита и гнал БД. Лимит на сокет хоста, запас ×4
+        // над рабочим ритмом; превышение — сокет закрывается как slow-consumer.
+        // Аудит переходов остаётся выше троттлинга (тесты и семантика «переход
+        // пишется тем же кадром»), его стоимость теперь ограничена бюджетом.
+        if (rtBeat) {
+          if (nowMs > rtBeat.hbReset) { rtBeat.hbReset = nowMs + HB_WINDOW_MS; rtBeat.hbCount = 0; }
+          rtBeat.hbCount += 1;
+          if (rtBeat.hbCount > hbBudget(cfg.heartbeatMs)) return ws.close(1008, 'slow-consumer');
         }
         // Аудит терминала (R09): переходы termActive пишутся как term.open/term.close
         // один раз на смену состояния, не на каждый heartbeat. Актёр — машина

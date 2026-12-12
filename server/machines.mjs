@@ -104,10 +104,15 @@ export function createMachinesStore(db, { nowMs = Date.now, onlineWindowMs = ONL
     out,
     get,
 
-    list({ limit = 50, offset = 0 } = {}) {
-      const items = db.prepare(
-        'SELECT * FROM machines ORDER BY created_at, id LIMIT ? OFFSET ?'
-      ).all(limit, offset).map(out);
+    // F3 (ревью 11.12): порядок «недавние сверху» задаёт SQL по всей таблице,
+    // а не сорт текущей страницы: раньше list() отдавал страницу LIMIT/OFFSET
+    // по created_at, и перемешивание по last_claim_at видел только её —
+    // недавно клеймленную машину из-за страницы сортировка теряла.
+    list({ limit = 50, offset = 0, recentOrder = false } = {}) {
+      const sql = recentOrder
+        ? 'SELECT * FROM machines ORDER BY (last_claim_at IS NULL) ASC, last_claim_at DESC, created_at ASC, id ASC LIMIT ? OFFSET ?'
+        : 'SELECT * FROM machines ORDER BY created_at, id LIMIT ? OFFSET ?';
+      const items = db.prepare(sql).all(limit, offset).map(out);
       const total = db.prepare('SELECT count(*) c FROM machines').get().c;
       return { items, total };
     },

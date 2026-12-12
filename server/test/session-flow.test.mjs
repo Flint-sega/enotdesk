@@ -132,6 +132,17 @@ test('негативы: отказ в согласии, дубликат сок�
   const badDecision = await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: admin.token, body: { claimId, allow: true } });
   assert.equal(badDecision.status, 403);
 
+  // F7 (ревью 11.12): decision на сеанс без claim'а — 400, approve с claimId: null
+  // не ставит сеансу approved без оператора
+  const reg0 = await api(base, 'POST', '/sessions');
+  const noClaim = await api(base, 'POST', `/sessions/${reg0.json.sessionId}/decision`, { token: reg0.json.hostToken, body: { claimId: null, allow: true } });
+  assert.equal(noClaim.status, 400);
+  const noClaim2 = await api(base, 'POST', `/sessions/${reg0.json.sessionId}/decision`, { token: reg0.json.hostToken, body: { allow: true } });
+  assert.equal(noClaim2.status, 400);
+  const stateAfter = await api(base, 'GET', '/history?limit=10', { token: admin.token });
+  const zero = stateAfter.json.items.find((it) => it.sessionId === reg0.json.sessionId);
+  assert.ok(zero?.endedAt == null || zero.state !== 'approved', 'сеанс без claim не попадает в approved');
+
   // дубликат host-сокета отклоняется
   const dup = wsConnect(port);
   await dup.opened;

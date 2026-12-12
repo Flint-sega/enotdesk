@@ -47,11 +47,14 @@ services:
       # с Caddy; нужен внешний TCP/SNI edge или отдельный публичный IP.
       ENOT_TURN_TLS_PORT: ${TURN_TLS_PORT:-}
       ENOT_TURN_TLS_HOST: ${TURN_TLS_HOST:-}
-      # Ключ шифрования 2FA/webhook-секретов и доверенные обратные прокси: пустые =
-      # прежнее поведение (шифрование недоступно / X-Forwarded-For не доверяется);
-      # читаются app.mjs и main.mjs из окружения процесса, не из argv.
+      # Ключ шифрования 2FA/webhook-секретов и доверенные обратные прокси.
+      # ENOT_TRUSTED_PROXY по умолчанию — compose-сеть (ниже она запинена на
+      # 172.29.0.0/16): без доверия per-IP лимиты считались бы по адресу
+      # контейнера Caddy — один общий бакет на всех (ревью 11.12 SRV-06).
+      # В сети только наши контейнеры (enotdesk, hub, caddy); свой прокси —
+      # переопределите в .env. Читается app.mjs и main.mjs из окружения, не из argv.
       ENOT_SECRET_KEY: ${ENOT_SECRET_KEY:-}
-      ENOT_TRUSTED_PROXY: ${ENOT_TRUSTED_PROXY:-}
+      ENOT_TRUSTED_PROXY: ${ENOT_TRUSTED_PROXY:-172.29.0.0/16}
     volumes:
       - enotdesk-data:/data
       - enotdesk-dist:/data/dist
@@ -92,9 +95,9 @@ services:
       ENOTDESK_URL: http://enotdesk:8080
       HUB_URL: ${HUB_URL:-}
       ENOT_SECRET_KEY: ${ENOT_SECRET_KEY:-}
-      # Доверенный прокси (Caddy): без него X-Forwarded-For не принимается и
-      # лимит логина считается по адресу контейнера caddy (см. .env.example)
-      ENOT_TRUSTED_PROXY: ${ENOT_TRUSTED_PROXY:-}
+      # Доверенный прокси (Caddy): тот же запиненный диапазон compose-сети, что
+      # и у enotdesk — иначе per-IP лимиты считаются по адресу контейнера caddy
+      ENOT_TRUSTED_PROXY: ${ENOT_TRUSTED_PROXY:-172.29.0.0/16}
     volumes:
       - hub-data:/data
 
@@ -164,3 +167,12 @@ volumes:
   hub-data:
   caddy-data:
   caddy-config:
+
+# Подсеть запинена: ENOT_TRUSTED_PROXY доверяет только нашей сети compose
+# (дефолт в сервисах выше). 172.29.0.0/16 из частного пула Docker; если на
+# хосте занята — задайте свою подсеть и тем же значением ENOT_TRUSTED_PROXY.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/16

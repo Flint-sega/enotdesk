@@ -67,6 +67,32 @@ test('sessions: не более трёх висящих регистраций �
   assert.equal(again.status, 201);
 });
 
+test('sessions: клейм (pending-consent) тоже занимает слот потолка с одного IP (SRV-03)', async (t) => {
+  const dbPath = tmpDb(t);
+  const { base } = await startServer(t, { dbPath, leaseMs: 60_000 });
+  const admin = await adminLogin(dbPath, base);
+  const regs = [];
+  for (let i = 0; i < 3; i++) {
+    const r = await api(base, 'POST', '/sessions');
+    assert.equal(r.status, 201);
+    regs.push(r.json);
+  }
+  const fourth = await api(base, 'POST', '/sessions');
+  assert.equal(fourth.status, 429);
+
+  // Клейм переводит сеанс в pending-consent: если это состояние не считать,
+  // очередь «создал → клейм → создал» обходила потолок и выедала живые слоты
+  const claim = await api(base, 'POST', `/sessions/${regs[0].sessionId}/claim`, { token: admin.token, body: { password: regs[0].password } });
+  assert.equal(claim.status, 201);
+  const blocked = await api(base, 'POST', '/sessions');
+  assert.equal(blocked.status, 429, 'pending-consent считается в потолке с одного IP');
+
+  // завершение освободившего слот — как и раньше
+  await api(base, 'POST', `/sessions/${regs[0].sessionId}/end`, { token: admin.token, body: {} });
+  const again = await api(base, 'POST', '/sessions');
+  assert.equal(again.status, 201);
+});
+
 test('rate limit: login ограничен по IP (429)', async (t) => {
   const { base } = await setup(t);
   const body = { login: 'никто', password: 'несуществует-1' };

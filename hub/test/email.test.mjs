@@ -6,7 +6,7 @@ import { createThreadsStore, THREAD_LIMITS } from '../threads.mjs';
 import { createEmailChannel, normalizeEmail, messageFromImap, parseMessageIds, EMAIL_LIMITS } from '../email.mjs';
 
 // Фикстуры писем: значения ожидаемого фиксируем руками (форма сообщений —
-// imapflow-подобная: envelope + text, как отдаёт lock.fetch с bodyParts:['text']).
+// imapflow-подобная: envelope + text, как отдаёт client.fetch с bodyParts:['text']).
 const NOW = () => Date.parse('2026-09-20T10:00:00Z');
 
 const MAIL_NEW = {
@@ -190,7 +190,7 @@ const CREDS = {
 };
 
 function makeFakeImap(messages, hooks = {}) {
-  const state = { connects: 0, logouts: 0, marked: [], opts: null };
+  const state = { connects: 0, logouts: 0, marked: [], released: 0, opts: null };
   class FakeImapClient {
     constructor(opts) { state.opts = opts; }
     async connect() {
@@ -198,13 +198,13 @@ function makeFakeImap(messages, hooks = {}) {
       if (hooks.failConnect) throw new Error(hooks.failConnect);
     }
     async logout() { state.logouts++; }
-    async getMailbox(name) {
+    // настоящий API imapflow 2.x: getMailboxLock → {path, release}, запросы — на клиенте
+    async getMailboxLock(name) {
       if (name !== 'INBOX') throw new Error('mailbox: ' + name);
-      return {
-        fetch: async function* () { for (const m of messages) yield m; },
-        addFlags: async (uid) => { state.marked.push(uid); },
-      };
+      return { path: name, release: () => { state.released++; } };
     }
+    async *fetch(_range, _query) { for (const m of messages) yield m; }
+    async messageFlagsAdd(range, _flags) { state.marked.push(range?.uid ?? range); }
   }
   return { Cls: FakeImapClient, state };
 }
@@ -217,6 +217,7 @@ test('поллер: pollOnce забирает unseen, обрабатывает, 
   assert.equal(state.connects, 1);
   assert.equal(state.logouts, 1);
   assert.deepEqual(state.marked, [1, 2]);
+  assert.equal(state.released, 1, 'замок ящика отпущен');
   assert.equal(store.listThreads({ channel: 'email' }).total, 1);
   assert.equal(store.getThread(store.listThreads({ channel: 'email' }).items[0].id).messages.length, 2);
   assert.equal(state.opts.auth.pass, 'p4ssw0rd'); // креды дошли до клиента

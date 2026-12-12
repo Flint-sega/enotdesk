@@ -232,17 +232,20 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
         logger: false,
       });
       await client.connect();
+      // Настоящий API imapflow 2.x: getMailboxLock() отдаёт {path, release()} —
+      // запросы идут методами клиента, пока замок держится (HUB-01, ревью 11.12:
+      // client.getMailbox и lock.fetch/addFlags не существуют, живой канал
+      // падал на первом же опросе).
+      const lock = await client.getMailboxLock('INBOX');
       try {
-        const lock = await client.getMailbox('INBOX');
-        if (lock) {
-          for await (const message of lock.fetch({ seen: false }, { uid: true, envelope: true, headers: true, bodyParts: ['text'] })) {
-            try { processMessage(messageFromImap(message)); } catch (e) { log?.(`email: письмо не разобрано: ${errText(e)}`); }
-            if (message?.uid !== undefined && typeof lock.addFlags === 'function') {
-              try { await lock.addFlags(message.uid, ['\\Seen']); } catch (e) { log?.(`email: \\Seen не поставлен: ${errText(e)}`); }
-            }
+        for await (const message of client.fetch({ seen: false }, { uid: true, envelope: true, headers: true, bodyParts: ['text'] })) {
+          try { processMessage(messageFromImap(message)); } catch (e) { log?.(`email: письмо не разобрано: ${errText(e)}`); }
+          if (message?.uid !== undefined) {
+            try { await client.messageFlagsAdd({ uid: message.uid }, ['\\Seen']); } catch (e) { log?.(`email: \\Seen не поставлен: ${errText(e)}`); }
           }
         }
       } finally {
+        lock.release();
         try { await client.logout?.(); } catch { /* уже закрыт */ }
       }
     } catch (e) {
@@ -326,9 +329,8 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
       });
       await client.connect();
       try {
-        const lock = await client.getMailbox('INBOX');
-        result.imap = { ok: true };
-        if (!lock) result.imap.mailbox = null; // ящика нет — честно, но INBOX стандартен
+        const lock = await client.getMailboxLock('INBOX');
+        try { result.imap = { ok: true }; } finally { lock.release(); }
       } finally {
         try { await client.logout?.(); } catch { /* уже закрыт */ }
       }
