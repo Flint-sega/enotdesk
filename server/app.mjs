@@ -2074,6 +2074,11 @@ export function createServer(opts = {}) {
       const machine = machinesStore.get(m[1]);
       if (!machine) return err(res, 404, 'not_found', t('machines.notFound', {}, locale));
       if (req.method === 'GET') return ok(res, 200, machinesStore.out(machine));
+      // F4 (ревью 11.12): как revoke — живые сеансы удалённой машины завершаются
+      // честной причиной, а не висят до истечения лизинга
+      for (const row of db.prepare("SELECT id FROM sessions WHERE machine_id = ? AND state != 'ended'").all(machine.id)) {
+        endSession(row.id, 'machine-revoked');
+      }
       machinesStore.delete(machine.id);
       auditLog(db, user.id, 'machine.delete', machine.id, { name: machine.name });
       return ok(res, 200, { ok: true });
@@ -2577,7 +2582,14 @@ export function createServer(opts = {}) {
         }
         if (rt.secureDesktop) rt.secureInputLogged = true;
       }
-      if (count !== null) rt.secureInputs = Math.max(prev, count);
+      if (count !== null && count < prev) {
+        // Счётчик пошёл назад — процесс агента перезапустился в живом сеансе
+        // (грейс-переподключение): перебазируем, иначе Math.max глотал бы ввод
+        // после рестарта (ревью 11.12 F1). Само падение счётчика в журнал не пишется.
+        rt.secureInputs = count;
+      } else if (count !== null) {
+        rt.secureInputs = Math.max(prev, count);
+      }
     }
 
     function handleMessage(ws, raw) {

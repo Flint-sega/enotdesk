@@ -640,6 +640,21 @@ test('revoke завершает живой сеанс машины и гасит
   assert.equal((await api(base, 'DELETE', `/machines/${created.machine.id}`, { token: admin.token })).status, 404);
 });
 
+// F4 (ревью 11.12): удаление машины завершает её живой сеанс (как revoke),
+// а не оставляет висеть до истечения лизинга
+test('delete машины завершает живой сеанс', async (t) => {
+  const { base, admin } = await setup(t);
+  const { created } = await onboardAndRegister(base, admin);
+  const claimed = await api(base, 'POST', `/machines/${created.machine.id}/claim`, { token: admin.token, body: { reason: 'Перед удалением' } });
+  assert.equal(claimed.status, 201);
+  const { sessionId } = claimed.json;
+
+  assert.equal((await api(base, 'DELETE', `/machines/${created.machine.id}`, { token: admin.token })).status, 200);
+  const history = await api(base, 'GET', '/history', { token: admin.token });
+  const row = history.json.items.find((it) => it.id === sessionId);
+  assert.equal(row.endReason, 'machine-revoked', 'живой сеанс завершён удалением машины');
+});
+
 // Ревью безопасности 1.13 (24.10): проверка PIN асинхронная (scrypt), и machine_busy /
 // отзыв проверялись до неё — два параллельных claim'а оба получали сеанс.
 test('claim с PIN: параллельные запросы — один сеанс, второй machine_busy; claim во время отзыва — 409', async (t) => {
@@ -1360,4 +1375,44 @@ test('heartbeat машины: второй сеанс подряд без вво
     ['security.desktop.enter', 'security.input', 'security.desktop.leave']);
   assert.equal(sec2[1].detail.inputs, 1, 'дельта от базовой линии');
   assert.equal(sec2[2].detail.inputs, 2, 'выход: ввод за период нового сеанса');
+});
+
+// F1 (ревью 11.12): счётчик агента накопительный за весь процесс; в живом
+// сеансе (грейс-переподключение) процесс агента мог перезапуститься — счётчик
+// пошёл назад. Math.max оставлял prev застрявшим на старом максимуме: ввод в
+// ВСЕХ следующих периодах не превышал prev и в журнал не попадал вовсе.
+// Теперь счётчик перебазируется (падение само по себе не пишется).
+test('heartbeat машины: счётчик пошёл назад (рестарт агента) — перебазировка, ввод в новых периодах считается', async (t) => {
+  const { base, port, admin } = await setup(t);
+  const { created, reg } = await onboardAndRegister(base, admin);
+  const claimed = await api(base, 'POST', `/machines/${created.machine.id}/claim`, { token: admin.token, body: { reason: 'Рестарт агента' } });
+  const { sessionId, claimId } = claimed.json;
+  const host = wsConnect(port);
+  await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: reg.token });
+  await host.wait((m) => m.type === 'claim');
+  await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: reg.token, body: { claimId, allow: true } });
+  await host.wait((m) => m.type === 'approved');
+  let beats = 0;
+  const replies = () => host.log.filter((m) => m?.type === 'heartbeat').length;
+  const beat = async (extra) => {
+    beats += 1;
+    const want = beats;
+    host.send(JSON.stringify({ type: 'heartbeat', ...extra }));
+    if (replies() < want) await host.wait(() => replies() >= want);
+  };
+  const sec = async () => {
+    const audit = await api(base, 'GET', '/audit?limit=100', { token: admin.token });
+    return audit.json.items.filter((a) => a.action.startsWith('security.') && a.targetId === sessionId).reverse();
+  };
+
+  await beat({ secureDesktop: true, secureInputs: 0 }); // базовая линия + вход
+  await beat({ secureDesktop: true, secureInputs: 4 }); // ввод 4
+  await beat({ secureDesktop: false, secureInputs: 5 }); // выход: за период 5
+  await beat({ secureDesktop: true, secureInputs: 1 }); // рестарт агента: счётчик назад + новый вход
+  await beat({ secureDesktop: true, secureInputs: 3 }); // ввод 2 в новом периоде
+  const rows = await sec();
+  assert.deepEqual(rows.map((a) => a.action),
+    ['security.desktop.enter', 'security.input', 'security.desktop.leave', 'security.desktop.enter', 'security.input'],
+    'падение счётчика не пишется, ввод в новом периоде после рестарта считается');
+  assert.equal(rows[4].detail.inputs, 2, 'дельта от базовой линии после рестарта');
 });
