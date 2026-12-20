@@ -364,11 +364,14 @@ function operatorHtml(title, locale, version, guestHelp) {
   if (!operatorHtmlCache) {
     operatorHtmlCache = readFileSync(new URL('../web/operator.html', import.meta.url), 'utf8');
   }
+  // replaceAll, а не replace: __LOCALE__ в разметке дважды (html lang и
+  // body data-locale, который читает operator.mjs) — одноразовая замена
+  // оставляла второй плейсхолдер сырым (найдено приёмочной сборкой 20.12)
   return operatorHtmlCache
-    .replace('__TITLE__', esc(title))
-    .replace('__VERSION__', esc(version))
-    .replace('__LOCALE__', esc(locale))
-    .replace('__GUEST_HELP__', guestHelp ? '1' : '0');
+    .replaceAll('__TITLE__', esc(title))
+    .replaceAll('__VERSION__', esc(version))
+    .replaceAll('__LOCALE__', esc(locale))
+    .replaceAll('__GUEST_HELP__', guestHelp ? '1' : '0');
 }
 
 // CSP повторяет desktop (никакого inline-кода), но странице нужны свои ES-модули,
