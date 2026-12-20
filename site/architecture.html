@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-preset="classic">
+<html lang="ru" data-theme="dark" data-preset="classic">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="generator" content="archify 3.0.1">
   <meta name="archify-reader-contract" content="declared-wide-v1">
-  <title>EnotDesk: как устроен проект Diagram</title>
+  <title>EnotDesk: как устроен проект — схема</title>
   <script>
     // Resolve the theme before first paint so light-preference users don't
     // see a dark flash. The toolbar script below re-applies with UI state.
@@ -4868,6 +4868,23 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       svg [data-node-id], svg [data-edge-from], svg [data-detail], svg [data-detail-anchor], svg [data-legend-hit], svg { transition: none !important; }
     }
   </style>
+  <style id="enot-site-home">
+    /* Ссылка назад на сайт — добавлена в страницу, собранную archify (EnotDesk): строка заголовка
+       переносится, чтобы на узком экране ссылка ушла под заголовок, а не за край. */
+    .header-row { flex-wrap: wrap; }
+    .site-home {
+      display: inline-flex; align-items: center; gap: 0.4rem; flex: none;
+      min-height: 2.75rem; padding: 0.5rem 0.75rem; border-radius: 0.5625rem;
+      color: var(--text-muted); font-family: inherit; font-size: 0.8125rem; font-weight: 500;
+      line-height: 1.2; text-decoration: none; white-space: nowrap;
+      transition: color 0.15s, background 0.15s;
+    }
+    /* страница задаёт свои размеры каждому svg (правило для самой схемы) — иконке возвращаем её размер */
+    .site-home > svg { flex: none; width: 0.875rem; height: 0.875rem; min-width: 0; }
+    .site-home:hover { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
+    .site-home:focus-visible { outline: 2px solid var(--frontend-stroke); outline-offset: -2px; }
+    @media print { .site-home { display: none !important; } }
+  </style>
 </head>
 <body>
   <!-- Toolbar: theme, live visual style, trace motion, presentation stage, and export.
@@ -4979,6 +4996,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
            data-preset-badge-editorial="EDITORIAL / FIELD NOTE">
         <div class="pulse-dot"></div>
         <h1>EnotDesk: как устроен проект</h1>
+        <a class="site-home" href="index.html"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><polyline points="12 19 5 12 12 5"/></svg><span>На сайт</span></a>
       </div>
     </div>
 

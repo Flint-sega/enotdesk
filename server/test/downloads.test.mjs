@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer, api } from './util.mjs';
+import ru from '../../client/locales/ru.mjs';
 
 function tempDist(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'enot-dist-'));
@@ -24,7 +25,7 @@ test('корень сайта: GET / → 302 на /downloads', async (t) => {
   assert.equal(res.headers.get('location'), '/downloads');
 });
 
-test('/downloads: hero, чипы, шаги, карточки платформ и футер с версией', async (t) => {
+test('/downloads: общий с витриной шаблон — герой, маршруты, шаги, карточки платформ и футер с версией', async (t) => {
   const dir = tempDist(t);
   fs.writeFileSync(path.join(dir, 'EnotDesk-3.2.1-mac-arm64.zip'), 'ARTIFACT');
   const { base } = await startServer(t, { version: '3.2.1' });
@@ -34,7 +35,9 @@ test('/downloads: hero, чипы, шаги, карточки платформ и
   const html = await res.text();
 
   assert.match(html, /<h1[^>]*>Enot<span class="grad">Desk<\/span><\/h1>/);
-  assert.match(html, /Удалённая поддержка/);
+  for (const text of ['landing.hero.eyebrow', 'landing.hero.lead', 'landing.start.h2', 'landing.how.h2', 'landing.feat.h2', 'landing.team.h2']) {
+    assert.ok(html.includes(ru[text]), `нет текста «${text}»`);
+  }
   assert.match(html, /href="#download"/);
   assert.match(html, /href="#how"/);
   // «Neon Emerald» (20.10): «Оператор» ведёт в программу оператора, герой — новый арт
@@ -46,16 +49,64 @@ test('/downloads: hero, чипы, шаги, карточки платформ и
     assert.ok(html.includes(req), `нет строки требований «${req}»`);
   }
   assert.doesNotMatch(html, /Windows 7|10\.13/);
-  for (const chip of ['Безопасное соединение', 'Быстрое подключение', 'Без установки']) {
-    assert.ok(html.includes(chip), `нет чипа «${chip}»`);
+  // чипы героя — только те, что соответствуют продукту
+  for (const chip of ['server.chip.noInstall', 'landing.hero.chip.consent', 'landing.hero.chip.server']) {
+    assert.ok(html.includes(ru[chip]), `нет чипа «${chip}»`);
   }
-  assert.equal((html.match(/class="step rise"/g) || []).length, 4);
+  // шаги: четыре получателю и четыре помогающему
+  assert.equal((html.match(/class="step rise"/g) || []).length, 8);
+  assert.match(html, /<div class="how-part" id="how-helped">/);
+  assert.match(html, /<div class="how-part" id="how-helper">/);
+  // на сервере в «Для команды» две карточки — третья колонка не пустует
+  assert.match(html, /<div class="card-grid cols-2">/);
   assert.match(html, /Скачать для вашей системы/);
   assert.match(html, /EnotDesk-3\.2\.1-mac-arm64\.zip/);
   assert.match(html, /href="\/api\/v1\/downloads-files\/EnotDesk-3\.2\.1-mac-arm64\.zip"/);
   assert.match(html, /v3\.2\.1/);
   assert.match(html, /С заботой о ваших задачах/);
   assert.match(html, /Скоро будет/);
+  // на сервере нет разделов витрины: «Свой сервер», «Как устроено», руководства
+  for (const id of ['self-host', 'built', 'guides']) assert.ok(!html.includes(`id="${id}"`), `на сервере не должно быть раздела #${id}`);
+  assert.doesNotMatch(html, /github\.com/, 'внешних ссылок на странице сервера нет — окно оператора не уходит вовне');
+});
+
+test('/downloads: раскладка — внешние файлы /web/theme.css и /web/site.css, без инлайн-стилей', async (t) => {
+  const { base } = await startServer(t);
+  const html = await (await fetch(base + '/downloads')).text();
+  assert.match(html, /<link rel="stylesheet" href="\/web\/theme\.css">/);
+  assert.match(html, /<link rel="stylesheet" href="\/web\/site\.css">/);
+  assert.doesNotMatch(html, /<style[\s>]/, 'стили страницы — только внешними файлами');
+  assert.doesNotMatch(html, /\sstyle="/, 'инлайн-атрибуты style= не нужны');
+  const css = await fetch(base + '/web/site.css');
+  assert.equal(css.status, 200);
+  assert.match(css.headers.get('content-type'), /text\/css/);
+  const body = await css.text();
+  // пути к картинкам и шрифтам на сервере и на витрине разные — раскладка их не знает
+  assert.doesNotMatch(body.replace(/\/\*[\s\S]*?\*\//g, ''), /url\(/, 'site.css без url(): ассеты подключает хост');
+  assert.match(body, /\.hero-art \{/);
+  assert.match(body, /\.how-grid \{/);
+  // шапка меряет себя (контейнерный запрос), а не окно: у витрины и сервера навигация разной
+  // ширины — с порогом по ширине окна кнопки вылезали из пилюли на 641–700 px
+  assert.match(body, /\.head-inner \{[^}]*\bcontainer: site-head \/ inline-size;/);
+  assert.match(body, /@container site-head \(max-width: 659px\) \{\s*\.nav-btn span \{ display: none; \}/);
+  assert.match(body, /@container site-head \(max-width: 334px\) \{\s*\.brand-name \{ display: none; \}/);
+});
+
+test('/downloads: помощь по ссылке — маршрут и подсказка видны по выключателю', async (t) => {
+  for (const disabled of [false, true]) {
+    const { base } = await startServer(t, { guestHelpDisabled: disabled });
+    const html = await (await fetch(base + '/downloads')).text();
+    const label = disabled ? 'выключена' : 'включена';
+    // маршрут «по ссылке» в «С чего начать»
+    assert.equal(html.includes('<a class="card route rise" href="#how-helper">'), !disabled, `маршрут «по ссылке», помощь ${label}`);
+    // подсказка о ссылке в шаге 3 получателя
+    assert.equal(html.includes(ru['landing.how.step3.link']), !disabled, `подсказка о ссылке, помощь ${label}`);
+    // помогающему без ссылки — вход по аккаунту
+    assert.equal(html.includes(ru['landing.how.op.step1.p']), disabled, `шаг входа по аккаунту, помощь ${label}`);
+    assert.equal((html.match(/class="step rise"/g) || []).length, 8, `четыре шага в каждой колонке, помощь ${label}`);
+    // маршрутов два вместо трёх — сетка без пустой колонки
+    assert.equal(html.includes('<div class="routes cols-2">'), disabled, `сетка маршрутов, помощь ${label}`);
+  }
 });
 
 test('/downloads: подписи типов сборок — портативная vs установщик (владелец, 06.10)', async (t) => {

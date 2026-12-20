@@ -138,8 +138,9 @@ import ru from '../locales/ru.mjs';
 import en from '../locales/en.mjs';
 
 const serverPages = readFileSync(path.join(import.meta.dirname, '..', '..', 'server', 'pages.mjs'), 'utf8');
+const serverLanding = readFileSync(path.join(import.meta.dirname, '..', '..', 'server', 'landing.mjs'), 'utf8');
 const uiSources = jsFiles.map((f) => [f, readFileSync(f, 'utf8')]);
-uiSources.push(['server/pages.mjs', serverPages]);
+uiSources.push(['server/pages.mjs', serverPages], ['server/landing.mjs', serverLanding]);
 
 test('каждый data-i18n* ключ из index.html есть в словарях ru и en', () => {
   const keys = [...html.matchAll(/data-i18n(?:-[a-z-]+)?="([^"]+)"/g)].map((m) => m[1]);

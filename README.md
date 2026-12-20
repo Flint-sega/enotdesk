@@ -143,6 +143,8 @@ CI runs lint + tests on an ubuntu/windows/macos matrix (smoke on ubuntu); all th
 
 Architectural decisions live in [`docs/adr/`](docs/adr/) (in Russian); project conventions for agents/maintainers in [AGENTS.md](AGENTS.md).
 
+The project site on GitHub Pages and the server's `/downloads` page are rendered from one template (`server/landing.mjs`), so "what it is, how to use it, where to start" read the same everywhere. The Pages site is built, not committed: `npm run site` writes it to `site-dist/`; the texts are the `landing.*` keys in `client/locales/`.
+
 ## Community
 
 - Contributing — [CONTRIBUTING.md](CONTRIBUTING.md)
