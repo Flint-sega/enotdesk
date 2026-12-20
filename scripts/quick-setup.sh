@@ -780,6 +780,13 @@ print_plan() {
     else
       echo "  порты:           127.0.0.1:8080 (сервер), 80/443 (Caddy), 3478 + 49160-49999/udp (coturn)"
       echo "  каталог:         ./enotdesk-docker (compose.yaml, Dockerfile, docker/, .env 0600)"
+      # TURN over TLS (N-5): порт и отдельный listening-ip — с оговорками, как в README docker
+      if [ -n "$TURN_TLS_PORT" ]; then
+        echo "  TURN/TLS:        порт $TURN_TLS_PORT/tcp — откройте вручную в фаерволе хоста и облака (ufw установщик в docker не трогает)"
+      fi
+      if [ -n "$TURN_TLS_LISTEN_IP" ]; then
+        echo "  TURN listening-ip: $TURN_TLS_LISTEN_IP — задаётся глобально для coturn (переезжает и 3478); DNS и ENOT_TURN_URLS должны указывать на этот IP"
+      fi
     fi
     echo "  TURN secret:     $turn_label"
     echo "  ENOT_SECRET_KEY: $key_label"
@@ -822,6 +829,12 @@ print_plan() {
     else
       echo "  ports:           127.0.0.1:8080 (server), 80/443 (Caddy), 3478 + 49160-49999/udp (coturn)"
       echo "  directory:       ./enotdesk-docker (compose.yaml, Dockerfile, docker/, .env 0600)"
+      if [ -n "$TURN_TLS_PORT" ]; then
+        echo "  TURN/TLS:        port $TURN_TLS_PORT/tcp — open it manually in the host and cloud firewalls (the installer leaves ufw alone in docker mode)"
+      fi
+      if [ -n "$TURN_TLS_LISTEN_IP" ]; then
+        echo "  TURN listening-ip: $TURN_TLS_LISTEN_IP — global for coturn (3478 moves too); DNS and ENOT_TURN_URLS must point to this IP"
+      fi
     fi
     echo "  TURN secret:     $turn_label"
     echo "  ENOT_SECRET_KEY: $key_label"
