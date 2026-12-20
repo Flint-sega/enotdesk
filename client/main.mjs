@@ -18,7 +18,7 @@ import { createInputPipeline } from './lib/input-pipeline.mjs';
 import { createInputArbiter } from './lib/input-arbiter.mjs';
 import { INPUT_KEYS, GUEST_INVITE_RE } from './lib/protocol.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
-import { resolveServerUrl, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
+import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
 import { safeCode, resolveInstallSource, buildInstallScript, installWorkRoot, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
 import { parseJoinLink, reportJoin, joinServerDecision } from './lib/join.mjs';
 import { parseInviteLink } from './lib/invite-link.mjs';
@@ -207,6 +207,11 @@ const BRIDGE_CAPTURE = (process.platform === 'linux' || process.platform === 'da
 let win = null;
 let settingsPath = null;
 let settings = { serverUrl: DEFAULT_SERVER_URL, allowInsecureHttp: false, locale: null, hostId: null };
+// Первый запуск: был ли settings.json до старта (заполняется в loadSettings ДО
+// записи файла) и подтвердил ли его рендерер («Продолжить»).
+let settingsFileExistedAtBoot = true;
+let firstRunConfirmed = false;
+const firstRun = () => isFirstStartup({ settingsFileExisted: settingsFileExistedAtBoot, confirmed: firstRunConfirmed });
 
 // Закреплённый ID ПК (просьба владельца, приёмка 02.10): 9 цифр, генерируется
 // один раз и живёт в settings.json — переустановка/снос профиля меняет его,
@@ -455,8 +460,11 @@ let windowRectAt = 0;      // момент последнего обновлен
 
 function loadSettings() {
   let savedUrl = null;
+  settingsPath = path.join(app.getPath('userData'), 'settings.json');
+  // Первый запуск считаем по отсутствию файла ДО его записи: закреплённый ID ПК
+  // сохраняется сразу (ниже), и позже файл уже есть у всех.
+  settingsFileExistedAtBoot = fs.existsSync(settingsPath);
   try {
-    settingsPath = path.join(app.getPath('userData'), 'settings.json');
     // Срезаем BOM, если файл писался Windows PowerShell 5.1 (Set-Content -Encoding
     // UTF8 ставит BOM, JSON.parse на нём падает — ревью 28.09).
     const text = fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '');
@@ -1298,7 +1306,10 @@ function registerIpc() {
     destroyChatWidget();
   });
 
-  ipcMain.handle('enot:getSettings', (e) => { guard(e); return { serverUrl: settings.serverUrl, allowInsecureHttp: settings.allowInsecureHttp, locale: settings.locale, firstRun: !fs.existsSync(settingsPath), version: app.isPackaged ? app.getVersion() : pkg.version }; });
+  ipcMain.handle('enot:getSettings', (e) => { guard(e); return { serverUrl: settings.serverUrl, allowInsecureHttp: settings.allowInsecureHttp, locale: settings.locale, firstRun: firstRun(), version: app.isPackaged ? app.getVersion() : pkg.version }; });
+  // «Продолжить» на экране первого запуска: подтверждение живёт в памяти процесса —
+  // со следующего старта settings.json уже есть, и экран не возвращается
+  ipcMain.handle('enot:firstRunDone', (e) => { guard(e); firstRunConfirmed = true; return { ok: true }; });
 
   // «Запомнить меня» на входе оператора: пароль хранится ТОЛЬКО шифротекстом
   // safeStorage (DPAPI/Keychain/keyring; Linux basic_text = как «нет») в файле

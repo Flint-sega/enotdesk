@@ -63,6 +63,15 @@ function provisionedCandidate(raw, source) {
   return norm.ok ? { url: norm.url, source } : null;
 }
 
+// Экран первого запуска (ADR 0019) показывается, только если до старта процесса
+// не было settings.json, — один раз за запуск, пока рендерер не подтвердил его
+// кнопкой «Продолжить». Сам факт в файле не хранится: закреплённый ID ПК
+// сохраняется в settings.json сразу при первом старте, и по наличию файла второй
+// запуск уже не отличить (с 02.10 по 20.12 экран из-за этого не показывался вовсе).
+export function isFirstRun({ settingsFileExisted, confirmed = false } = {}) {
+  return settingsFileExisted === false && confirmed !== true;
+}
+
 export function resolveServerUrl({ saved = null, savedAllowInsecureHttp = false, execPath = null, baked = null, defaultUrl = DEFAULT_SERVER_URL } = {}) {
   const candidates = [savedCandidate(saved, savedAllowInsecureHttp)];
 

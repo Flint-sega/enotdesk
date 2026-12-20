@@ -194,6 +194,7 @@ export default {
   "firstRun.lead": "The server address is already configured — let's check that it is reachable.",
   "firstRun.check": "Check",
   "firstRun.openSettings": "Configure the address manually",
+  "firstRun.continue": "Continue",
   "contacts.title": "Address book",
   "contacts.searchLabel": "Search by name",
   "contacts.searchPlaceholder": "e.g. Ivanova",

@@ -194,6 +194,7 @@ export default {
   "firstRun.lead": "Адрес сервера уже настроен — проверим, что он доступен.",
   "firstRun.check": "Проверить",
   "firstRun.openSettings": "Настроить адрес вручную",
+  "firstRun.continue": "Продолжить",
   "contacts.title": "Адресная книга",
   "contacts.searchLabel": "Поиск по имени",
   "contacts.searchPlaceholder": "Например, Иванова",
