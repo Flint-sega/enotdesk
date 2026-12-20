@@ -976,11 +976,15 @@ baremetal_install() {
       kv ENOT_TURN_SECRET "$TURN_SECRET"
       kv ENOT_TRUSTED_PROXY "$TRUSTED_PROXY"
     fi
-    [ -n "$TURN_TLS_PORT" ] && kv ENOT_TURN_TLS_PORT "$TURN_TLS_PORT"
-    [ -n "$TURN_TLS_HOST" ] && kv ENOT_TURN_TLS_HOST "$TURN_TLS_HOST"
-    [ -n "$TURN_TLS_CERT" ] && kv ENOT_TURN_TLS_CERT "$TURN_TLS_CERT"
-    [ -n "$TURN_TLS_KEY" ] && kv ENOT_TURN_TLS_KEY "$TURN_TLS_KEY"
-    [ -n "$TURN_TLS_LISTEN_IP" ] && kv ENOT_TURN_TLS_LISTEN_IP "$TURN_TLS_LISTEN_IP"
+    # Необязательные TURN/TLS-значения — через if, а не «[ -n … ] && kv …»: такая
+    # строка последней командой группы вернула бы группе статус 1 при пустом
+    # значении, а под set -e это ловушка (группа — последняя команда функции или
+    # левая сторона конвейера с pipefail). Группа завершается успешно при любом наборе.
+    if [ -n "$TURN_TLS_PORT" ]; then kv ENOT_TURN_TLS_PORT "$TURN_TLS_PORT"; fi
+    if [ -n "$TURN_TLS_HOST" ]; then kv ENOT_TURN_TLS_HOST "$TURN_TLS_HOST"; fi
+    if [ -n "$TURN_TLS_CERT" ]; then kv ENOT_TURN_TLS_CERT "$TURN_TLS_CERT"; fi
+    if [ -n "$TURN_TLS_KEY" ]; then kv ENOT_TURN_TLS_KEY "$TURN_TLS_KEY"; fi
+    if [ -n "$TURN_TLS_LISTEN_IP" ]; then kv ENOT_TURN_TLS_LISTEN_IP "$TURN_TLS_LISTEN_IP"; fi
   } >> "$run_env"
 
   info "$(M "запускаю scripts/install-server.sh (значения — окружением из run.env 0600)" "running scripts/install-server.sh (values via the environment from run.env 0600)")"
