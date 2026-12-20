@@ -71,6 +71,10 @@ function fakeSignalFactory(script = {}) {
       sentSignals: [],
       onMessage(cb) { c.listeners.add(cb); return () => c.listeners.delete(cb); },
       heartbeat() { c.heartbeats += 1; },
+      // проверка жизни соединения (ping/pong): фейк жив, пока не выставлен c.silent
+      // (pong на ping нет); terminate — как обрыв
+      alive() { return !c.silent; },
+      terminate() { c.terminated = true; c.emit({ type: 'socket-closed', code: 1006, reason: '' }); },
       close() { c.closed = true; },
       emit(msg) { for (const cb of [...c.listeners]) cb(msg); },
       // Исходящие сигналы прогоняются через НАСТОЯЩИЙ валидатор протокола:
@@ -190,6 +194,36 @@ test('обрыв: зажатый ввод отпускается (end), backoff 
     assert.deepEqual(sig.openAuths[1], { role: 'host', sessionId: 77, token: 'tok-123' }, 'тем же токеном машины (грейс ADR 0013)');
     assert.ok(nativeCalls.includes('end'), 'разрыв отпускает зажатый ввод');
     assert.equal(st.attempt, 0, 'успешный ready сбрасывает счётчик попыток');
+  } finally {
+    agent.stop();
+    await sleep(10);
+  }
+});
+
+test('тихо мёртвый сигналинг (ревью 20.12): pong на ping нет — агент сам рвёт соединение и переподключается тем же токеном', async () => {
+  const { api } = fakeApi({
+    session: () => ({ status: 200, body: { sessionId: 77, state: 'approved', claimId: 'cl-1' } }),
+  });
+  const sig = fakeSignalFactory();
+  const agent = createAgent({
+    api,
+    signal: sig.factory,
+    native: { load() {}, end() {}, status: () => ({}) },
+    policy: { tokenStore: memoryStore(), heartbeatMs: 10, backoffBaseMs: 10, backoffMaxMs: 40 },
+  });
+  try {
+    agent.start({ code: 'C1' });
+    await sleep(30);
+    assert.equal(agent.status().state, 'online');
+    const first = sig.clients[0];
+    const beats = first.heartbeats;
+    first.silent = true; // сокет не отвечает на ping дольше порога — close-события нет
+    await sleep(80); // такт wsBeat → terminate → обрыв → backoff → переподключение
+    assert.equal(first.terminated, true, 'мёртвый сокет разорван агентом, а не ждёт таймаута TCP');
+    assert.equal(first.heartbeats, beats, 'heartbeat в мёртвый сокет не шлётся');
+    assert.equal(agent.status().state, 'online', 'переподключились');
+    assert.equal(sig.openAuths.length, 2, 'повторная аутентификация');
+    assert.deepEqual(sig.openAuths[1], { role: 'host', sessionId: 77, token: 'tok-123' }, 'тем же токеном машины');
   } finally {
     agent.stop();
     await sleep(10);

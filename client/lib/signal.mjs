@@ -4,9 +4,18 @@
 import WebSocket from 'ws';
 import { validateOutgoingSignal } from './protocol.mjs';
 
+// «Тихо мёртвый» сокет (обрыв пути без FIN/RST: смена сети, NAT, сбой драйвера) не
+// даёт события close минутами: heartbeat уходит в буфер ОС, клиент ничего не
+// замечает, а сервер уже завершил сеанс по грейсу. Протокольный ping/pong (ws
+// отвечает на ping автоматически) — прямой вопрос «ты жив?»: heartbeat() шлёт ping,
+// pong снимает ожидание, alive() ложен, когда pong'а нет дольше PONG_WAIT_MS
+// (два такта heartbeat хоста и агента — по 5 с).
+export const PONG_WAIT_MS = 12_000;
+
 export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), authTimeoutMs = 5000 }) {
   let ws = null;
   let closedByUs = false;
+  let pingWaitingSince = 0;
   const listeners = new Set();
   const seen = []; // буфер: wait() может прийти после получения сообщения
 
@@ -42,6 +51,7 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
         closedByUs = false;
         ws = wsFactory(url);
         let ready = false;
+        pingWaitingSince = 0;
         const timer = setTimeout(() => {
           reject(new Error('auth-timeout: сервер не подтвердил подключение'));
           try { ws.close(); } catch { /* уже закрыт */ }
@@ -72,6 +82,7 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
           }
           emit(msg);
         });
+        ws.on('pong', () => { pingWaitingSince = 0; });
         ws.on('close', (code, reason) => {
           clearTimeout(timer);
           if (!ready) {
@@ -165,10 +176,27 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
         if (Number.isSafeInteger(extra.secureInputs) && extra.secureInputs >= 0) payload.secureInputs = extra.secureInputs;
       }
       ws.send(JSON.stringify(payload));
+      // ws без ping() (тестовые подделки): только heartbeat, alive() всегда истина
+      if (typeof ws.ping !== 'function') return;
+      ws.ping();
+      if (!pingWaitingSince) pingWaitingSince = Date.now();
+    },
+
+    // Живо ли соединение: пока не было ни одного неотвеченного ping — да.
+    // Вызывающий проверяет ДО следующего heartbeat() и сам разрывает мёртвое.
+    alive(maxPingAgeMs = PONG_WAIT_MS) {
+      return !pingWaitingSince || Date.now() - pingWaitingSince <= maxPingAgeMs;
+    },
+
+    // Соединение умерло молча: разрываем сразу — close-событие пойдёт обычным путём
+    // («socket-closed» → грейс-переподключение, ворота ввода закрываются).
+    terminate() {
+      try { ws?.terminate(); } catch { try { ws?.close(); } catch { /* уже мёртв */ } }
     },
 
     close() {
       closedByUs = true;
+      pingWaitingSince = 0;
       try { ws?.close(1000, 'client-stop'); } catch { /* уже закрыт */ }
       ws = null;
       listeners.clear();

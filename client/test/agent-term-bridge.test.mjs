@@ -44,6 +44,7 @@ function fakeSignalClient() {
     closed: false,
     onMessage(cb) { c.listeners.add(cb); return () => c.listeners.delete(cb); },
     heartbeat() {},
+    alive() { return true; }, terminate() {},
     close() { c.closed = true; },
     emit(msg) { for (const cb of [...c.listeners]) cb(msg); },
     sendSignal(msg) {

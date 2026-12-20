@@ -33,6 +33,7 @@ test('агент: ввод на экран входа/UAC считается и 
     onMessage(cb) { handler = cb; return () => { handler = null; }; },
     async open() { return { type: 'ready', role: 'host', sessionId: 779, state: 'waiting' }; },
     heartbeat(extra) { heartbeats.push(extra); },
+    alive() { return true; }, terminate() {},
     sendSignal() {}, sendMachineVideo() {}, close() {},
   };
   const api = {
@@ -100,6 +101,7 @@ test('агент: счётчик secure-ввода накопительный �
     onMessage(cb) { handler = cb; return () => { handler = null; }; },
     async open() { return { type: 'ready', role: 'host', sessionId: 780, state: 'waiting' }; },
     heartbeat(extra) { heartbeats.push(extra); },
+    alive() { return true; }, terminate() {},
     sendSignal() {}, sendMachineVideo() {}, close() {},
   });
   const api = {

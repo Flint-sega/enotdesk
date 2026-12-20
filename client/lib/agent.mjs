@@ -567,6 +567,13 @@ const unsubscribe = client.onMessage((msg) => {
     });
     const wsBeat = setInterval(() => {
       try {
+        // «тихо мёртвый» сокет (понгов на ping нет два такта) — завершаем как обрыв,
+        // не ждём таймаута TCP: иначе сеанс на сервере уже закрыт, а агент об этом не знает
+        if (!client.alive(heartbeatMs * 2 + 2000)) {
+          log.warn('Агент: сигналинг не отвечает на ping — разрываем');
+          client.terminate();
+          return;
+        }
         client.heartbeat({
           termActive: term ? !!term.isActive() : false,
           secureDesktop: secure.desktop,

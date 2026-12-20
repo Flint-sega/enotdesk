@@ -278,6 +278,7 @@ test('агент: approved → RTCPeerConnection без медиа → offer о�
     onMessage(cb) { handler = cb; return () => { handler = null; }; },
     async open() { return { type: 'ready', role: 'host', sessionId: 777, state: 'waiting' }; },
     heartbeat(extra) { heartbeats.push(extra); },
+    alive() { return true; }, terminate() {},
     sendSignal(data) { sent.push(data); },
     close() {},
   };
@@ -363,6 +364,7 @@ test('агент: моста нет (rtc → null) — терминал чест
     onMessage(cb) { handler = cb; return () => { handler = null; }; },
     async open() { return { type: 'ready', role: 'host', sessionId: 778, state: 'waiting' }; },
     heartbeat(extra) { heartbeats.push(extra); },
+    alive() { return true; }, terminate() {},
     sendSignal() {},
     close() {},
   };

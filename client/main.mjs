@@ -803,6 +803,22 @@ function finishSignal() {
   stopSignal();
 }
 
+// Heartbeat хоста раз в 5 с. Заодно — проверка жизни соединения (ping/pong, см.
+// signal.mjs): «тихо мёртвый» сокет раньше не давал close-события минутами, и ворота
+// ввода оставались открытыми после того, как сервер уже завершил сеанс по грейсу.
+function startHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(() => {
+    if (!signal) return;
+    if (!signal.alive()) {
+      bootLog.write('main', 'сигналинг не отвечает на ping — соединение мертво, разрываем');
+      signal.terminate();
+      return;
+    }
+    signal.heartbeat();
+  }, 5000);
+}
+
 // Грейс-переподключение сигналинга (ADR 0013, живой сеанс 28.09 / W-A9): физический
 // обрыв сети не даёт ни серверу close-события, ни клиенту — сокет «тихо мёртв».
 // Вместо мгновенного локального конца утверждённого сеанса участник рвётся теми же
@@ -850,7 +866,7 @@ function scheduleSignalReconnect(auth, role) {
       reconnectGraceMs = typeof ready.graceMs === 'number' ? ready.graceMs : reconnectGraceMs;
       reconnectStartedAt = 0;
       if (role === 'host') {
-        heartbeatTimer = setInterval(() => signal?.heartbeat(), 5000);
+        startHeartbeat();
         if (powerBlockerId === null) powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
       }
     } catch (e) {
@@ -925,7 +941,7 @@ function startSignal(params) {
     // повторная подача здесь сбрасывала бы approved (гонка ready+approved).
     reconnectGraceMs = typeof ready.graceMs === 'number' ? ready.graceMs : null;
     if (role === 'host') {
-      heartbeatTimer = setInterval(() => signal?.heartbeat(), 5000);
+      startHeartbeat();
       // Активный сеанс помощи: не даём ОС/Электрону усыплять приложение и душить
       // таймеры/рендер (класс зависаний из находки №9 — окно перестаёт отвечать
       // и рисовать, heartbeat'ы встают).
