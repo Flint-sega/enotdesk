@@ -32,6 +32,11 @@ const inst = createServer({
   // доверенные обратные прокси (IP или IPv4-CIDR через запятую); пусто — X-Forwarded-For не доверяется
   trustedProxy: process.env.ENOT_TRUSTED_PROXY || '',
   graceMs: process.env.ENOT_GRACE_MS ? parseInt(process.env.ENOT_GRACE_MS, 10) : undefined,
+  // таймаут согласия (по умолчанию 5 минут); 0 — без таймаута. «0» не проходит
+  // truthy-проверку, поэтому явный разбор с проверкой числа
+  consentTimeoutMs: Number.isFinite(parseInt(process.env.ENOT_CONSENT_TIMEOUT_MS ?? '', 10))
+    ? parseInt(process.env.ENOT_CONSENT_TIMEOUT_MS, 10)
+    : undefined,
   retentionDays: process.env.ENOT_RETENTION_DAYS ? parseInt(process.env.ENOT_RETENTION_DAYS, 10) : undefined,
   maxSessions: process.env.ENOT_MAX_SESSIONS ? parseInt(process.env.ENOT_MAX_SESSIONS, 10) : undefined,
   minClientVersion: process.env.ENOT_MIN_CLIENT_VERSION || undefined,

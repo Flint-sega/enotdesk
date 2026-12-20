@@ -446,6 +446,9 @@ export function createServer(opts = {}) {
     // ADR 0037: минимальная поддерживаемая версия клиента (x.y.z) — клиенты
     // старше видят «обновите программу»; пусто — поле в health не отдаётся
     minClientVersion: /^\d+\.\d+\.\d+$/.test(String(opts.minClientVersion ?? '')) ? String(opts.minClientVersion) : null,
+    // таймаут согласия (решение владельца 20.12): клейм без ответа хоста
+    // закрывается через 5 минут; 0 — без таймаута. Опция — для быстрых тестов
+    consentTimeoutMs: opts.consentTimeoutMs ?? 5 * 60_000,
     authTimeoutMs: opts.authTimeoutMs ?? 5000,
     bodyLimit: opts.bodyLimit ?? 64 * 1024,
     limits: {
@@ -757,6 +760,20 @@ export function createServer(opts = {}) {
     for (const [id, rt] of [...live]) {
       if (rt.hostLostAt != null && nowMs - rt.hostLostAt > cfg.graceMs) endSession(id, 'host-lost');
       else if (rt.opLostAt != null && nowMs - rt.opLostAt > cfg.graceMs) endSession(id, 'operator-lost');
+    }
+    // Таймаут согласия (решение владельца 20.12): клейм, на который хост не
+    // ответил разрешением/отказом за consentTimeoutMs, закрывается честной
+    // причиной — иначе экран согласия держит сеанс открытым бесконечно
+    // (heartbeat подключённого клиента продлевает лизинг). Машинные сеансы не
+    // страдают: агент соглашается сразу после клейма. Проверка ДО lease-цикла:
+    // у висящего клейма истекают оба срока, и причина должна быть честной.
+    if (cfg.consentTimeoutMs > 0) {
+      const consentCutoff = new Date(nowMs - cfg.consentTimeoutMs).toISOString();
+      for (const row of db.prepare(
+        "SELECT id FROM sessions WHERE state='pending-consent' AND started_at IS NOT NULL AND started_at < ?"
+      ).all(consentCutoff)) {
+        endSession(row.id, 'consent-timeout');
+      }
     }
     const cutoff = new Date(nowMs - cfg.heartbeatMs).toISOString();
     const rows = db.prepare(

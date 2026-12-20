@@ -230,6 +230,7 @@ export default {
   "end.signal-lost": "Connection to the server was lost — session ended.",
   "end.rtc": "The screen connection was interrupted.",
   "end.guest-disabled": "The server administrator turned off help by link — the session has ended.",
+  "end.consent-timeout": "No consent was given in time — the session has ended. Start a new session.",
   "end.generic": "Session ended ({reason}).",
   "files.fromOperator": "The operator sends file “{name}” ({size} MB). Accept?",
   "files.accept": "Accept",
