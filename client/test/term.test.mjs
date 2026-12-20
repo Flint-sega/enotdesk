@@ -461,3 +461,45 @@ test('term: defaultSpawn (реальный адаптер) нормализуе�
   await until(() => exitSeen);
   assert.ok(exitSeen, 'группа процессов убита — close дошёл');
 });
+
+test('term: R4-01 (ревью 20.12) — оболочка не запустилась (ENOENT): агент жив, терминал честно закрывается', async (t) => {
+  // Ошибка запуска приходила событием 'error' на child без слушателя — необработанное
+  // исключение роняло процесс агента, а терминал оставался «живым».
+  const uncaught = [];
+  const onUncaught = (e) => uncaught.push(e);
+  process.on('uncaughtException', onUncaught);
+  t.after(() => process.removeListener('uncaughtException', onUncaught));
+  const until = async (cond) => {
+    for (const deadline = Date.now() + 5000; !cond() && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+  };
+  const term = createTerm({ shell: { file: '/nonexistent-dir/no-such-shell' }, idleTimeoutMs: 0 });
+  const exits = [];
+  term.onExit((info) => exits.push(info));
+  await until(() => exits.length > 0);
+  assert.deepEqual(uncaught, [], 'необработанного исключения нет');
+  assert.deepEqual(exits, [{ reason: 'exit' }], 'не запустившаяся оболочка закрывает терминал');
+  assert.equal(term.isAlive(), false);
+  assert.equal(term.write('x\n'), false, 'в мёртвый терминал ничего не пишется');
+});
+
+test('term: R4-01 — запись в stdin оболочки, закрывшей ввод, не выдаёт сбой записи за выход оболочки', { skip: process.platform === 'win32' ? 'семантика каналов POSIX' : false }, async () => {
+  // EPIPE приходит асинхронно событием 'error' на stdin: без слушателя это
+  // uncaughtException. Оболочка при этом жива — терминал не должен закрыться.
+  const until = async (cond) => {
+    for (const deadline = Date.now() + 5000; !cond() && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+  };
+  const node = process.execPath;
+  const shell = { file: node, args: ['-e', 'process.stdin.destroy(); process.stdout.write("ready"); setTimeout(() => {}, 5000)'] };
+  const term = createTerm({ shell, idleTimeoutMs: 0 });
+  const exits = [];
+  term.onExit((info) => exits.push(info));
+  await until(() => term.buffer().includes('ready')); // ребёнок стартовал и уже закрыл свой stdin
+  term.write('echo hi\n');
+  term.write('echo hi\n');
+  await new Promise((r) => setTimeout(r, 200)); // ошибка записи приходит позже самого вызова
+  assert.deepEqual(exits, [], 'оболочка жива — сбой канала записи не выглядит как выход оболочки');
+  assert.equal(term.isAlive(), true);
+  term.kill('closed');
+  await until(() => exits.length > 0);
+  assert.deepEqual(exits, [{ reason: 'closed' }]);
+});

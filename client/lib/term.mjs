@@ -87,6 +87,23 @@ function defaultSpawn({ shell }) {
     // systemd KillMode=control-group (дефолт юнита) прибирает cgroup при stop.
     ...(detached ? { detached: true } : {}),
   });
+  // Ошибка запуска (ENOENT — нет в системе bash/sudo/launchctl) приходит событием
+  // 'error' на child, сбой записи (EPIPE) — на stdin: без слушателя каждое из них —
+  // uncaughtException и падение процесса агента (ревью 20.12, R4-01). Запуск не
+  // удался — терминал честно закрывается без кода; ошибка записи не выдаёт смерть
+  // ввода за смерть оболочки — её видно только через close.
+  const exitCbs = [];
+  let signalled = false;
+  let exitCode;
+  const signalExit = (code) => {
+    if (signalled) return;
+    signalled = true;
+    exitCode = code;
+    for (const cb of exitCbs) cb({ code });
+  };
+  child.on('error', () => signalExit(null));
+  child.on('close', (code) => signalExit(code));
+  child.stdin?.on('error', () => { /* stdin мёртв — ждём close оболочки */ });
   return {
     write: (data) => { child.stdin?.write(normalizeTermInput(data)); },
     kill: () => {
@@ -97,7 +114,10 @@ function defaultSpawn({ shell }) {
       child.stdout?.on('data', (chunk) => cb(String(chunk)));
       child.stderr?.on('data', (chunk) => cb(String(chunk)));
     },
-    onExit: (cb) => { child.on('close', (code) => cb({ code })); },
+    onExit: (cb) => {
+      if (signalled) cb({ code: exitCode });
+      else exitCbs.push(cb);
+    },
   };
 }
 
