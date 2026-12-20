@@ -1117,6 +1117,7 @@ function chatWidgetIncoming(text) {
 // только «запомнить меня» (operator-preload.cjs).
 let operatorWin = null;
 let operatorOrigin = null;     // origin сервера, чью страницу показывает окно
+let operatorUrl = null;        // адрес, который окно показывает сейчас (перезагрузка после краша)
 let operatorCredsLoaded = false; // креды отдаются странице один раз за загрузку
 const OPERATOR_PARTITION = 'enot-operator';
 let operatorSessionReady = false;
@@ -1166,7 +1167,7 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
   if (operatorWin && !operatorWin.isDestroyed() && operatorOrigin === urls.origin) {
     // та же страница с другим #guest=…: это не перезагрузка, а смена адреса при
     // живом окне — страницу в сеансе она не прерывает (см. hashchange в web/operator.mjs)
-    if (inviteToken || guestInvite) operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
+    if (inviteToken || guestInvite) { operatorUrl = target; operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ }); }
     if (operatorWin.isMinimized()) operatorWin.restore();
     operatorWin.focus();
     operatorStatus({ state: 'open' });
@@ -1204,6 +1205,7 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
       spellcheck: false,
     },
   });
+  const thisWin = operatorWin;
   const wc = operatorWin.webContents;
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   const guardNav = (e, url) => { if (!isAllowedNavigation(url, operatorOrigin)) e.preventDefault(); };
@@ -1223,6 +1225,12 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
   });
   wc.on('render-process-gone', (_e, details) => {
     bootLog.write('operator', `render-process-gone ${JSON.stringify(details)}`);
+    // cleaned — штатная выгрузка (закрытие окна, смена процесса), а не краш
+    if (details.reason === 'cleaned' || operatorWin !== thisWin) return;
+    void offerReloadAfterCrash(thisWin, 'crash.operator.message', 'crash.operator.detail', () => {
+      if (thisWin.isDestroyed()) return;
+      thisWin.loadURL(operatorUrl).catch(() => { /* did-fail-load уже сообщил */ });
+    });
   });
   wc.on('context-menu', (_e, params) => {
     if (!params.isEditable) return;
@@ -1233,14 +1241,37 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
       { label: t('menu.selectAll'), role: 'selectAll' },
     ]).popup({ window: operatorWin });
   });
-  const thisWin = operatorWin;
   operatorWin.on('closed', () => {
-    if (operatorWin === thisWin) { operatorWin = null; operatorOrigin = null; }
+    if (operatorWin === thisWin) { operatorWin = null; operatorOrigin = null; operatorUrl = null; }
     operatorStatus({ state: 'closed' });
   });
+  operatorUrl = target;
   operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
   operatorStatus({ state: 'open', version: probe.version });
   return { ok: true, version: probe.version };
+}
+
+// Рендерер окна упал: своего содержимого у окна больше нет, и тёмный прямоугольник
+// ничего не объясняет. Честный выход — системный диалог с двумя действиями:
+// перезагрузить страницу (сеанс связи уже прерван — соединение RTC жило в упавшей
+// странице) или закрыть окно. Диалог недоступен — окно закрываем.
+async function offerReloadAfterCrash(target, messageKey, detailKey, reload) {
+  try {
+    const r = await dialog.showMessageBox(target, {
+      type: 'warning',
+      message: t(messageKey),
+      detail: t(detailKey),
+      buttons: [t('crash.reload'), t('crash.close')],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (r.response === 0) reload();
+    else if (!target.isDestroyed()) target.close();
+  } catch {
+    if (target.isDestroyed()) return;
+    try { target.close(); } catch { /* уже закрывается */ }
+  }
 }
 
 // Помощь по ссылке без аккаунта (ADR 0039): ссылка на сервер из настроек
@@ -1806,18 +1837,27 @@ function createWindow() {
   // «Окно не молчит» (лаба 05.10): packaged-отказ рендерера раньше был немым —
   // пустое окно без единой строки в логах, дефект искали неделю. Все жизненные
   // события главного окна идут в svc-diag; краш рендерера — один честный
-  // автоперезапуск страницы.
+  // автоперезапуск страницы, повторный краш — системный диалог вместо тёмного окна.
   let rendererReloaded = false;
   win.webContents.on('render-process-gone', (e, details) => {
     svcDiag.write('win', `render-process-gone ${JSON.stringify(details)}`);
     bootLog.write('win', `render-process-gone ${JSON.stringify(details)}`);
     console.error('render-process-gone:', JSON.stringify(details));
-    if (!rendererReloaded && !win.isDestroyed()) {
+    if (win.isDestroyed()) return;
+    if (!rendererReloaded) {
       rendererReloaded = true;
       svcDiag.write('win', 'auto-reload после краша рендерера');
       bootLog.write('win', 'auto-reload после краша рендерера');
       win.webContents.reload();
+      return;
     }
+    // автоперезапуск уже был и не помог — человек выбирает: перезагрузить или закрыть
+    svcDiag.write('win', 'повторный краш рендерера — диалог');
+    bootLog.write('win', 'повторный краш рендерера — диалог');
+    rendererReloaded = false; // после решения человека счёт автоперезапусков начинается заново
+    void offerReloadAfterCrash(win, 'crash.host.message', 'crash.host.detail', () => {
+      if (!win.isDestroyed()) win.webContents.reload();
+    });
   });
   win.webContents.on('did-fail-load', (e, code, desc, url, isMain) => {
     if (!isMain) return; // ошибки подресурсов не убивают страницу
@@ -2315,15 +2355,17 @@ app.whenReady().then(() => {
   bootLog.write('main', 'app ready');
   if (!gotLock) return; // второй экземпляр уже уходит через app.quit()
   if (SMOKE) {
-    // Скриншот главного экрана: не first-run, иначе модалки закрывают окно.
+    // Скриншот главного экрана: не first-run (иначе модалки закрывают окно).
     // EDESK_SMOKE_FIRSTRUN=1 — наоборот, изолированный профиль первого запуска
     // (см. setPath выше): settings.json не создаём, чтобы firstRun был честным.
+    // Файл пустой: адрес сервера в смоук собирается как у пользователя (файл
+    // рядом с exe → вшитый → дефолт), а не перекрывался «сохранённым» дефолтом.
     if (process.env.EDESK_SMOKE_FIRSTRUN !== '1') {
       try {
         const p = path.join(app.getPath('userData'), 'settings.json');
         if (!fs.existsSync(p)) {
           fs.mkdirSync(path.dirname(p), { recursive: true });
-          fs.writeFileSync(p, JSON.stringify({ serverUrl: DEFAULT_SERVER_URL }));
+          fs.writeFileSync(p, '{}');
         }
       } catch { /* smoke: честный скриншот first-run, если записать не вышло */ }
     }
