@@ -793,6 +793,16 @@ function stopSignal() {
   inputArbiter.reset(); // операторы сеанса ушли вместе с ним (W-C4)
 }
 
+// Сеанс помощи закончился для этого окна — решением сервера или оператора,
+// обрывом, таймаутом, кнопкой «Завершить»: запрет сна живёт ровно с сеансом
+// (иначе Windows не засыпает, пока клиент открыт, — ревью 20.12). Сам stopSignal()
+// остаётся чистым: им же перезапускают сигналинг внутри того же сеанса
+// (startSignal), и там запрет сна снимать нельзя.
+function finishSignal() {
+  keepAwake.release();
+  stopSignal();
+}
+
 // Грейс-переподключение сигналинга (ADR 0013, живой сеанс 28.09 / W-A9): физический
 // обрыв сети не даёт ни серверу close-события, ни клиенту — сокет «тихо мёртв».
 // Вместо мгновенного локального конца утверждённого сеанса участник рвётся теми же
@@ -813,7 +823,7 @@ function scheduleSignalReconnect(auth, role) {
   if (!windowMs || windowMs <= 0) {
     // сервер настроен fail-closed (ENOT_GRACE_MS=0) — грейса нет и не будет
     sendToRenderer('enot:signal', { type: 'ended', reason: 'signal-lost' });
-    stopSignal();
+    finishSignal();
     api.clearSessionTokens();
     return;
   }
@@ -821,7 +831,7 @@ function scheduleSignalReconnect(auth, role) {
   if (Date.now() - reconnectStartedAt > windowMs) {
     reconnectStartedAt = 0;
     sendToRenderer('enot:signal', { type: 'ended', reason: 'signal-lost' });
-    stopSignal();
+    finishSignal();
     api.clearSessionTokens();
     return;
   }
@@ -848,7 +858,7 @@ function scheduleSignalReconnect(auth, role) {
         // сервер честно ответил «сеанса нет» — ретраиться бессмысленно
         reconnectStartedAt = 0;
         sendToRenderer('enot:signal', { type: 'ended', reason: 'signal-lost' });
-        stopSignal();
+        finishSignal();
         api.clearSessionTokens();
         return;
       }
@@ -890,7 +900,7 @@ function wireSignal(client, auth, role) {
       }
       // Разрыв сигналинга завершает сеанс локально, fail closed (R15.2/R16)
       sendToRenderer('enot:signal', { type: 'ended', reason: msg.type === 'ended' ? msg.reason : 'signal-lost' });
-      stopSignal();
+      finishSignal();
       api.clearSessionTokens();
       return;
     }
@@ -925,7 +935,7 @@ function startSignal(params) {
   }).catch((e) => {
     // неудачное открытие WS не должно зажимать роль: иначе окно навсегда
     // отвечает «уже идёт сеанс» при смене роли (ревью GLM-5.3 v0.3.0)
-    stopSignal();
+    finishSignal();
     throw e;
   });
 }
@@ -1614,7 +1624,7 @@ function registerIpc() {
     return { url: body.url, name: body.name ?? name, size: body.size ?? bytes.length };
   });
 
-  ipcMain.handle('enot:closeSignal', (e) => { guard(e); stopSignal(); return { ok: true }; });
+  ipcMain.handle('enot:closeSignal', (e) => { guard(e); finishSignal(); return { ok: true }; });
 
   // systemPicked: на Wayland список — то, что человек уже выбрал в окне GNOME
   ipcMain.handle('enot:sources', async (e) => { guard(e); return { items: await listSources(), systemPicked: isWaylandSession() }; });
@@ -2474,7 +2484,7 @@ if (IDLE_MINUTES > 0) {
       if (api.hostSessionId && api.hostToken) {
         api.request('session.end', { sessionId: api.hostSessionId, asHost: true, reason: 'idle' }).catch(() => {});
       }
-      stopSignal();
+      finishSignal();
       return;
     }
     if (!idleWarned) {
