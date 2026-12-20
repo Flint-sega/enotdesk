@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 
 import { page, downloadsHtml, inviteHtml, isInsecurePage } from '../pages.mjs';
 import { pickLocale } from '../../client/lib/i18n.mjs';
+import ru from '../../client/locales/ru.mjs';
+import en from '../../client/locales/en.mjs';
 
 function fakeRes() {
   return {
@@ -16,16 +18,19 @@ function fakeRes() {
 }
 
 test('downloadsHtml и inviteHtml переводятся: ru и en из одного словаря', () => {
-  const ru = downloadsHtml([], '1.0.0', 'ru');
-  assert.match(ru, /Скачать для вашей системы/);
-  assert.match(ru, /Как это работает/);
-  const en = downloadsHtml([], '1.0.0', 'en');
-  assert.match(en, /Download for your system/);
-  assert.match(en, /How it works/);
-  assert.doesNotMatch(en, /[\u0400-\u04FF]/, 'английская страница не должна содержать кириллицу');
+  const r = downloadsHtml([], '1.0.0', 'ru');
+  assert.match(r, /Скачать для вашей системы/);
+  assert.ok(r.includes(ru['landing.nav.how']));
+  const e = downloadsHtml([], '1.0.0', 'en');
+  assert.match(e, /Download for your system/);
+  assert.ok(e.includes(en['landing.nav.how']));
+  assert.doesNotMatch(e, /[\u0400-\u04FF]/, 'английская страница не должна содержать кириллицу');
+  // сырых ключей в разметке нет: каждый t() нашёл свой текст
+  assert.doesNotMatch(e, /\b(landing|server)\.[a-z0-9.]+\b/, 'неразрешённый ключ словаря в английской странице');
 
   assert.match(inviteHtml('1.0.0', 'ru'), /Приглашение в команду EnotDesk/);
   assert.match(inviteHtml('1.0.0', 'en'), /Invitation to the EnotDesk team/);
+  assert.doesNotMatch(inviteHtml('1.0.0', 'en'), /[\u0400-\u04FF]/, 'английское приглашение без кириллицы');
 });
 
 test('page() ставит lang по локали и честный utf-8 — кириллица не ломает вёрстку', () => {
@@ -34,6 +39,9 @@ test('page() ставит lang по локали и честный utf-8 — к�
   assert.equal(res.headers['Content-Type'], 'text/html; charset=utf-8');
   assert.match(res.body, /<html lang="ru">/);
   assert.match(res.body, /Проверка — кириллица/);
+  // стили — общими внешними файлами; инлайн-блока раскладки больше нет
+  assert.match(res.body, /<link rel="stylesheet" href="\/web\/theme\.css"><link rel="stylesheet" href="\/web\/site\.css">/);
+  assert.doesNotMatch(res.body, /<style/);
   const resEn = fakeRes();
   page(resEn, 'T', '<p>ok</p>', 'en');
   assert.match(resEn.body, /<html lang="en">/);

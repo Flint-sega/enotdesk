@@ -3,6 +3,8 @@ target/
 .DS_Store
 node_modules/
 dist/
+# Витрина GitHub Pages: страницы, стили и шрифты собирает scripts/build-site.mjs
+/site-dist/
 *.db
 *.db-*
 

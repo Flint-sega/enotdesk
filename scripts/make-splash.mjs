@@ -16,11 +16,11 @@ const H = 270;
 const OUT = 'build/portable-splash.bmp';
 
 const html = `<!doctype html><meta charset="utf-8"><style>
-@font-face{font-family:Inter;font-weight:100 900;src:url('${url('site/assets/fonts/inter-latin.woff2')}') format('woff2')}
-@font-face{font-family:Inter;font-weight:100 900;src:url('${url('site/assets/fonts/inter-cyrillic.woff2')}') format('woff2')}
+@font-face{font-family:Inter;font-weight:100 900;src:url('${url('assets/inter-latin.woff2')}') format('woff2')}
+@font-face{font-family:Inter;font-weight:100 900;src:url('${url('assets/inter-cyrillic.woff2')}') format('woff2')}
 *{margin:0;box-sizing:border-box}
 html,body{width:${W}px;height:${H}px;overflow:hidden;background:#020D0B;font-family:Inter,sans-serif;color:#EAF6F1}
-.art{position:absolute;inset:0 0 0 auto;width:300px;background:url('${url('site/assets/hero-neon-square.webp')}') center/cover}
+.art{position:absolute;inset:0 0 0 auto;width:300px;background:url('${url('assets/hero-neon-square.webp')}') center/cover}
 .shade{position:absolute;inset:0;background:linear-gradient(90deg,#020D0B 0%,#020D0B 38%,rgba(2,13,11,.6) 60%,rgba(2,13,11,.1) 100%)}
 .text{position:absolute;left:30px;top:0;bottom:0;display:flex;flex-direction:column;justify-content:center;gap:12px}
 h1{font-size:40px;font-weight:800;letter-spacing:-.03em;line-height:1}

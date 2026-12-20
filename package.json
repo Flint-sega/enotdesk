@@ -18,6 +18,7 @@
     "smoke:local": "node scripts/smoke-local.mjs",
     "load": "node scripts/load-test.mjs",
     "icons": "node scripts/make-icons.mjs",
+    "site": "node scripts/build-site.mjs",
     "pack:mac": "electron-builder --config build/electron-builder.yml --mac",
     "pack:win": "electron-builder --config build/electron-builder.yml --win",
     "pack:linux": "electron-builder --config build/electron-builder.yml --linux"

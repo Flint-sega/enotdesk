@@ -34,8 +34,12 @@ test('клиент помощи: окна настроек и первого з�
 });
 
 test('серверные страницы: кнопка «Скачать» в шапке с aria-label (на телефоне подпись скрыта)', () => {
-  const pages = read('server/pages.mjs');
-  assert.match(pages, /<a class="btn" href="\/downloads#download" aria-label="\$\{esc\(t\('server\.download'/);
+  // шапка общая для витрины и страницы загрузок; у кнопки «Как пользоваться» — тоже
+  const landing = read('server/landing.mjs');
+  assert.match(landing, /<a class="btn" href="\$\{esc\(download\)\}" aria-label="\$\{esc\(t\('server\.download'/);
+  assert.match(landing, /<a class="nav-btn" href="\$\{esc\(how\)\}" aria-label="\$\{esc\(t\('landing\.nav\.how'/);
+  // подписи прячутся на узком экране — у обеих кнопок должно остаться имя
+  assert.match(read('web/site.css'), /\.nav-btn span \{ display: none; \}/);
 });
 
 test('консоль хаба: строки обращений доступны с клавиатуры, подпись статуса прячется только визуально', () => {

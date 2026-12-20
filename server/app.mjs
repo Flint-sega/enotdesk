@@ -160,7 +160,8 @@ const OPERATOR_ASSETS = {
       'operator.mjs': 'text/javascript', 'input-source.mjs': 'text/javascript',
       'team.js': 'text/javascript', 'invite.js': 'text/javascript', 'records.js': 'text/javascript',
       'account.js': 'text/javascript',
-      'theme.css': 'text/css', 'grain.svg': 'image/svg+xml',
+      // site.css — раскладка витрины и /downloads (server/landing.mjs)
+      'theme.css': 'text/css', 'site.css': 'text/css', 'grain.svg': 'image/svg+xml',
     },
   },
   'client/lib': {
@@ -2263,7 +2264,7 @@ export function createServer(opts = {}) {
     if (p === '/downloads' && req.method === 'GET' && !req.url.startsWith('/api')) {
       const locale = pickLocale(req.headers['accept-language']);
       const insecure = isInsecurePage(req, cfg.publicUrl);
-      return page(res, t('server.titleDownloads', {}, locale), downloadsHtml(distFiles(), cfg.version, locale, insecure), locale);
+      return page(res, t('server.titleDownloads', {}, locale), downloadsHtml(distFiles(), cfg.version, locale, insecure, guestHelpOn()), locale);
     }
     if (p === '/downloads' && req.method === 'GET') {
       return ok(res, 200, { items: distFiles() });
