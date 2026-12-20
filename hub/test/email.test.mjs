@@ -1,13 +1,22 @@
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
 import { openHubDb } from '../db.mjs';
 import { createThreadsStore, THREAD_LIMITS } from '../threads.mjs';
-import { createEmailChannel, normalizeEmail, messageFromImap, parseMessageIds, EMAIL_LIMITS } from '../email.mjs';
+import {
+  createEmailChannel, normalizeEmail, messageFromImap, parseMessageIds, parseHeaderBlock, findTextPart, EMAIL_LIMITS,
+} from '../email.mjs';
 
-// Фикстуры писем: значения ожидаемого фиксируем руками (форма сообщений —
-// imapflow-подобная: envelope + text, как отдаёт client.fetch с bodyParts:['text']).
+// Фикстуры писем: значения ожидаемого фиксируем руками. Форма сообщений — как
+// у imapflow 2.5.8 (сверено с исходниками библиотеки): fetch {envelope, headers,
+// bodyStructure} даёт envelope-объект, заголовки — Buffer сырых строк, структуру
+// — деревом; текста в сообщении нет, его отдаёт download() потоком (в фикстурах
+// уже раскрытый текст лежит в text, мапперу его передаёт raw()).
+const raw = (m) => messageFromImap(m, m.text);
 const NOW = () => Date.parse('2026-09-20T10:00:00Z');
+
+const PLAIN_ONLY = { type: 'text/plain', parameters: { charset: 'utf-8' }, encoding: '8bit', size: 50 };
 
 const MAIL_NEW = {
   uid: 1,
@@ -15,9 +24,11 @@ const MAIL_NEW = {
     messageId: '<abc123@example-sender.test>',
     subject: 'Не работает подключение',
     from: { value: [{ name: 'Иван Петров', address: 'Ivan@Example.COM' }] },
+    date: new Date('2026-09-20T10:00:00Z'),
   },
+  headers: Buffer.from('Message-ID: <abc123@example-sender.test>\r\nAuto-Submitted: no\r\n\r\n'),
+  bodyStructure: PLAIN_ONLY,
   text: 'Здравствуйте! Не могу подключиться к клиенту.',
-  date: new Date('2026-09-20T10:00:00Z'),
 };
 
 const MAIL_REPLY = {
@@ -28,7 +39,34 @@ const MAIL_REPLY = {
     subject: 'Re: Не работает подключение',
     from: { value: [{ name: 'Иван Петров', address: 'ivan@example.com' }] },
   },
+  headers: Buffer.from('Message-ID: <reply1@example-sender.test>\r\nIn-Reply-To: <abc123@example-sender.test>\r\nReferences: <abc123@example-sender.test>\r\n\r\n'),
+  bodyStructure: PLAIN_ONLY,
   text: 'Всё ещё не работает',
+};
+
+// multipart/alternative: текст в части 1, html — в части 2
+const ALTERNATIVE = {
+  type: 'multipart/alternative',
+  childNodes: [
+    { part: '1', type: 'text/plain', parameters: { charset: 'utf-8' }, encoding: 'quoted-printable', size: 40 },
+    { part: '2', type: 'text/html', parameters: { charset: 'utf-8' }, encoding: 'quoted-printable', size: 400 },
+  ],
+};
+
+const MAIL_ALTERNATIVE = {
+  uid: 3,
+  envelope: { messageId: '<alt1@example-sender.test>', subject: 'Счёт', from: { value: [{ address: 'acc@example.com' }] } },
+  headers: Buffer.from('Message-ID: <alt1@example-sender.test>\r\n\r\n'),
+  bodyStructure: ALTERNATIVE,
+  text: 'Добрый день, пришлите счёт.',
+};
+
+const MAIL_HTML_ONLY = {
+  uid: 4,
+  envelope: { messageId: '<htmlonly@example-sender.test>', subject: 'Рассылка', from: { value: [{ address: 'news@example.com' }] } },
+  headers: Buffer.from('Message-ID: <htmlonly@example-sender.test>\r\nAuto-Submitted: auto-generated\r\n\r\n'),
+  bodyStructure: { type: 'multipart/alternative', childNodes: [{ part: '1', type: 'text/html', parameters: { charset: 'utf-8' }, encoding: 'base64', size: 900 }] },
+  text: '<p>только html</p>',
 };
 
 function makeDb() {
@@ -43,7 +81,7 @@ function makeChannel({ db, store, config = () => null, ...rest } = {}) {
 // ---- маппер: письмо → нормализованная форма ----
 
 test('mapper: envelope-письмо → email lower/trim, имя, messageId без <>', () => {
-  const mail = normalizeEmail(messageFromImap(MAIL_NEW));
+  const mail = normalizeEmail(raw(MAIL_NEW));
   assert.equal(mail.messageId, 'abc123@example-sender.test');
   assert.equal(mail.from.email, 'ivan@example.com');
   assert.equal(mail.from.name, 'Иван Петров');
@@ -53,7 +91,7 @@ test('mapper: envelope-письмо → email lower/trim, имя, messageId бе
 });
 
 test('mapper: строковый From «Имя <a@b>», References из заголовков, Map-заголовки', () => {
-  const mail = normalizeEmail(messageFromImap({
+  const mail = normalizeEmail(raw({
     uid: 3,
     envelope: { messageId: '<mid7@x.test>', subject: 's' },
     headers: { references: '<a@b.test> <c@d.test> <a@b.test>', 'message-id': '<mid7@x.test>' },
@@ -65,7 +103,7 @@ test('mapper: строковый From «Имя <a@b>», References из заго
   assert.deepEqual(mail.references, ['a@b.test', 'c@d.test']); // дедуп и нормализация <>
   assert.equal(mail.messageId, 'mid7@x.test');
 
-  const viaMap = normalizeEmail(messageFromImap({
+  const viaMap = normalizeEmail(raw({
     uid: 4,
     envelope: { subject: 's', from: { value: [{ address: 'x@y.test' }] } },
     headers: new Map([['message-id', '<map-id@x.test>']]),
@@ -96,7 +134,7 @@ test('mapper: лимиты — text ≤20000, subject ≤300, длинный ref
 test('processMessage: новое письмо → тред channel=email, контакт, сообщение от клиента', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const r = channel.processMessage(messageFromImap(MAIL_NEW));
+  const r = channel.processMessage(raw(MAIL_NEW));
   assert.equal(r.status, 'created');
   const detail = store.getThread(r.threadId);
   assert.equal(detail.thread.channel, 'email');
@@ -111,8 +149,8 @@ test('processMessage: новое письмо → тред channel=email, кон
 test('processMessage: In-Reply-To на известный message-id → сообщение в существующий тред', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const first = channel.processMessage(messageFromImap(MAIL_NEW));
-  const second = channel.processMessage(messageFromImap(MAIL_REPLY));
+  const first = channel.processMessage(raw(MAIL_NEW));
+  const second = channel.processMessage(raw(MAIL_REPLY));
   assert.equal(second.status, 'appended');
   assert.equal(second.threadId, first.threadId);
   const detail = store.getThread(first.threadId);
@@ -123,8 +161,8 @@ test('processMessage: In-Reply-To на известный message-id → соо�
 test('processMessage: дедуп — тот же message-id не создаёт второй тикет', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const first = channel.processMessage(messageFromImap(MAIL_NEW));
-  const dup = channel.processMessage(messageFromImap(MAIL_NEW));
+  const first = channel.processMessage(raw(MAIL_NEW));
+  const dup = channel.processMessage(raw(MAIL_NEW));
   assert.equal(dup.status, 'duplicate');
   assert.equal(dup.threadId, first.threadId);
   assert.equal(store.getThread(first.threadId).messages.length, 1);
@@ -134,8 +172,8 @@ test('processMessage: дедуп — тот же message-id не создаёт 
 test('processMessage: тот же отправитель в другом письме → тот же контакт (trim/lower)', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const a = channel.processMessage(messageFromImap(MAIL_NEW));
-  const b = channel.processMessage(messageFromImap({
+  const a = channel.processMessage(raw(MAIL_NEW));
+  const b = channel.processMessage(raw({
     uid: 9,
     envelope: { messageId: '<other@x.test>', subject: 'Другой вопрос', from: { value: [{ address: ' IVAN@example.com ' }] } },
     text: 'Ещё вопрос',
@@ -148,7 +186,7 @@ test('processMessage: тот же отправитель в другом пис�
 test('processMessage: письмо без темы → тред с темой из первой строки текста', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const r = channel.processMessage(messageFromImap({
+  const r = channel.processMessage(raw({
     uid: 5,
     envelope: { messageId: '<nosubj@x.test>', from: { value: [{ address: 'a@b.test' }] } },
     text: 'Первая строка — это тема\nА это продолжение',
@@ -160,7 +198,7 @@ test('processMessage: письмо без темы → тред с темой и
 test('processMessage: длинный текст письма режется до 20000, имя контакта — до 120', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const r = channel.processMessage(messageFromImap({
+  const r = channel.processMessage(raw({
     uid: 6,
     envelope: { messageId: '<big@x.test>', subject: 's', from: { value: [{ name: 'И'.repeat(500), address: 'a@b.test' }] } },
     text: 'т'.repeat(25000),
@@ -173,10 +211,10 @@ test('processMessage: длинный текст письма режется до
 test('processMessage: письмо без текста (html-only) честно пропущено, но помечено виденным', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store });
-  const r = channel.processMessage(messageFromImap({ uid: 7, envelope: { messageId: '<html@x.test>', subject: 's', from: { value: [{ address: 'a@b.test' }] } }, text: '' }));
+  const r = channel.processMessage(raw({ uid: 7, envelope: { messageId: '<html@x.test>', subject: 's', from: { value: [{ address: 'a@b.test' }] } }, text: '' }));
   assert.equal(r.status, 'skipped');
   assert.equal(store.listThreads({ channel: 'email' }).total, 0);
-  const dup = channel.processMessage(messageFromImap({ uid: 7, envelope: { messageId: '<html@x.test>', subject: 's', from: { value: [{ address: 'a@b.test' }] } }, text: '' }));
+  const dup = channel.processMessage(raw({ uid: 7, envelope: { messageId: '<html@x.test>', subject: 's', from: { value: [{ address: 'a@b.test' }] } }, text: '' }));
   assert.equal(dup.status, 'duplicate'); // не переобрабатывается вечно
 });
 
@@ -190,7 +228,7 @@ const CREDS = {
 };
 
 function makeFakeImap(messages, hooks = {}) {
-  const state = { connects: 0, logouts: 0, marked: [], released: 0, opts: null };
+  const state = { connects: 0, logouts: 0, marked: [], released: 0, opts: null, queries: [], downloads: [] };
   class FakeImapClient {
     constructor(opts) { state.opts = opts; }
     async connect() {
@@ -203,7 +241,19 @@ function makeFakeImap(messages, hooks = {}) {
       if (name !== 'INBOX') throw new Error('mailbox: ' + name);
       return { path: name, release: () => { state.released++; } };
     }
-    async *fetch(_range, _query) { for (const m of messages) yield m; }
+    // как imapflow: текста в сообщении fetch нет — uid, envelope, headers (Buffer), bodyStructure
+    async *fetch(_range, query) {
+      state.queries.push(query);
+      for (const { text: _text, ...msg } of messages) yield msg;
+    }
+    // download(uid, part, opts) → {meta, content}: content — поток уже декодированного UTF-8
+    async download(uid, part) {
+      state.downloads.push([uid, part]);
+      if (hooks.failDownload) throw new Error(hooks.failDownload);
+      const msg = messages.find((m) => m.uid === uid);
+      if (!msg) return {};
+      return { meta: { contentType: 'text/plain', charset: 'utf-8' }, content: Readable.from([Buffer.from(msg.text, 'utf8')]) };
+    }
     async messageFlagsAdd(range, _flags) { state.marked.push(range?.uid ?? range); }
   }
   return { Cls: FakeImapClient, state };
@@ -222,6 +272,144 @@ test('поллер: pollOnce забирает unseen, обрабатывает, 
   assert.equal(store.getThread(store.listThreads({ channel: 'email' }).items[0].id).messages.length, 2);
   assert.equal(state.opts.auth.pass, 'p4ssw0rd'); // креды дошли до клиента
   assert.equal(state.opts.host, 'imap.test');
+  // регресс R6-01 (ревью 20.12): текст письма берётся download() из text/plain-части
+  assert.deepEqual(state.downloads, [[1, 'TEXT'], [2, 'TEXT']], 'одно тело → часть TEXT, по одному запросу на письмо');
+  assert.equal(state.queries[0].bodyStructure, true, 'структура запрошена — по ней выбирается текстовая часть');
+  assert.equal(state.queries[0].bodyParts, undefined, 'старый запрос bodyParts:["text"] не вернулся');
+  assert.equal(store.listThreads({ channel: 'email' }).items[0].subject, 'Не работает подключение');
+});
+
+// ---- регресс R6-01 (ревью 20.12): входящая почта никогда не становилась тикетом ----
+// imapflow 2.5.8 отдаёт headers буфером, а тело — в bodyParts.get('TEXT') буфером;
+// код читал bodyParts.get('text') как строку → текст всегда пуст → письмо
+// помечалось \Seen и терялось. Фикстуры ниже — настоящие формы библиотеки.
+
+test('R6-01: письмо в настоящей форме imapflow (envelope + Buffer-заголовки + bodyStructure) становится тикетом с текстом', async () => {
+  const { db, store } = makeDb();
+  const { Cls, state } = makeFakeImap([MAIL_NEW]);
+  const logs = [];
+  const channel = makeChannel({ db, store, config: () => CREDS, ImapClient: Cls, log: (m) => logs.push(String(m)) });
+  await channel.pollOnce();
+  assert.deepEqual(state.marked, [1]);
+  assert.deepEqual(logs, [], 'ни одного «отложено»');
+  const { items } = store.listThreads({ channel: 'email' });
+  assert.equal(items.length, 1, 'тикет создан');
+  const detail = store.getThread(items[0].id);
+  assert.equal(detail.thread.contact.email, 'ivan@example.com');
+  assert.equal(detail.thread.contact.name, 'Иван Петров');
+  assert.equal(detail.messages[0].body, 'Здравствуйте! Не могу подключиться к клиенту.', 'текст письма — в тикете');
+});
+
+test('R6-01: multipart/alternative — текст берётся из части 1 (text/plain), не из html', async () => {
+  const { db, store } = makeDb();
+  const { Cls, state } = makeFakeImap([MAIL_ALTERNATIVE]);
+  const channel = makeChannel({ db, store, config: () => CREDS, ImapClient: Cls });
+  await channel.pollOnce();
+  assert.deepEqual(state.downloads, [[3, '1']]);
+  const { items } = store.listThreads({ channel: 'email' });
+  assert.equal(items.length, 1);
+  assert.equal(store.getThread(items[0].id).messages[0].body, 'Добрый день, пришлите счёт.');
+});
+
+test('R6-01: References из буфера заголовков — ответ клиента попадает в тот же тред', async () => {
+  // In-Reply-To теряется при пересылке/поиске; остаётся только References в заголовках
+  const { db, store } = makeDb();
+  const channel = makeChannel({ db, store });
+  const first = channel.processMessage(raw(MAIL_NEW));
+  const replyByRefs = {
+    uid: 21,
+    envelope: { messageId: '<deep-reply@example-sender.test>', subject: 'Re: Не работает подключение', from: { value: [{ address: 'ivan@example.com' }] } },
+    headers: Buffer.from('Message-ID: <deep-reply@example-sender.test>\r\nReferences: <other@x.test>\r\n <abc123@example-sender.test>\r\n  <zzz@x.test>\r\n\r\n'),
+    bodyStructure: PLAIN_ONLY,
+    text: 'ответ по References',
+  };
+  const mapped = raw(replyByRefs);
+  assert.deepEqual(normalizeEmail(mapped).references, ['other@x.test', 'abc123@example-sender.test', 'zzz@x.test'], 'свёрнутый на три строки заголовок развёрнут');
+  const r = channel.processMessage(mapped);
+  assert.equal(r.status, 'appended');
+  assert.equal(r.threadId, first.threadId);
+});
+
+test('R6-01: анти-петля видит Auto-Submitted из буфера — собственное автоматическое письмо не становится тикетом', () => {
+  const { db, store } = makeDb();
+  const channel = makeChannel({ db, store, config: () => CREDS });
+  const autoReply = {
+    uid: 22,
+    envelope: { messageId: '<auto@x.test>', subject: 'Re: Запрос', from: { value: [{ address: 'support@test.example' }] } },
+    headers: Buffer.from('Auto-Submitted: auto-replied\r\nMessage-ID: <auto@x.test>\r\n\r\n'),
+    bodyStructure: PLAIN_ONLY,
+    text: 'Я в отпуске до понедельника',
+  };
+  assert.equal(channel.processMessage(raw(autoReply)).status, 'skipped');
+  assert.equal(store.listThreads({ channel: 'email' }).total, 0);
+});
+
+test('R6-01: html-only письмо пропущено и помечено прочитанным; download для него не зовётся', async () => {
+  const { db, store } = makeDb();
+  const { Cls, state } = makeFakeImap([MAIL_HTML_ONLY]);
+  const channel = makeChannel({ db, store, config: () => CREDS, ImapClient: Cls });
+  await channel.pollOnce();
+  assert.deepEqual(state.downloads, [], 'text/plain-части нет — качать нечего');
+  assert.deepEqual(state.marked, [4], 'html-only помечен, чтобы не возвращаться к нему каждый опрос');
+  assert.equal(store.listThreads({ channel: 'email' }).total, 0);
+});
+
+test('R6-01: сбой загрузки тела — письмо остаётся непрочитанным и берётся следующим опросом, ничего не теряется', async () => {
+  const { db, store } = makeDb();
+  const { Cls, state } = makeFakeImap([MAIL_NEW], { failDownload: 'connection reset' });
+  const logs = [];
+  const channel = makeChannel({ db, store, config: () => CREDS, ImapClient: Cls, log: (m) => logs.push(String(m)) });
+  await channel.pollOnce();
+  assert.deepEqual(state.marked, [], 'не прочитано — вернётся в следующем опросе');
+  assert.equal(store.listThreads({ channel: 'email' }).total, 0);
+  assert.match(logs.join('\n'), /отложено[\s\S]*connection reset/);
+  assert.ok(!logs.join('\n').includes('p4ssw0rd'), 'пароль не попадает в лог');
+});
+
+test('R6-01: за один опрос — не больше perPoll писем, остальные ждут непрочитанными', async () => {
+  const { db, store } = makeDb();
+  const many = Array.from({ length: EMAIL_LIMITS.perPoll + 10 }, (_, i) => ({
+    uid: 100 + i,
+    envelope: { messageId: `<m${i}@x.test>`, subject: `Письмо ${i}`, from: { value: [{ address: `u${i}@example.com` }] } },
+    headers: Buffer.from(`Message-ID: <m${i}@x.test>\r\n\r\n`),
+    bodyStructure: PLAIN_ONLY,
+    text: `текст ${i}`,
+  }));
+  const { Cls, state } = makeFakeImap(many);
+  const channel = makeChannel({ db, store, config: () => CREDS, ImapClient: Cls });
+  await channel.pollOnce();
+  assert.equal(state.downloads.length, EMAIL_LIMITS.perPoll);
+  assert.equal(state.marked.length, EMAIL_LIMITS.perPoll);
+  assert.equal(store.listThreads({ channel: 'email' }).total, EMAIL_LIMITS.perPoll);
+  assert.equal(state.released, 1);
+});
+
+test('parseHeaderBlock / findTextPart: формы imapflow', () => {
+  const h = parseHeaderBlock(Buffer.from('Return-Path: <a@b.test>\r\nREFERENCES: <a@b.test>\r\n <c@d.test>\r\nX-Dup: 1\r\nX-Dup: 2\r\nбез двоеточия\r\n\r\n'));
+  assert.equal(h.get('references'), '<a@b.test> <c@d.test>', 'ключи lowercase, свёрнутая строка развёрнута');
+  assert.equal(h.get('x-dup'), '1, 2', 'повторные заголовки склеены');
+  assert.equal(h.size, 3, 'строка без двоеточия пропущена');
+  assert.deepEqual(parseHeaderBlock(''), new Map());
+  assert.equal(parseHeaderBlock(undefined).size, 0);
+  assert.equal(parseHeaderBlock(new Map([['a', 'b']])).get('a'), 'b', 'готовая Map принята как есть');
+
+  assert.equal(findTextPart(PLAIN_ONLY), 'TEXT', 'одно тело → TEXT');
+  assert.equal(findTextPart(ALTERNATIVE), '1', 'alternative → text/plain');
+  assert.equal(findTextPart(MAIL_HTML_ONLY.bodyStructure), null, 'html-only → null');
+  const nestedAlternative = {
+    type: 'multipart/alternative',
+    childNodes: [
+      { part: '1.1', type: 'text/plain', parameters: { charset: 'utf-8' }, encoding: 'quoted-printable', size: 40 },
+      { part: '1.2', type: 'text/html', parameters: { charset: 'utf-8' }, encoding: 'quoted-printable', size: 400 },
+    ],
+  };
+  const mixed = {
+    type: 'multipart/mixed',
+    childNodes: [nestedAlternative, { part: '2', type: 'application/pdf', parameters: { name: 's.pdf' }, disposition: 'attachment' }, { part: '3', type: 'message/rfc822', childNodes: [PLAIN_ONLY] }],
+  };
+  assert.equal(findTextPart(mixed), '1.1', 'текст найден внутри alternative части 1; вложение и вложенное письмо пропущены');
+  assert.equal(findTextPart({ type: 'text/plain', disposition: 'attachment' }), null, 'text/plain-вложение — не текст письма');
+  assert.equal(findTextPart(null), null);
 });
 
 test('поллер: канал не настроен → клиент даже не создаётся', async () => {
@@ -267,7 +455,7 @@ test('sendReply: to/from/text верные, In-Reply-To на последний 
   const sent = [];
   const transporter = { sendMail: async (opts) => { sent.push(opts); return {}; } };
   const channel = makeChannel({ db, store, config: () => CREDS, transporter });
-  const r = channel.processMessage(messageFromImap(MAIL_NEW));
+  const r = channel.processMessage(raw(MAIL_NEW));
   const thread = store.getThread(r.threadId).thread;
   const ok = await channel.sendReply(thread, { id: 'agent-1' }, 'Ответ агента');
   assert.equal(ok, true);
@@ -278,7 +466,7 @@ test('sendReply: to/from/text верные, In-Reply-To на последний 
   assert.equal(sent[0].text, 'Ответ агента');
   assert.match(sent[0].subject, /^Re: Не работает подключение/);
   // исходящий Message-ID записан: ответ клиента на него попадает в тот же тред
-  const back = channel.processMessage(messageFromImap({
+  const back = channel.processMessage(raw({
     uid: 8,
     envelope: { messageId: '<r2@x.test>', inReplyTo: sent[0].messageId, subject: 'Re: Re:', from: { value: [{ address: 'ivan@example.com' }] } },
     text: 'спасибо',
@@ -291,7 +479,7 @@ test('sendReply: ошибка доставки → false и честное syste
   const { db, store } = makeDb();
   const transporter = { sendMail: async () => { throw new Error('relay denied'); } };
   const channel = makeChannel({ db, store, config: () => CREDS, transporter });
-  const r = channel.processMessage(messageFromImap(MAIL_NEW));
+  const r = channel.processMessage(raw(MAIL_NEW));
   const ok = await channel.sendReply(store.getThread(r.threadId).thread, { id: 'a1' }, 'текст');
   assert.equal(ok, false);
   const messages = store.getThread(r.threadId).messages;
@@ -645,12 +833,12 @@ test('петля: своё письмо с Auto-Submitted → skipped, тике�
     headers: { 'auto-submitted': 'auto-generated' },
     text: 'автоматический ответ',
   };
-  const r = channel.processMessage(messageFromImap(selfMail));
+  const r = channel.processMessage(raw(selfMail));
   assert.equal(r.status, 'skipped');
   assert.equal(store.listThreads({ channel: 'email' }).total, 0);
-  assert.equal(channel.processMessage(messageFromImap(selfMail)).status, 'duplicate'); // помечен виденным
+  assert.equal(channel.processMessage(raw(selfMail)).status, 'duplicate'); // помечен виденным
   // imap.user тоже считается своим адресом
-  const viaUser = channel.processMessage(messageFromImap({
+  const viaUser = channel.processMessage(raw({
     uid: 21,
     envelope: { messageId: '<self2@x.test>', subject: 'bounce', from: { value: [{ address: 'SUPPORT@test.example' }] } },
     headers: { 'auto-submitted': 'auto-replied' },
@@ -663,13 +851,13 @@ test('петля: своё письмо с Auto-Submitted → skipped, тике�
 test('петля: от себя без Auto-Submitted или с "no" — тикет создаётся (не петля)', () => {
   const { db, store } = makeDb();
   const channel = makeChannel({ db, store, config: () => CREDS });
-  const forwarded = channel.processMessage(messageFromImap({
+  const forwarded = channel.processMessage(raw({
     uid: 22,
     envelope: { messageId: '<fwd@x.test>', subject: 'пересылка себе', from: { value: [{ address: 'support@test.example' }] } },
     text: 'человек переслал письмо сам себе',
   }));
   assert.equal(forwarded.status, 'created');
-  const explicitNo = channel.processMessage(messageFromImap({
+  const explicitNo = channel.processMessage(raw({
     uid: 23,
     envelope: { messageId: '<no@x.test>', subject: 'вручную', from: { value: [{ address: 'support@test.example' }] } },
     headers: { 'auto-submitted': 'no' },
