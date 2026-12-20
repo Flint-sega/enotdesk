@@ -49,6 +49,9 @@ async function startHelp() {
     text($('client-id'), state.session.hostId);
     text($('client-password'), res.body.password);
     await enot.openSignal({ role: 'host', sessionId: res.body.sessionId });
+    // Ссылка для помощника есть, только пока сервер разрешает помощь по ссылке
+    // (security.guestHelp): шаг 2 говорит правду — со ссылкой или только с ID и паролем
+    setStep2Text(res.body.guestHelp !== true);
     (res.body.guestHelp === true ? show : hide)($('btn-copy-guest'));
     clientShow('waiting');
     return state.session;
@@ -60,6 +63,18 @@ async function startHelp() {
   } finally {
     joinInFlight = false;
     setBusy($('btn-start'), false);
+  }
+}
+
+// Подменяем сами ключи data-i18n (а не только текст): applyI18n при смене языка
+// перечитывает атрибуты и не вернул бы прежнюю формулировку.
+function setStep2Text(accountOnly) {
+  for (const [id, key] of [
+    ['client-step2-title', accountOnly ? 'client.step2TitleAccount' : 'client.step2Title'],
+    ['client-step2-sub', accountOnly ? 'client.step2SubAccount' : 'client.step2Sub'],
+  ]) {
+    $(id).setAttribute('data-i18n', key);
+    text($(id), t(key));
   }
 }
 

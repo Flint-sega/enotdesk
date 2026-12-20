@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   OPERATOR_UI_LEVEL, operatorWindowUrls, isAllowedNavigation, evaluateHealth,
-  probeOperatorServer, isTrustedOperatorFrame, rememberAllowed,
+  probeOperatorServer, isTrustedOperatorFrame, rememberAllowed, guestInviteTarget,
 } from '../lib/operator-window.mjs';
 
 // ADR 0033, этап 2: desktop показывает /operator с сервера в отдельном окне.
@@ -33,6 +33,69 @@ test('operator-window: навигация только внутри origin се�
   assert.equal(isAllowedNavigation('https://support.example.com:8443/', o), false, 'другой порт — другой origin');
   assert.equal(isAllowedNavigation('javascript:alert(1)', o), false);
   assert.equal(isAllowedNavigation('https://support.example.com/', null), false, 'без origin окна — нельзя ничего');
+});
+
+// ADR 0039: помощь по ссылке без аккаунта — куда вести вставленную ссылку
+const INVITE = `123456789.${'a'.repeat(43)}`;
+const OWN = 'https://support.example.com';
+const INVALID = { ok: false, reason: 'invalid' };
+
+test('operator-window: адрес ссылки помощи строится от origin сервера', () => {
+  assert.equal(operatorWindowUrls(OWN).guest(INVITE), `${OWN}/operator#guest=${INVITE}`);
+});
+
+test('operator-window: ссылка на свой сервер и голое приглашение открываются в окне оператора', () => {
+  const app = { ok: true, kind: 'app', invite: INVITE, url: `${OWN}/operator#guest=${INVITE}` };
+  assert.deepEqual(guestInviteTarget(`${OWN}/operator#guest=${INVITE}`, `${OWN}/some/path?x=1`), app);
+  assert.deepEqual(guestInviteTarget(`  ${INVITE}\r\n`, OWN), app, 'приглашение без адреса — ссылка на свой сервер');
+  assert.deepEqual(guestInviteTarget(`https://support.example.com:443/operator#foo=1&guest=${INVITE}`, OWN), app, 'стандартный порт и соседний параметр');
+});
+
+test('operator-window: ссылка на чужой сервер идёт в браузер и только по https', () => {
+  const other = 'https://other.example.com';
+  assert.deepEqual(guestInviteTarget(`${other}/operator#guest=${INVITE}`, OWN),
+    { ok: true, kind: 'browser', invite: INVITE, url: `${other}/operator#guest=${INVITE}` });
+  assert.deepEqual(guestInviteTarget(`http://other.example.com/operator#guest=${INVITE}`, OWN),
+    { ok: false, reason: 'insecure' }, 'открытый HTTP с внешнего адреса — посредник может подменить страницу');
+  // адрес собирается заново из origin: учётные данные, запрос и «лишнее» в адресе не проходят
+  assert.deepEqual(guestInviteTarget(`https://name:pass@other.example.com/operator#guest=${INVITE}`, OWN), INVALID);
+  assert.deepEqual(guestInviteTarget(`${other}/operator?next=evil#guest=${INVITE}`, OWN), INVALID);
+  assert.deepEqual(guestInviteTarget(`javascript:alert(1)#guest=${INVITE}`, OWN), INVALID);
+  assert.deepEqual(guestInviteTarget(`file:///operator#guest=${INVITE}`, OWN), { ok: false, reason: 'insecure' }, 'локальный файл — не сервер');
+});
+
+test('operator-window: петля — для локальной отладки; свой тестовый сервер по http остаётся «своим»', () => {
+  assert.equal(guestInviteTarget(`http://127.0.0.1:8080/operator#guest=${INVITE}`, 'http://127.0.0.1:8080').kind, 'app');
+  assert.equal(guestInviteTarget(`http://localhost:8081/operator#guest=${INVITE}`, 'http://127.0.0.1:8080').kind, 'browser');
+  assert.deepEqual(guestInviteTarget(`http://192.0.2.10:8080/operator#guest=${INVITE}`, 'http://127.0.0.1:8080'), { ok: false, reason: 'insecure' });
+  assert.equal(guestInviteTarget(`http://192.0.2.10:8080/operator#guest=${INVITE}`, 'http://192.0.2.10:8080').kind, 'app',
+    'внешний http своего сервера — осознанный выбор в настройках, окно ему уже доверяет');
+});
+
+test('operator-window: мусор вместо ссылки — invalid; без сервера в настройках приглашение некуда открыть', () => {
+  for (const junk of [
+    '', '   ', 'привет', `${INVITE}\nextra`, `${OWN}/operator#guest=short`, `${OWN}/operator`, `${OWN}/operator/`,
+    `${OWN}/operator?x=1#guest=${INVITE}`, `${OWN}/downloads#guest=${INVITE}`, `${OWN}/invite#guest=${INVITE}`,
+    null, undefined, 42, {},
+  ]) {
+    assert.deepEqual(guestInviteTarget(junk, OWN), INVALID, String(junk));
+  }
+  assert.deepEqual(guestInviteTarget(INVITE, ''), INVALID, 'голое приглашение без сервера в настройках');
+  assert.deepEqual(guestInviteTarget(`${OWN}/operator#guest=${INVITE}`, ''),
+    { ok: true, kind: 'browser', invite: INVITE, url: `${OWN}/operator#guest=${INVITE}` }, 'сервер не задан — https-ссылка уходит в браузер');
+});
+
+test('operator-window: помощь по ссылке — main открывает только адрес из guestInviteTarget, мост один канал', () => {
+  const main = readFileSync(path.join(dir, '..', 'main.mjs'), 'utf8');
+  assert.match(main, /ipcMain\.handle\('enot:guestConnect', \(e, link\) => \{ guard\(e\); return connectGuest\(link\); \}\);/);
+  const fn = main.slice(main.indexOf('async function connectGuest('), main.indexOf('\nfunction registerIpc()'));
+  assert.match(fn, /guestInviteTarget\(/, 'ссылку разбирает чистая функция');
+  assert.match(fn, /shell\.openExternal\(target\.url\)/, 'в браузер уходит только адрес, собранный из приглашения');
+  assert.doesNotMatch(fn, /shell\.openExternal\(link\)/, 'сырая вставка пользователя не уходит в ОС');
+  assert.match(fn, /link\.slice\(0, 2048\)/, 'лимит длины вставки');
+  const preload = readFileSync(path.join(dir, '..', 'preload.cjs'), 'utf8');
+  assert.match(preload, /guestConnect: \(link\) => ipcRenderer\.invoke\('enot:guestConnect', String\(link \?\? ''\)\)/);
+  assert.ok(!preload.includes('openExternal'), 'у рендерера нет способа открыть произвольный адрес');
 });
 
 test('operator-window: вердикт health — уровень страницы, а не номер версии', () => {

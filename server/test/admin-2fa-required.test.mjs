@@ -23,8 +23,8 @@ test('обязательная 2FA для админов: включает то�
   const admin = await adminLogin(dbPath, base);
   const A = { token: admin.token };
 
-  // по умолчанию требование выключено
-  assert.deepEqual((await api(base, 'GET', '/settings/security', A)).json, { adminTotpRequired: false });
+  // по умолчанию требование выключено; помощь по ссылке без аккаунта включена (ADR 0039)
+  assert.deepEqual((await api(base, 'GET', '/settings/security', A)).json, { adminTotpRequired: false, guestHelp: true, guestHelpLocked: false });
 
   // админ без своей 2FA включить требование не может — иначе запер бы себя
   const self = await api(base, 'POST', '/settings/security', { ...A, body: { adminTotpRequired: true } });

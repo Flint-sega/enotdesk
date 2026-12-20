@@ -30,11 +30,12 @@ helper/video/  Rust-хелпер Windows: захват DXGI/GDI и ввод в �
 docker/ Dockerfile compose.yaml   серверный стек
 scripts/     quick-setup.sh, install-server.sh, deploy-server.sh, smoke-local.mjs, smoke-remote.mjs, make-icons.mjs, make-mascot.mjs, make-social.mjs (картинки соцпревью), offsite-serve.sh + watch-server.sh (копия вне сервера и наблюдатель, SERVER.md §7.3)
 site/        публичная витрина (GitHub Pages)
-docs/        guides/ (руководства людям: клиенту, оператору, админу, постоянный доступ, «если что-то не так», откат выпуска), SESSION_PROTOCOL, SERVER, AGENT, WEB-OPERATOR, BUILD, ACCEPTANCE-1.0 (определение готовности 1.0), MANUAL-QA, ROADMAP, LAB, adr/0001–0038
+docs/        guides/ (руководства людям: клиенту, оператору, админу, постоянный доступ, «если что-то не так», откат выпуска), SESSION_PROTOCOL, SERVER, AGENT, WEB-OPERATOR, BUILD, ACCEPTANCE-1.0 (определение готовности 1.0), MANUAL-QA, ROADMAP, LAB, adr/0001–0039
 ```
 
 ## Архитектура (кратко; подробности в docs/ и ADR)
 - **Attended:** клиент `POST /api/v1/sessions` → sessionId (9 цифр) + пароль + hostToken. Оператор делает claim, хост даёт согласие, оба подключаются к WS `/signal`. Сервер пересылает только offer/answer/ICE; **хост офферит**, отдельный pc на каждого оператора. Обрыв WS в approved — грейс `ENOT_GRACE_MS`; до согласия — fail-closed (ADR 0013).
+- **Помощь по ссылке без аккаунта (ADR 0039):** хост получает одноразовое приглашение (`/sessions/:id/guest-invite`), помощник без учётной записи меняет его на грант (`/guest/claim`), согласие хоста обязательно. Включена по умолчанию; выключает админ в панели (настройка `security.guestHelp`, действует сразу), `ENOT_GUEST_HELP=0` — жёсткий запрет.
 - **Unattended:** админ создаёт машину → одноразовый onboarding-код → агент (`EDESK_AGENT=1`) меняет его на токен. Claim оператора требует причину и PIN (политика на сервере), агент соглашается автоматически. **Оператор офферит**, pc агента живёт в скрытом окне моста. Windows: служба `EnotDeskAgent` = SCM-родитель на koffi (`EDESK_AGENT_SVC=1`, ADR 0026), видео и ввод — через хелпер в консольной сессии (ADR 0027). Linux/X11: видео через getDisplayMedia в мосту (ADR 0031), ввод — XTest.
 - **Сервисы сеанса** — DataChannel: `input`, `chat`, `clip`, `file`, `term` (ADR 0014/0021). Relay сервера не расширяется; у файлов есть серверный fallback `/relay`.
 - **Мультиоператор:** адресация `to/from` по claimId, арбитраж ввода в main (`input-arbiter`), до 3 видеослотов (ADR 0030); join к машине — по паролю из claim (ADR 0032); список участников, передача управления и «только смотреть» (ADR 0035).
@@ -49,11 +50,11 @@ docs/        guides/ (руководства людям: клиенту, опе�
 - Всё входящее проходит allowlist и лимиты. Недоступная платформа честно сообщает код причины (`native-unavailable`, `wayland-unsupported-control`, `video-unsupported-platform`, `no-active-session`, `term-busy`…), фейковый успех запрещён.
 - Токены, пароли и коды в БД — только хешами; шифруемые секреты — AES-256-GCM от `ENOT_SECRET_KEY`; токены не попадают в рендерер; секреты не идут в argv и логи.
 - Пользовательские тексты — через словари `client/locales/{ru,en}.mjs` (ключи совпадают, `error.code` не локализуется).
-- ADR в `docs/adr/`: следующий номер — 0039 (0036 — ветка экрана входа Windows).
+- ADR в `docs/adr/`: следующий номер — 0040 (0039 — одно приложение: помощь по ссылке, выключатель панели, сервер по умолчанию).
 - README.md (en) ↔ README.ru.md. Лицензия AGPL-3.0.
 
 ## Окружение
-Сервер: `ENOT_HOST`, `ENOT_PORT`, `ENOT_DB`, `ENOT_DIST_DIR`, `ENOT_PUBLIC_URL`, `ENOT_TURN_URLS`, `ENOT_TURN_SECRET`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD`, `ENOT_GRACE_MS`, `ENOT_RETENTION_DAYS`, `ENOT_MAX_SESSIONS`, `ENOT_MIN_CLIENT_VERSION`, `ENOT_SECRET_KEY`, `ENOT_TRUSTED_PROXY`. Hub: `ENOT_HUB_HOST`, `ENOT_HUB_PORT`, `ENOT_HUB_DB`, `ENOTDESK_URL`, `HUB_URL`. Compose: `DOMAIN`, `TURN_SECRET` (обязателен), `HUB`, `COMPOSE_PROFILES=hub`. Сборка: `ENOT_BAKED_SERVER_URL` (через `-c.extraMetadata.…`). Клиент и агент: `EDESK_SMOKE`, `EDESK_SMOKE_PATH`, `EDESK_SMOKE_FIRSTRUN`, `EDESK_ALLOW_MULTI`, `EDESK_AGENT=1`, `EDESK_AGENT_NAME`, `EDESK_AGENT_CODE` (только первая регистрация), `EDESK_AGENT_SVC`, `EDESK_AGENT_VIDEO=off`. Значения не коммитятся (шаблон `.env.example`).
+Сервер: `ENOT_HOST`, `ENOT_PORT`, `ENOT_DB`, `ENOT_DIST_DIR`, `ENOT_PUBLIC_URL`, `ENOT_TURN_URLS`, `ENOT_TURN_SECRET`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD`, `ENOT_GRACE_MS`, `ENOT_CONSENT_TIMEOUT_MS` (таймаут согласия, по умолчанию 5 минут, 0 — без), `ENOT_RETENTION_DAYS`, `ENOT_MAX_SESSIONS`, `ENOT_MIN_CLIENT_VERSION`, `ENOT_SECRET_KEY`, `ENOT_TRUSTED_PROXY`, `ENOT_GUEST_HELP` (0 — жёсткий запрет помощи по ссылке). Hub: `ENOT_HUB_HOST`, `ENOT_HUB_PORT`, `ENOT_HUB_DB`, `ENOTDESK_URL`, `HUB_URL`. Compose: `DOMAIN`, `TURN_SECRET` (обязателен), `HUB`, `COMPOSE_PROFILES=hub`. Сборка: `ENOT_BAKED_SERVER_URL` (через `-c.extraMetadata.…`; релиз вшивает публичный сервер проекта — ADR 0039). Клиент и агент: `EDESK_SMOKE`, `EDESK_SMOKE_PATH`, `EDESK_SMOKE_FIRSTRUN`, `EDESK_ALLOW_MULTI`, `EDESK_AGENT=1`, `EDESK_AGENT_NAME`, `EDESK_AGENT_CODE` (только первая регистрация), `EDESK_AGENT_SVC`, `EDESK_AGENT_VIDEO=off`. Значения не коммитятся (шаблон `.env.example`).
 
 ## Тесты
 - Серверные HTTP/WS-циклы, lib-шимы без Electron (koffi, spawn, net — инъекцией), контракт рендерера и web-оператора («анти-мёртвые кнопки», i18n), Hub на фейках сети. `client/test/agent-term-bridge.test.mjs` исполняет настоящий `bridge.mjs`.

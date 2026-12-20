@@ -57,6 +57,12 @@ test('/operator: без аутентификации — 401 и форма вх�
   assert.equal((await html(base, '/operator', { cookie: 'enot_op=operator' })).status, 200);
   assert.equal((await html(base, '/operator', { cookie: 'enot_op=auditor' })).status, 200);
   assert.equal((await html(base, '/operator', { cookie: 'enot_op=garbage' })).status, 401);
+
+  // плейсхолдеры заменяются ВЕЗДЕ (replaceAll): __LOCALE__ в разметке дважды —
+  // html lang и body data-locale, который читает operator.mjs для языка страницы
+  const body = (await html(base, '/operator')).body;
+  assert.doesNotMatch(body, /__[A-Z_]+__/, 'сырых плейсхолдеров на странице нет');
+  assert.match(body, /data-locale="(ru|en)"/, 'data-locale подставлен');
 });
 
 test('статика страницы оператора: модули и словари отдаются, traversal — 404', async (t) => {

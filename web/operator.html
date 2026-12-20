@@ -271,9 +271,9 @@ video.fit-cover{object-fit:cover}
 }
 </style>
 </head>
-<body class="aurora-bg" data-locale="__LOCALE__" data-guest-help="__GUEST_HELP__" data-guest-only="__GUEST_ONLY__">
+<body class="aurora-bg" data-locale="__LOCALE__" data-guest-help="__GUEST_HELP__">
 <header class="op-head">
-  <a class="brand" href="__OPERATOR_HOME__"><img src="/brand/enot-brand-72.png" alt="" width="42" height="42"><span>Enot<span class="grad">Desk</span></span></a>
+  <a class="brand" href="/downloads"><img src="/brand/enot-brand-72.png" alt="" width="42" height="42"><span>Enot<span class="grad">Desk</span></span></a>
   <div class="op-user">
     <span class="name" id="op-user-name"></span>
     <span class="badge" id="op-user-role"></span>
@@ -289,7 +289,6 @@ video.fit-cover{object-fit:cover}
 <main>
   <section id="view-login" class="card auth-card hidden">
     <img class="auth-avatar" src="/brand/enot-avatar.webp" alt="" width="96" height="96">
-    <!-- account-login-start -->
     <h1 data-i18n="web.login.title">Вход для оператора</h1>
     <p class="lead" data-i18n="web.login.lead">Тот же аккаунт, что и в desktop-приложении.</p>
     <form class="form-stack" id="login-form">
@@ -312,7 +311,6 @@ video.fit-cover{object-fit:cover}
       <button id="btn-login" class="btn wide" type="submit" data-i18n="web.login.submit">Войти</button>
     </form>
     <p class="form-error" id="login-error" aria-live="polite"></p>
-    <!-- account-login-end -->
     <form class="form-stack hidden" id="guest-form">
       <h2 data-i18n="guest.title">Помочь без аккаунта</h2>
       <div class="field">
@@ -493,6 +491,10 @@ video.fit-cover{object-fit:cover}
           <h2 data-i18n="web.team.securityTitle">Безопасность</h2>
           <label class="check" for="team-require-admin-totp"><input type="checkbox" id="team-require-admin-totp"> <span data-i18n="web.team.requireAdminTotp">Требовать двухфакторную защиту у администраторов</span></label>
           <p class="note" data-i18n="web.team.requireAdminTotpNote">Администратор без 2FA сможет только включить её в «Аккаунте». Включить требование можно, когда 2FA уже есть у вас.</p>
+          <!-- ADR 0039: помощь по ссылке без аккаунта — решает администратор сервера -->
+          <label class="check" for="team-allow-guest-help"><input type="checkbox" id="team-allow-guest-help"> <span data-i18n="web.team.allowGuestHelp">Разрешить помощь по ссылке без аккаунта</span></label>
+          <p class="note" data-i18n="web.team.allowGuestHelpNote">Человек, которому нужна помощь, копирует ссылку и передаёт её тому, кто поможет: аккаунт ему не нужен, подключение происходит только после согласия того, кому помогают. Выключение действует сразу: ссылки перестают работать, текущие сеансы таких помощников завершаются.</p>
+          <p class="note hidden" id="team-guest-help-locked" data-i18n="web.team.guestHelpLocked">Помощь по ссылке запрещена настройкой сервера (ENOT_GUEST_HELP=0) — здесь её включить нельзя.</p>
         </div>
       </section>
       <section id="view-history" class="card hidden">

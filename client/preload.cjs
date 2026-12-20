@@ -28,6 +28,10 @@ contextBridge.exposeInMainWorld('enot', {
     ipcRenderer.on('enot:operator-window', listener);
     return () => ipcRenderer.removeListener('enot:operator-window', listener);
   },
+  // Помощь по ссылке без аккаунта (ADR 0039): main разбирает ссылку и открывает
+  // её в окне оператора (сервер из настроек) или в браузере (чужой сервер).
+  // Ответ {ok, kind?, reason?}; приглашение в рендерере не хранится.
+  guestConnect: (link) => ipcRenderer.invoke('enot:guestConnect', String(link ?? '')),
   // Чат-виджет (спека владельца 02.10): рендерер отдаёт сообщения оператора в
   // main, обратно получает ответы из виджета и события жизненного цикла.
   chatWidgetMsg: (text) => ipcRenderer.send('enot:chat-widget-msg', String(text ?? '')),

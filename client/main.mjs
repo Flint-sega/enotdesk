@@ -2,7 +2,7 @@
 // ворота нативного ввода по реальному WS-состоянию, выбор источника захвата.
 // Рендереру доступен только context-isolated мост window.enot (preload.cjs).
 
-import { app, BrowserWindow, ipcMain, session, desktopCapturer, screen, clipboard, systemPreferences, Menu, dialog, Notification, powerSaveBlocker, safeStorage } from 'electron';
+import { app, BrowserWindow, ipcMain, session, desktopCapturer, screen, clipboard, systemPreferences, Menu, dialog, Notification, powerSaveBlocker, safeStorage, shell } from 'electron';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -29,7 +29,7 @@ import { createTermHost } from './lib/term.mjs';
 import { showToast } from './lib/notify.mjs';
 import { createMachineServices } from './lib/machine-services.mjs';
 import { createOpCredentialsStore } from './lib/op-credentials.mjs';
-import { operatorWindowUrls, isAllowedNavigation, probeOperatorServer, isTrustedOperatorFrame, rememberAllowed } from './lib/operator-window.mjs';
+import { operatorWindowUrls, isAllowedNavigation, probeOperatorServer, isTrustedOperatorFrame, rememberAllowed, guestInviteTarget } from './lib/operator-window.mjs';
 import {
   onIncoming as chatWidgetOnIncoming,
   onCollapse as chatWidgetOnCollapse,
@@ -1145,15 +1145,20 @@ function closeOperatorWindow() {
 
 // Открыть (или поднять) окно оператора. inviteToken — deep-link
 // enotdesk://invite#token=…: окно открывает серверную форму принятия.
-async function openOperatorWindow({ inviteToken } = {}) {
+// guestInvite — помощь по ссылке без аккаунта (ADR 0039): окно открывает
+// /operator#guest=…, страницу берёт приглашение из адреса сама.
+async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
   const urls = operatorWindowUrls(settings.serverUrl);
   if (!urls) {
     const res = { ok: false, reason: 'server-unreachable' };
     operatorStatus({ state: 'error', ...res });
     return res;
   }
+  const target = inviteToken ? urls.invite(inviteToken) : (guestInvite ? urls.guest(guestInvite) : urls.operator);
   if (operatorWin && !operatorWin.isDestroyed() && operatorOrigin === urls.origin) {
-    if (inviteToken) operatorWin.loadURL(urls.invite(inviteToken));
+    // та же страница с другим #guest=…: это не перезагрузка, а смена адреса при
+    // живом окне — страницу в сеансе она не прерывает (см. hashchange в web/operator.mjs)
+    if (inviteToken || guestInvite) operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
     if (operatorWin.isMinimized()) operatorWin.restore();
     operatorWin.focus();
     operatorStatus({ state: 'open' });
@@ -1225,9 +1230,26 @@ async function openOperatorWindow({ inviteToken } = {}) {
     if (operatorWin === thisWin) { operatorWin = null; operatorOrigin = null; }
     operatorStatus({ state: 'closed' });
   });
-  operatorWin.loadURL(inviteToken ? urls.invite(inviteToken) : urls.operator).catch(() => { /* did-fail-load уже сообщил */ });
+  operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
   operatorStatus({ state: 'open', version: probe.version });
   return { ok: true, version: probe.version };
+}
+
+// Помощь по ссылке без аккаунта (ADR 0039): ссылка на сервер из настроек
+// открывается в окне оператора, на чужой сервер — в браузере по умолчанию
+// (окно доверяет только своему серверу). Разбор ссылки и допуск — чистая
+// функция lib/operator-window.mjs; сюда приходит только её вердикт.
+// Ответ: {ok:true, kind:'app'|'browser'} | {ok:false, reason}.
+async function connectGuest(link) {
+  const target = guestInviteTarget(typeof link === 'string' ? link.slice(0, 2048) : '', settings.serverUrl);
+  if (!target.ok) return target;
+  if (target.kind === 'browser') {
+    try { await shell.openExternal(target.url); } catch { return { ok: false, reason: 'fail' }; }
+    return { ok: true, kind: 'browser' };
+  }
+  const opened = await openOperatorWindow({ guestInvite: target.invite });
+  // причина отказа сервера уже показана в карточке окна оператора (событие статуса)
+  return opened.ok ? { ok: true, kind: 'app' } : { ok: false, reason: 'fail' };
 }
 
 function registerIpc() {
@@ -1313,6 +1335,9 @@ function registerIpc() {
   // Окно оператора (ADR 0033, этап 2): главное окно просит открыть программу
   // оператора с сервера; ответ {ok, reason?, version?}, статус — enot:operator-window.
   ipcMain.handle('enot:openOperatorWindow', (e) => { guard(e); return openOperatorWindow(); });
+  // Помощь по ссылке (ADR 0039): рендерер передаёт только текст ссылки — адрес
+  // для открытия собирает main из проверенного приглашения и адреса сервера.
+  ipcMain.handle('enot:guestConnect', (e, link) => { guard(e); return connectGuest(link); });
   // Мост «запомнить меня» окна оператора: только главный фрейм окна оператора со
   // страницы origin сервера; креды привязаны к этому origin; выдача — один раз за
   // загрузку страницы и не после входа (save/clear вызывает страница после входа).
@@ -1455,8 +1480,8 @@ function registerIpc() {
     if (payload !== undefined && (payload === null || typeof payload !== 'object')) throw new Error('Некорректные данные запроса');
     const currentApi = api;
     const result = await currentApi.request(operation, payload ?? {});
-    // Гостевая помощь без аккаунта: приглашение копируется в буфер как ссылка
-    // на /operator#guest=… — помощник открывает её в обычном браузере.
+    // Помощь по ссылке без аккаунта: приглашение копируется в буфер как ссылка
+    // на /operator#guest=… — помощник вставляет её в приложение или в браузер.
     if (operation === 'session.guest-invite' && result.status === 201) {
       if (api !== currentApi || currentApi.hostSessionId !== payload?.sessionId) return { status: 409 };
       const { invite, expiresAt } = result.body;
@@ -1464,7 +1489,7 @@ function registerIpc() {
       if (!urls || typeof invite !== 'string' || !GUEST_INVITE_RE.test(invite)) {
         throw new Error('Invalid guest invitation');
       }
-      clipboard.writeText(`${urls.operator}#guest=${encodeURIComponent(invite)}`);
+      clipboard.writeText(urls.guest(invite));
       return { status: 201, body: { expiresAt } };
     }
     // Keep-awake на время помощи (тёмный экран/замороженный ввод на ночной

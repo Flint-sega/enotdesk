@@ -27,7 +27,9 @@ export const state = {
 };
 
 // Коды причин из протокола; человекочитаемый текст берётся из словаря по ключу end.<код>.
-export const END_REASONS = ['ended', 'denied', 'host-lost', 'operator-lost', 'lease-expired', 'server-restart', 'signal-lost', 'rtc', 'idle'];
+// guest-disabled — администратор сервера выключил помощь по ссылке (ADR 0039);
+// consent-timeout — хост не ответил на запрос доступа за отведённое время.
+export const END_REASONS = ['ended', 'denied', 'host-lost', 'operator-lost', 'lease-expired', 'server-restart', 'signal-lost', 'rtc', 'idle', 'guest-disabled', 'consent-timeout'];
 
 export function endReasonText(reason) {
   if (reason && END_REASONS.includes(reason)) return t(`end.${reason}`);

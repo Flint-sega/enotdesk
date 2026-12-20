@@ -2,6 +2,10 @@
 // Desktop показывает браузерную программу оператора с сервера (<сервер>/operator)
 // в отдельном закалённом окне; здесь — адреса, допуск навигации и проверка,
 // что сервер уже отдаёт новую страницу (иначе честное «обновите сервер»).
+// Помощь по ссылке без аккаунта (ADR 0039) открывается там же: ссылка на
+// «свой» сервер — в окне оператора, на чужой — в браузере.
+
+import { GUEST_INVITE_RE } from './protocol.mjs';
 
 // Уровень страницы /operator, который понимает этот клиент. Сервер объявляет
 // свой уровень в /api/v1/health (поле operatorUi). Номер версии сервера для
@@ -9,6 +13,7 @@
 export const OPERATOR_UI_LEVEL = 1;
 
 const HEALTH_TIMEOUT_MS = 5000;
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '[::1]'];
 
 function originOf(serverUrl) {
   try {
@@ -16,6 +21,12 @@ function originOf(serverUrl) {
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
     return u.origin;
   } catch { return null; }
+}
+
+// Страница оператора со ссылкой помощи: страница сама читает приглашение из
+// #guest=… и убирает его из адреса.
+function guestPage(origin, invite) {
+  return `${origin}/operator#guest=${encodeURIComponent(invite)}`;
 }
 
 // Адреса окна: страница оператора и страница приглашения (deep-link
@@ -27,6 +38,7 @@ export function operatorWindowUrls(serverUrl) {
     origin,
     operator: `${origin}/operator`,
     invite: (token) => `${origin}/invite#token=${encodeURIComponent(String(token))}`,
+    guest: (invite) => guestPage(origin, String(invite)),
     health: `${origin}/api/v1/health`,
   };
 }
@@ -36,6 +48,31 @@ export function operatorWindowUrls(serverUrl) {
 export function isAllowedNavigation(url, origin) {
   if (typeof url !== 'string' || !origin) return false;
   try { return new URL(url).origin === origin; } catch { return false; }
+}
+
+// Куда вести вставленную ссылку помощи. Ввод — ссылка вида
+// <сервер>/operator#guest=<приглашение> или одно приглашение (оно считается
+// ссылкой на сервер из настроек приложения). Ссылка на «свой» сервер
+// открывается в окне оператора: странице своего сервера окно доверяет.
+// Ссылку на чужой сервер окно не показывает — доверие навигации и
+// сохранённые пароли привязаны к своему серверу, — она уходит в браузер по
+// умолчанию, и только по https: открытый HTTP с внешнего адреса может
+// подменить посредник (как в SEC-006); loopback оставлен для отладки.
+// Ответ: {ok:true, kind:'app'|'browser', invite, url} либо {ok:false, reason}.
+export function guestInviteTarget(input, serverUrl) {
+  const own = operatorWindowUrls(serverUrl);
+  const value = typeof input === 'string' ? input.trim() : '';
+  const invalid = { ok: false, reason: 'invalid' };
+  if (GUEST_INVITE_RE.test(value)) {
+    return own ? { ok: true, kind: 'app', invite: value, url: own.guest(value) } : invalid;
+  }
+  let u;
+  try { u = new URL(value); } catch { return invalid; }
+  const invite = new URLSearchParams(u.hash.slice(1)).get('guest') ?? '';
+  if (!GUEST_INVITE_RE.test(invite) || u.pathname !== '/operator' || u.search || u.username || u.password) return invalid;
+  if (own && u.origin === own.origin) return { ok: true, kind: 'app', invite, url: own.guest(invite) };
+  const secure = u.protocol === 'https:' || (u.protocol === 'http:' && LOOPBACK_HOSTS.includes(u.hostname));
+  return secure ? { ok: true, kind: 'browser', invite, url: guestPage(u.origin, invite) } : { ok: false, reason: 'insecure' };
 }
 
 // Вердикт по ответу /api/v1/health. reason — код без локализации:
@@ -73,7 +110,7 @@ export function rememberAllowed(origin) {
   try {
     const u = new URL(origin);
     if (u.protocol === 'https:') return true;
-    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+    return u.protocol === 'http:' && LOOPBACK_HOSTS.includes(u.hostname);
   } catch { return false; }
 }
 

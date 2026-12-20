@@ -385,18 +385,6 @@ function hashEq(storedHex, token) {
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
 
-function pilotRoute(method, pathname) {
-  if (method === 'GET') {
-    return ['/', '/operator', '/api/v1/health', '/api/v1/rtc-config'].includes(pathname)
-      || /^\/(?:brand|web|client\/(?:lib|renderer|locales))\/[^/]+$/.test(pathname);
-  }
-  if (method === 'POST') {
-    return ['/api/v1/sessions', '/api/v1/guest/claim'].includes(pathname)
-      || /^\/api\/v1\/sessions\/\d{9}\/(?:guest-invite|decision|end)$/.test(pathname);
-  }
-  return false;
-}
-
 export function createServer(opts = {}) {
   const publicUrl = opts.publicUrl ?? '';
   const turnTlsPort = opts.turnTlsPort ?? process.env.ENOT_TURN_TLS_PORT ?? '';
@@ -416,10 +404,10 @@ export function createServer(opts = {}) {
     // При порте 443 это позволяет клиенту работать из сети, где разрешён
     // только TCP 443; без заданного порта старый 3478-контур не меняется.
     turnUrls: withTurnTlsUrl(opts.turnUrls ?? '', { host: turnTlsHost, port: turnTlsPort }),
-    // Гостевая помощь без аккаунта: приглашение хоста на ожидающий сеанс
-    // (ENOT_GUEST_HELP). guestOnly — отдельный гостевой режим сервера.
-    guestHelp: opts.guestHelp === true || opts.guestOnly === true,
-    guestOnly: opts.guestOnly === true,
+    // Помощь по ссылке без аккаунта: включена по умолчанию, выключатель —
+    // админ-панель (security.guestHelp). guestHelpDisabled — жёсткий запрет
+    // развёртывания (ENOT_GUEST_HELP=0): панель его не отменяет.
+    guestHelpDisabled: opts.guestHelpDisabled === true,
     turnUsername: opts.turnUsername ?? '',
     turnPassword: opts.turnPassword ?? '',
     // секрет TURN (coturn use-auth-secret): задан — /rtc-config раздаёт
@@ -458,6 +446,9 @@ export function createServer(opts = {}) {
     // ADR 0037: минимальная поддерживаемая версия клиента (x.y.z) — клиенты
     // старше видят «обновите программу»; пусто — поле в health не отдаётся
     minClientVersion: /^\d+\.\d+\.\d+$/.test(String(opts.minClientVersion ?? '')) ? String(opts.minClientVersion) : null,
+    // таймаут согласия (решение владельца 20.12): клейм без ответа хоста
+    // закрывается через 5 минут; 0 — без таймаута. Опция — для быстрых тестов
+    consentTimeoutMs: opts.consentTimeoutMs ?? 5 * 60_000,
     authTimeoutMs: opts.authTimeoutMs ?? 5000,
     bodyLimit: opts.bodyLimit ?? 64 * 1024,
     limits: {
@@ -516,6 +507,12 @@ export function createServer(opts = {}) {
   const guestInviteTtlMs = 5 * 60_000;
   const guestAttachWindowMs = 10_000;
   const guestOperator = (claimId) => ({ id: `guest:${claimId}`, name: 'Guest', guest: true });
+  // Включена ли помощь по ссылке прямо сейчас: запрет развёртывания сильнее
+  // панели, дальше — настройка security.guestHelp (без записи — включена).
+  // Читается на каждом обращении: выключатель панели действует без рестарта.
+  const guestHelpOn = () => !cfg.guestHelpDisabled && getSetting(db, 'security.guestHelp', '1') !== '0';
+  const guestHelpOff = (req, res) => err(res, 403, 'guest_help_disabled',
+    t('err.guest_help_disabled', {}, pickLocale(req.headers['accept-language'])));
   let closed = false;
 
   // Toast на экран машины (R08): память процесса, не БД — состояние одноразовое.
@@ -674,6 +671,25 @@ export function createServer(opts = {}) {
     return true;
   }
 
+  // Выключение помощи по ссылке (админ-панель) действует сразу и fail-closed:
+  // ожидающие ссылки мёртвы; помощник, который ещё не подключился к сигналингу,
+  // снимается молча (хост продолжает ждать оператора по ID и паролю), а сеанс
+  // с подключившимся помощником — до или после согласия — завершается.
+  function stopGuestHelp() {
+    guestInvites.clear();
+    let ended = 0;
+    for (const [id, grant] of [...guestGrants]) {
+      if (grant.attachBy !== null) {
+        db.prepare("UPDATE sessions SET state='waiting', claim_id=NULL, started_at=NULL WHERE id=? AND state='pending-consent' AND claim_id=?")
+          .run(id, grant.claimId);
+        guestGrants.delete(id);
+        continue;
+      }
+      if (endSession(id, 'guest-disabled')) ended += 1;
+    }
+    return ended;
+  }
+
   function endOperatorSessions(userId, reason) {
     for (const [sid, rt] of live) {
       const joined = [...(rt.opSockets?.values() ?? [])].some((m) => m.userId === userId);
@@ -744,6 +760,20 @@ export function createServer(opts = {}) {
     for (const [id, rt] of [...live]) {
       if (rt.hostLostAt != null && nowMs - rt.hostLostAt > cfg.graceMs) endSession(id, 'host-lost');
       else if (rt.opLostAt != null && nowMs - rt.opLostAt > cfg.graceMs) endSession(id, 'operator-lost');
+    }
+    // Таймаут согласия (решение владельца 20.12): клейм, на который хост не
+    // ответил разрешением/отказом за consentTimeoutMs, закрывается честной
+    // причиной — иначе экран согласия держит сеанс открытым бесконечно
+    // (heartbeat подключённого клиента продлевает лизинг). Машинные сеансы не
+    // страдают: агент соглашается сразу после клейма. Проверка ДО lease-цикла:
+    // у висящего клейма истекают оба срока, и причина должна быть честной.
+    if (cfg.consentTimeoutMs > 0) {
+      const consentCutoff = new Date(nowMs - cfg.consentTimeoutMs).toISOString();
+      for (const row of db.prepare(
+        "SELECT id FROM sessions WHERE state='pending-consent' AND started_at IS NOT NULL AND started_at < ?"
+      ).all(consentCutoff)) {
+        endSession(row.id, 'consent-timeout');
+      }
     }
     const cutoff = new Date(nowMs - cfg.heartbeatMs).toISOString();
     const rows = db.prepare(
@@ -823,7 +853,6 @@ export function createServer(opts = {}) {
   housekeeper.unref();
 
   function authUser(req) {
-    if (cfg.guestOnly) return null;
     const token = bearer(req);
     if (!token) return null;
     const now = new Date().toISOString();
@@ -843,12 +872,11 @@ export function createServer(opts = {}) {
     const session = db.prepare(
       "SELECT * FROM sessions WHERE host_token_hash = ? AND state != 'ended'"
     ).get(sha256(token));
-    if (cfg.guestOnly && (session?.machine_id || session?.operator_id)) return null;
     return session ?? null;
   }
 
   function guestSession(token, session = null) {
-    if (!cfg.guestHelp || typeof token !== 'string') return null;
+    if (!guestHelpOn() || typeof token !== 'string') return null;
     const match = GUEST_GRANT_TOKEN_RE.exec(token);
     if (!match || (session && session.id !== match[1])) return null;
     const grant = guestGrants.get(match[1]);
@@ -896,9 +924,6 @@ export function createServer(opts = {}) {
   async function handle(req, res) {
     let m; // общий скан-маршрутизатор: объявлен до relay-вставок (TDZ)
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    if (cfg.guestOnly && !pilotRoute(req.method, url.pathname)) {
-      return err(res, 404, 'not_found', 'Маршрут не найден');
-    }
     const p = url.pathname.replace(/^\/api\/v1/, '');
     // CORS deny unknown origins: заголовки не выставляются вообще
     const origin = req.headers.origin;
@@ -953,9 +978,9 @@ export function createServer(opts = {}) {
         // оператора с сервера, только если уровень не ниже своего; 1 — паритет
         // с desktop (контакты, история, журнал, CSV, аудитор «только журнал»)
         operatorUi: 1,
-        ...(cfg.guestHelp ? { guestHelp: true } : {}),
+        // помощь по ссылке без аккаунта включена (приложение и страница опираются на это поле)
+        ...(guestHelpOn() ? { guestHelp: true } : {}),
         ...(cfg.minClientVersion ? { minClientVersion: cfg.minClientVersion } : {}),
-        ...(cfg.guestOnly ? { guestOnly: true } : {}),
         activeSessions: live.size,
         uptimeSec: Math.round(process.uptime()),
       });
@@ -1452,30 +1477,62 @@ export function createServer(opts = {}) {
     if (p === '/settings/security' && req.method === 'GET') {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (!['admin', 'auditor'].includes(user.role)) return err(res, 403, 'forbidden', 'Недостаточно прав');
-      return ok(res, 200, { adminTotpRequired: getSetting(db, 'security.adminTotpRequired', '0') === '1' });
+      return ok(res, 200, {
+        adminTotpRequired: getSetting(db, 'security.adminTotpRequired', '0') === '1',
+        // помощь по ссылке без аккаунта (ADR 0039): guestHelpLocked — запрещена
+        // настройкой сервера (ENOT_GUEST_HELP=0), панель этого не меняет
+        guestHelp: guestHelpOn(),
+        guestHelpLocked: cfg.guestHelpDisabled,
+      });
     }
     if (p === '/settings/security' && req.method === 'POST') {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (user.role !== 'admin') return err(res, 403, 'forbidden', 'Недостаточно прав');
+      // меняются только присланные поля; каждое должно быть boolean
       const want = body?.adminTotpRequired;
-      if (typeof want !== 'boolean') return err(res, 400, 'bad_request', 'Некорректное значение');
-      // Включает требование только админ с уже включённой 2FA — иначе он сразу
-      // запер бы себя (и, если он единственный админ, всю панель) до настройки.
-      if (want && !user.totpEnabled) {
-        return err(res, 409, 'totp_required_self', t('err.totp_required_self', {}, pickLocale(req.headers['accept-language'])));
+      const wantGuest = body?.guestHelp;
+      if ((body?.adminTotpRequired !== undefined && typeof want !== 'boolean')
+        || (body?.guestHelp !== undefined && typeof wantGuest !== 'boolean')
+        || (typeof want !== 'boolean' && typeof wantGuest !== 'boolean')) {
+        return err(res, 400, 'bad_request', 'Некорректное значение');
       }
-      const before = getSetting(db, 'security.adminTotpRequired', '0') === '1';
-      setSetting(db, 'security.adminTotpRequired', want ? '1' : '0');
-      // Входы админов без 2FA завершаются: дальше — новый вход и настройка 2FA. Живые
-      // сеансы рвутся сразу, а не со следующей проверкой свипера (решение владельца 24.10).
-      let signedOut = 0;
-      if (want && !before) {
-        signedOut = db.prepare(`DELETE FROM auth_tokens WHERE user_id IN
-                                  (SELECT id FROM users WHERE role = 'admin' AND totp_enabled = 0)`).run().changes;
-        closeRevokedOperators();
+      // предпосылки — до любого изменения: отказ не применяет половину запроса
+      if (wantGuest && cfg.guestHelpDisabled) {
+        return err(res, 409, 'guest_help_forbidden', t('err.guest_help_forbidden', {}, pickLocale(req.headers['accept-language'])));
       }
-      auditLog(db, user.id, 'security.config', null, { adminTotpRequired: { before, after: want }, ...(signedOut ? { signedOut } : {}) });
-      return ok(res, 200, { adminTotpRequired: want });
+      const detail = {};
+      if (typeof want === 'boolean') {
+        // Включает требование только админ с уже включённой 2FA — иначе он сразу
+        // запер бы себя (и, если он единственный админ, всю панель) до настройки.
+        if (want && !user.totpEnabled) {
+          return err(res, 409, 'totp_required_self', t('err.totp_required_self', {}, pickLocale(req.headers['accept-language'])));
+        }
+        const before = getSetting(db, 'security.adminTotpRequired', '0') === '1';
+        setSetting(db, 'security.adminTotpRequired', want ? '1' : '0');
+        // Входы админов без 2FA завершаются: дальше — новый вход и настройка 2FA. Живые
+        // сеансы рвутся сразу, а не со следующей проверкой свипера (решение владельца 24.10).
+        detail.adminTotpRequired = { before, after: want };
+        if (want && !before) {
+          const signedOut = db.prepare(`DELETE FROM auth_tokens WHERE user_id IN
+                                          (SELECT id FROM users WHERE role = 'admin' AND totp_enabled = 0)`).run().changes;
+          closeRevokedOperators();
+          if (signedOut) detail.signedOut = signedOut;
+        }
+      }
+      if (typeof wantGuest === 'boolean') {
+        const before = guestHelpOn();
+        if (wantGuest !== before) {
+          setSetting(db, 'security.guestHelp', wantGuest ? '1' : '0');
+          const endedSessions = wantGuest ? 0 : stopGuestHelp();
+          detail.guestHelp = { before, after: wantGuest, ...(endedSessions ? { endedSessions } : {}) };
+        }
+      }
+      auditLog(db, user.id, 'security.config', null, detail);
+      return ok(res, 200, {
+        adminTotpRequired: getSetting(db, 'security.adminTotpRequired', '0') === '1',
+        guestHelp: guestHelpOn(),
+        guestHelpLocked: cfg.guestHelpDisabled,
+      });
     }
     if (p === '/settings/retention' && req.method === 'GET') {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
@@ -1514,7 +1571,7 @@ export function createServer(opts = {}) {
       // генерирует 9-значный hostId (settings.json) и шлёт его с каждым сеансом;
       // пароль клиент тоже генерирует сам — на запуск приложения (ротация при
       // перезапуске). Без hostId — прежнее поведение (серверные генерации).
-      const hostIdRaw = !cfg.guestOnly && typeof body?.hostId === 'string' ? body.hostId.trim() : '';
+      const hostIdRaw = typeof body?.hostId === 'string' ? body.hostId.trim() : '';
       const hostId = /^\d{9}$/.test(hostIdRaw) ? hostIdRaw : null;
       if (hostIdRaw && !hostId) return err(res, 400, 'bad_host_id', 'hostId должен быть 9-значным числом');
       const clientPassword = typeof body?.password === 'string' ? body.password : '';
@@ -1537,11 +1594,12 @@ export function createServer(opts = {}) {
       return ok(res, 201, {
         sessionId: id, password, hostToken, expiresAt: lease,
         ...(hostId ? { hostId } : {}),
-        ...(cfg.guestHelp ? { guestHelp: true } : {}),
+        ...(guestHelpOn() ? { guestHelp: true } : {}),
       });
     }
     m = p.match(/^\/sessions\/(\d{9})\/guest-invite$/);
-    if (cfg.guestHelp && m && req.method === 'POST') {
+    if (m && req.method === 'POST') {
+      if (!guestHelpOn()) return guestHelpOff(req, res);
       const s = hostTokenSession(req);
       if (!s || s.id !== m[1] || s.machine_id) return err(res, 403, 'forbidden', 'Приглашение может создать только владелец сеанса');
       if (s.state !== 'waiting') return err(res, 409, 'session_busy', 'Сеанс уже занят');
@@ -1550,7 +1608,10 @@ export function createServer(opts = {}) {
       guestInvites.set(s.id, { hash: sha256(invite), expiresAt });
       return ok(res, 201, { invite, expiresAt: new Date(expiresAt).toISOString() });
     }
-    if (cfg.guestHelp && p === '/guest/claim' && req.method === 'POST') {
+    if (p === '/guest/claim' && req.method === 'POST') {
+      // выключенная помощь по ссылке отвечает тем же кодом до лимитера: это
+      // публичная настройка сервера, а не факт о проверяемом приглашении
+      if (!guestHelpOn()) return guestHelpOff(req, res);
       if (!cfg.limits.guestClaim.take(ip(req))) return err(res, 429, 'rate_limited', 'Слишком много попыток подключения');
       const invalid = () => err(res, 404, 'guest_invite_unavailable', 'Приглашение недействительно или истекло');
       const invite = body?.invite;
@@ -1663,7 +1724,7 @@ export function createServer(opts = {}) {
         return err(res, 400, 'bad_request', 'Некорректный запрос решения');
       }
       const guest = guestGrants.get(s.id);
-      if ((cfg.guestOnly && !guest) || (guest && guest.attachBy !== null)) {
+      if (guest && guest.attachBy !== null) {
         return err(res, 409, 'guest_connecting', 'Гость ещё не подключился');
       }
       if (allow) {
@@ -1726,8 +1787,7 @@ export function createServer(opts = {}) {
       return ok(res, 200, { ok: true });
     }
     if (p === '/rtc-config' && req.method === 'GET') {
-      const host = hostTokenSession(req);
-      const s = host && (!cfg.guestOnly || (host.state === 'approved' && guestGrants.has(host.id))) ? host : null;
+      const s = hostTokenSession(req);
       const u = s ? null : authUser(req);
       const guest = !s && !u && guestSession(bearer(req))?.state === 'approved';
       if (!s && !u && !guest) return err(res, 401, 'unauthorized', 'Требуется авторизация');
@@ -1756,10 +1816,7 @@ export function createServer(opts = {}) {
           iceServers.push({ urls, username: cfg.turnUsername, credential: cfg.turnPassword });
         }
       }
-      return ok(res, 200, {
-        iceServers,
-        ...(cfg.guestOnly && iceServers.length ? { iceTransportPolicy: 'relay' } : {}),
-      });
+      return ok(res, 200, { iceServers });
     }
 
     // ---- webhooks (D1): настройка доставки событий, только админ ----
@@ -2199,7 +2256,7 @@ export function createServer(opts = {}) {
 
     // ---- pages / brand / downloads ----
     if (p === '/' && req.method === 'GET' && !req.url.startsWith('/api')) {
-      res.writeHead(302, { Location: cfg.guestOnly ? '/operator' : '/downloads' });
+      res.writeHead(302, { Location: '/downloads' });
       res.end();
       return;
     }
@@ -2291,7 +2348,6 @@ export function createServer(opts = {}) {
     }
     if (p === '/operator' && req.method === 'GET' && !req.url.startsWith('/api')) {
       const locale = pickLocale(req.headers['accept-language']);
-      if (cfg.guestOnly) return operatorPage(res, 200, locale, t('guest.title', {}, locale), cfg.version, true, true);
       // Навигация браузера не шлёт Authorization: cookie выбирает только вариант
       // страницы и хранит РОЛЬ, не токен (SEC-008) — bearer живёт в памяти страницы,
       // а каждый /api и WS всё равно за RBAC.
@@ -2302,7 +2358,7 @@ export function createServer(opts = {}) {
       // B6 этап 1: аудитор получает страницу (режим «только журнал»); данных
       // страница не несёт, а /history и /audit проверяют роль сами.
       const status = opRole === 'admin' || opRole === 'operator' || opRole === 'auditor' ? 200 : 401;
-      return operatorPage(res, status, locale, t('web.title', {}, locale), cfg.version, cfg.guestHelp);
+      return operatorPage(res, status, locale, t('web.title', {}, locale), cfg.version, guestHelpOn());
     }
 
     return err(res, 404, 'not_found', 'Маршрут не найден');
@@ -2402,7 +2458,7 @@ export function createServer(opts = {}) {
       if (!msg || msg.type !== 'auth') return ws.close(4002, 'auth-first');
       const now = new Date().toISOString();
       const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(String(msg.sessionId ?? ''));
-      if (!s || s.state === 'ended' || (cfg.guestOnly && (s.machine_id || s.operator_id))) {
+      if (!s || s.state === 'ended') {
         return ws.close(4003, 'invalid-session');
       }
       if (msg.role === 'host') {

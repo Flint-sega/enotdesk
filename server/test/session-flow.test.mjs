@@ -15,9 +15,9 @@ async function makeOperator(base, admin, login) {
   return res.json;
 }
 
-async function setup(t) {
+async function setup(t, extra = {}) {
   const dbPath = tmpDb(t);
-  const { base, port } = await startServer(t, { dbPath, leaseMs: 8000, heartbeatMs: 200, authTimeoutMs: 2000 });
+  const { base, port } = await startServer(t, { dbPath, leaseMs: 8000, heartbeatMs: 200, authTimeoutMs: 2000, ...extra });
   const admin = await adminLogin(dbPath, base);
   return { base, port, admin, dbPath };
 }
@@ -175,6 +175,37 @@ test('WS: первый пакет должен быть auth в течение �
   await ws.opened;
   ws.send(JSON.stringify({ type: 'signal', data: OFFER }));
   assert.equal(await ws.closeCode(), 4002);
+});
+
+// Таймаут согласия (решение владельца 20.12): клейм без ответа хоста закрывается
+// через consentTimeoutMs с честной причиной — подключённый клиент иначе держал
+// бы сеанс открытым бесконечно (heartbeat продлевает лизинг)
+test('consent-timeout: клейм без решения хоста закрывается по таймауту; ответ в окне — работает', async (t) => {
+  const { base, port, admin } = await setup(t, { consentTimeoutMs: 400 });
+  const reg = await api(base, 'POST', '/sessions');
+  const { sessionId, password, hostToken } = reg.json;
+  const host = wsConnect(port);
+  await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
+  const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal(claim.status, 201);
+  const op = wsConnect(port);
+  await wsAuth(op, { type: 'auth', role: 'operator', sessionId, token: admin.token, claimId: claim.json.claimId });
+
+  // хост молчит дольше таймаута: оба участника получают ended с consent-timeout
+  const endedHostP = host.wait((m) => m.type === 'ended');
+  const endedOpP = op.wait((m) => m.type === 'ended');
+  assert.equal((await endedHostP).reason, 'consent-timeout');
+  assert.equal((await endedOpP).reason, 'consent-timeout');
+  // и вторая попытка после таймаута: тот же цикл с ответом в окне — проходит
+  // (сокет первого хоста закрыт сервером вместе с сеансом — открываем новый)
+  const reg2 = await api(base, 'POST', '/sessions');
+  const host2 = wsConnect(port);
+  await wsAuth(host2, { type: 'auth', role: 'host', sessionId: reg2.json.sessionId, token: reg2.json.hostToken });
+  const claim2 = await api(base, 'POST', `/sessions/${reg2.json.sessionId}/claim`, { token: admin.token, body: { password: reg2.json.password } });
+  const approvedP = host2.wait((m) => m.type === 'approved');
+  const decision = await api(base, 'POST', `/sessions/${reg2.json.sessionId}/decision`, { token: reg2.json.hostToken, body: { claimId: claim2.json.claimId, allow: true } });
+  assert.equal(decision.status, 200);
+  await approvedP;
 });
 
 // A-2w (стенд 22.10): клиент помощи сообщает операторам статус показа экрана тем же
