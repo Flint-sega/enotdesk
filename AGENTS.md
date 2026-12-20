@@ -12,12 +12,13 @@
 - `npm run server` — сервер на `127.0.0.1:8080`, `GET /api/v1/health` → `{ok,version,activeSessions,uptimeSec}`. `npm run bootstrap` — первый админ. `node hub/main.mjs` — Hub на `127.0.0.1:8090`.
 - `npm start` — Electron-клиент. Смоук: `EDESK_SMOKE=1 npx electron@44.9.3 client/main.mjs --no-sandbox`. Второй экземпляр — `EDESK_ALLOW_MULTI=1`, профиль первого запуска — `EDESK_SMOKE_FIRSTRUN=1`.
 - `npm run pack:mac|pack:win|pack:linux` — electron-builder (`build/electron-builder.yml`). Релизы собирает `.github/workflows/release.yml` по тегу `v*`.
+- `npm run site` — сборка витрины GitHub Pages в `site-dist/` (`scripts/build-site.mjs`; в git её нет). Для просмотра — любой статик-сервер: открытый напрямую файл остаётся без шрифтов.
 - Сервер: `sudo bash scripts/quick-setup.sh` (мастер: bare-metal или `--docker`, `--update`, `--dry-run`, `--hub/--no-hub`), `scripts/install-server.sh`, `compose.yaml` (сервер + coturn + Caddy, профиль `hub`), `node server/backup.mjs <db> <dir> [keep]` (VACUUM INTO); копия вне сервера и наблюдатель — `scripts/watch-server.sh check|pull` (SERVER.md §7.3).
 - Внешний цикл против живого сервера: `ENOT_BASE_URL=… ENOT_ADMIN_LOGIN=… ENOT_ADMIN_PASSWORD=… node scripts/smoke-remote.mjs`.
 
 ## Структура
 ```
-server/      app.mjs (REST /api/v1, WS /signal, страницы, статика, relay файлов, WoL, /rtc-config), machines.mjs, totp.mjs, webhooks.mjs, pages.mjs, db.mjs (SCHEMA_VERSION=11), crypto.mjs, backup.mjs, bootstrap.mjs, main.mjs, test/
+server/      app.mjs (REST /api/v1, WS /signal, страницы, статика, relay файлов, WoL, /rtc-config), machines.mjs, totp.mjs, webhooks.mjs, landing.mjs (шаблон сайта: витрина и /downloads из одного модуля, ADR 0040), pages.mjs (каркас страницы, /invite, /operator), db.mjs (SCHEMA_VERSION=11), crypto.mjs, backup.mjs, bootstrap.mjs, main.mjs, test/
 hub/         опциональный сервис: app.mjs, auth.mjs (SSO через EnotDesk), threads.mjs, settings.mjs, email.mjs, join.mjs, db.mjs (свой hub.db, SCHEMA_VERSION=6), web/ (консоль), widget/, test/
 client/      main.mjs (окно, токены, WS, ворота ввода, агент-режим, SCM-родитель, мост RTC, updater, окно оператора), preload.cjs (window.enot), operator-preload.cjs (window.enotOperator — «запомнить меня» в окне оператора)
 client/agent-bridge/  скрытое окно с RTCPeerConnection для машинного сеанса: relay.mjs, bridge.mjs, page.html, preload.cjs
@@ -25,12 +26,12 @@ client/lib/  модули без Electron: protocol, input-pipeline, input-arbit
 client/renderer/  UI клиента помощи (host) и карточка окна оператора (app.js, session-media.js, session-services.js, views/client-view.js); dom.js/state.js импортирует и /operator
 client/locales/   ru.mjs, en.mjs (паритет ключей проверяет тест)
 client/agent-service/  службы агента: Windows (sc.exe), Linux (systemd), macOS (LaunchAgent пользователя, ADR 0038) + install/remove
-web/         единственная программа оператора /operator, её же показывает desktop (operator.html, operator.mjs, input-source.mjs, team.js, records.js — контакты/история/журнал/CSV, account.js — пароль и 2FA; ADR 0033)
+web/         единственная программа оператора /operator, её же показывает desktop (operator.html, operator.mjs, input-source.mjs, team.js, records.js — контакты/история/журнал/CSV, account.js — пароль и 2FA; ADR 0033); theme.css (дизайн-токены, общие для сайта, оператора и хаба), site.css (раскладка сайта)
 helper/video/  Rust-хелпер Windows: захват DXGI/GDI и ввод в консольной сессии, named pipe (ADR 0027)
 docker/ Dockerfile compose.yaml   серверный стек
-scripts/     quick-setup.sh, install-server.sh, deploy-server.sh, smoke-local.mjs, smoke-remote.mjs, make-icons.mjs, make-mascot.mjs, make-social.mjs (картинки соцпревью), offsite-serve.sh + watch-server.sh (копия вне сервера и наблюдатель, SERVER.md §7.3)
-site/        публичная витрина (GitHub Pages)
-docs/        guides/ (руководства людям: клиенту, оператору, админу, постоянный доступ, «если что-то не так», откат выпуска), SESSION_PROTOCOL, SERVER, AGENT, WEB-OPERATOR, BUILD, ACCEPTANCE-1.0 (определение готовности 1.0), MANUAL-QA, ROADMAP, LAB, adr/0001–0039
+scripts/     quick-setup.sh, install-server.sh, deploy-server.sh, smoke-local.mjs, smoke-remote.mjs, make-icons.mjs, make-mascot.mjs, make-social.mjs (картинки соцпревью), build-site.mjs (сборка витрины), offsite-serve.sh + watch-server.sh (копия вне сервера и наблюдатель, SERVER.md §7.3)
+site/        источники витрины GitHub Pages: страницы схемы (archify), robots.txt, уникальные картинки; сами страницы собираются в site-dist/ (ADR 0040)
+docs/        guides/ (руководства людям: клиенту, оператору, админу, постоянный доступ, «если что-то не так», откат выпуска), SESSION_PROTOCOL, SERVER, AGENT, WEB-OPERATOR, BUILD, ACCEPTANCE-1.0 (определение готовности 1.0), MANUAL-QA, ROADMAP, LAB, adr/0001–0040
 ```
 
 ## Архитектура (кратко; подробности в docs/ и ADR)
@@ -50,14 +51,15 @@ docs/        guides/ (руководства людям: клиенту, опе�
 - Всё входящее проходит allowlist и лимиты. Недоступная платформа честно сообщает код причины (`native-unavailable`, `wayland-unsupported-control`, `video-unsupported-platform`, `no-active-session`, `term-busy`…), фейковый успех запрещён.
 - Токены, пароли и коды в БД — только хешами; шифруемые секреты — AES-256-GCM от `ENOT_SECRET_KEY`; токены не попадают в рендерер; секреты не идут в argv и логи.
 - Пользовательские тексты — через словари `client/locales/{ru,en}.mjs` (ключи совпадают, `error.code` не локализуется).
-- ADR в `docs/adr/`: следующий номер — 0040 (0039 — одно приложение: помощь по ссылке, выключатель панели, сервер по умолчанию).
+- Сайт (витрина и `/downloads`) — один шаблон `server/landing.mjs`: тексты только ключами `landing.*`/`server.*`, раскладка — `web/site.css`, токены — `web/theme.css`; на витрине нет скриптов и инлайн-стилей, все ссылки относительные (подпуть GitHub Pages), `site.css` не знает путей к ассетам — они разные у сервера и витрины.
+- ADR в `docs/adr/`: следующий номер — 0041 (0040 — один сайт: витрина и страница загрузки из одного шаблона).
 - README.md (en) ↔ README.ru.md. Лицензия AGPL-3.0.
 
 ## Окружение
 Сервер: `ENOT_HOST`, `ENOT_PORT`, `ENOT_DB`, `ENOT_DIST_DIR`, `ENOT_PUBLIC_URL`, `ENOT_TURN_URLS`, `ENOT_TURN_SECRET`, `ENOT_TURN_USERNAME`, `ENOT_TURN_PASSWORD`, `ENOT_GRACE_MS`, `ENOT_CONSENT_TIMEOUT_MS` (таймаут согласия, по умолчанию 5 минут, 0 — без), `ENOT_RETENTION_DAYS`, `ENOT_MAX_SESSIONS`, `ENOT_MIN_CLIENT_VERSION`, `ENOT_SECRET_KEY`, `ENOT_TRUSTED_PROXY`, `ENOT_GUEST_HELP` (0 — жёсткий запрет помощи по ссылке). Hub: `ENOT_HUB_HOST`, `ENOT_HUB_PORT`, `ENOT_HUB_DB`, `ENOTDESK_URL`, `HUB_URL`. Compose: `DOMAIN`, `TURN_SECRET` (обязателен), `HUB`, `COMPOSE_PROFILES=hub`. Сборка: `ENOT_BAKED_SERVER_URL` (через `-c.extraMetadata.…`; релиз вшивает публичный сервер проекта — ADR 0039). Клиент и агент: `EDESK_SMOKE`, `EDESK_SMOKE_PATH`, `EDESK_SMOKE_FIRSTRUN`, `EDESK_ALLOW_MULTI`, `EDESK_AGENT=1`, `EDESK_AGENT_NAME`, `EDESK_AGENT_CODE` (только первая регистрация), `EDESK_AGENT_SVC`, `EDESK_AGENT_VIDEO=off`. Значения не коммитятся (шаблон `.env.example`).
 
 ## Тесты
-- Серверные HTTP/WS-циклы, lib-шимы без Electron (koffi, spawn, net — инъекцией), контракт рендерера и web-оператора («анти-мёртвые кнопки», i18n), Hub на фейках сети. `client/test/agent-term-bridge.test.mjs` исполняет настоящий `bridge.mjs`.
+- Серверные HTTP/WS-циклы, lib-шимы без Electron (koffi, spawn, net — инъекцией), контракт рендерера и web-оператора («анти-мёртвые кнопки», i18n), Hub на фейках сети. `client/test/agent-term-bridge.test.mjs` исполняет настоящий `bridge.mjs`. Витрина проверяется после сборки во временном каталоге (`server/test/site-build.test.mjs`): ссылки, ресурсы, язык, sitemap, имена сборок.
 - Ожидания событий в серверных тестах — через `ws.wait(pred)` с дедлайном `WAIT_MS` (10 с, `ENOT_TEST_WAIT_MS`). Отрицательные проверки («сообщения не будет») передают ms явно. Тесты с короткими lease/grace чувствительны к сильной загрузке машины.
 - Временные файлы — только с уборкой: база — `tmpDb(t)` / `startServer(t)` из `server/test/util.mjs` (своя папка, удаляется после закрытия сервера), прочее — `mkdtempSync` + `rmSync` в `t.after`. Страж — `server/test/tmp-cleanup.test.mjs`.
 - Не покрыто автотестами (ручная приёмка `docs/MANUAL-QA.md`): живая инъекция ввода, WebRTC между машинами, службы на живых ОС, реальный PTY, тосты Windows, живой IMAP/SMTP, `enotdesk://join` на живых ОС. Докладывать честно.
@@ -66,6 +68,7 @@ docs/        guides/ (руководства людям: клиенту, опе�
 - koffi 3: полные C-сигнатуры строкой; асинхронный вызов — `fn.async(...args, cb)`; повторный `koffi.struct` с тем же именем бросает исключение; загрузка ленивая, ошибка — inert-режим, никогда не throw.
 - `electron-builder.yml`: побеждает последний совпавший паттерн (koffi-реинклюды идут после `!src/**`); `asarUnpack: node_modules/koffi/**` обязателен; **не добавлять платформенный `files:`** (утягивает весь репо в asar); `electronLanguages` — только `en-US`, не `en`; `${env.*}` в extraMetadata не раскрывается.
 - Серверные страницы и `/operator` импортируют `client/lib`, `client/renderer` (dom/state) и словари: Dockerfile, `deploy-server.sh` и релизный тарбол обязаны их копировать.
+- Страницы схемы (`site/architecture*.html`) собираются archify: правило `svg {…}` страницы задаёт размеры каждому svg на странице — своя иконка должна сбрасывать его явно; тулбар на телефоне прижат вправо, первым элементом в него ничего не ставить.
 - `BRIDGE_IPC` и имена каналов захардкожены в sandbox-preload моста (`client/agent-bridge/preload.cjs`).
 - compose без `TURN_SECRET` падает на интерполяции; сервис `hub` без `command` запускает второй сервер вместо хаба.
 - Single instance: второй экземпляр уходит молча; агент живёт в своём профиле `userData/agent` и работает рядом с клиентом.
