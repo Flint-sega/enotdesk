@@ -10,7 +10,8 @@ import path from 'node:path';
 import { buildSite, PAGES, SITE_URL, siteThemeCss } from '../../scripts/build-site.mjs';
 import { RELEASE_ITEMS, GUIDES, REPO, RELEASE } from '../landing.mjs';
 
-const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
+// файлы репозитория: на Windows рабочая копия с CRLF — приводим к одним переводам строк
+const read = (p) => fs.readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const exists = (p) => fs.existsSync(new URL(`../../${p}`, import.meta.url));
 const stripComments = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '');
 const cyr = /[\u0400-\u04FF]/;
@@ -89,8 +90,9 @@ test('страницы без скриптов и инлайн-стилей; в 
     }
   }
   // исходная тема адресует шрифты через /brand/ — сборка переписывает путь, больше ничего не меняет
+  // (сборка читает файл с диска — на Windows с CRLF; сравниваем, приведя переводы строк)
   const source = read('web/theme.css');
-  assert.equal(siteThemeCss(), source.replaceAll("url('/brand/", "url('assets/"));
+  assert.equal(siteThemeCss().replace(/\r\n/g, '\n'), source.replaceAll("url('/brand/", "url('assets/"));
   assert.match(source, /url\('\/brand\/inter-latin\.woff2'\)/);
 });
 
