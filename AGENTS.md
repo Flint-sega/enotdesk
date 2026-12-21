@@ -6,7 +6,7 @@
 
 ## Команды
 - `npm install` — node ≥ 24.12. Рантайм-зависимости клиента и сервера: `ws`, `koffi`, `electron-updater`; только Hub дополнительно использует `imapflow` и `nodemailer` (ленивый импорт). Пины точные.
-- `npm test` — node:test по `server/test`, `client/test`, `hub/test` (~980 тестов, Electron не нужен). Один файл: `node --test server/test/lifecycle.test.mjs`.
+- `npm test` — node:test по `server/test`, `client/test`, `hub/test` (~1000 тестов, Electron не нужен). Один файл: `node --test server/test/lifecycle.test.mjs`.
 - `npm run lint` — ESLint. `npm run smoke:local` — полный цикл bootstrap → login → invite → session → claim → consent → WS relay → end на временной БД.
 - `npm run load` — нагрузочный прогон S-8 (`scripts/load-test.mjs`): свой сервер на временной БД, 300 агентов + 30 сеансов, критерий p95 API ≤200 мс; размеры — переменными `LOAD_*` (описаны в начале скрипта).
 - `npm run server` — сервер на `127.0.0.1:8080`, `GET /api/v1/health` → `{ok,version,activeSessions,uptimeSec}`. `npm run bootstrap` — первый админ. `node hub/main.mjs` — Hub на `127.0.0.1:8090`.
