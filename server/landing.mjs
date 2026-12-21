@@ -187,7 +187,12 @@ function startSection(locale, guestHelp) {
     `${route('#team', 'users', 'landing.start.team.t', 'landing.start.team.p')}</div></section>`;
 }
 
-function downloadSection(locale, host, items) {
+// Сборка-кандидат: в версии есть суффикс после дефиса (1.0.0-rc.1) — как у предрелиза GitHub
+export function isPrerelease(version) {
+  return /-/.test(version ?? '');
+}
+
+function downloadSection(locale, host, items, version = '') {
   const byPlatform = new Map();
   for (const f of items) {
     if (!byPlatform.has(f.platform)) byPlatform.set(f.platform, []);
@@ -208,7 +213,12 @@ function downloadSection(locale, host, items) {
       `${esc(t('landing.dl.license', {}, locale))} <a href="${REPO}/blob/main/LICENSE">AGPL-3.0</a></p>`
     : '';
   const note = (ico, title, text) => `<div class="note-card rise">${icon(ico)}<div><h3>${title}</h3><p>${text}</p></div></div>`;
-  return `<section id="download" class="wrap section">${secHead(locale, 'server.download', 'server.downloadFor', pages ? 'landing.dl.lead.pages' : 'landing.dl.lead.server')}` +
+  // сборка-кандидат (1.0.0-rc.1) видна у кнопок загрузки, а не только в подвале; только на
+  // сервере — витрина собирается из стабильного релиза
+  const candidate = host === 'server' && isPrerelease(version)
+    ? `<p class="candidate-note" role="note">${icon('alert')}<span>${esc(t('landing.dl.candidate', { version }, locale))}</span></p>`
+    : '';
+  return `<section id="download" class="wrap section">${secHead(locale, 'server.download', 'server.downloadFor', pages ? 'landing.dl.lead.pages' : 'landing.dl.lead.server')}${candidate}` +
     `<div class="download-layout"><div class="cards">${cards}</div>${hostNote}</div>` +
     `<div class="notes">${note('swap', esc(t('landing.dl.difference.t', {}, locale)), esc(t('landing.dl.difference', {}, locale)))}` +
     `${note('help', esc(t('landing.dl.firstRun.t', {}, locale)), esc(t('landing.dl.firstRun.p', {}, locale)))}</div>` +
@@ -338,7 +348,7 @@ export function landingHtml({
     `<a class="skip-link" href="#main">${esc(t('landing.skip', {}, locale))}</a>` +
     siteHeader({ locale, host, assetsBase, home, langLinks }) +
     `<main id="main">` + hero(locale, assetsBase) + startSection(locale, guestHelp) +
-    downloadSection(locale, host, items) + howSection(locale, host, guestHelp) +
+    downloadSection(locale, host, items, version) + howSection(locale, host, guestHelp) +
     featuresSection(locale, host) + teamSection(locale, host) +
     (pages ? guidesSection(locale) + hostSection(locale) + archSection(locale, assetsBase, base) : '') +
     `</main>` + siteFooter(locale, host, version);

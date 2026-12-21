@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer, api } from './util.mjs';
+import { landingHtml, isPrerelease } from '../landing.mjs';
 import ru from '../../client/locales/ru.mjs';
+import en from '../../client/locales/en.mjs';
 
 function tempDist(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'enot-dist-'));
@@ -277,4 +279,32 @@ test('downloads: страница отдаётся с защитными заг�
   assert.match(res.headers.get('content-security-policy') ?? '', /default-src 'none'/);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(res.headers.get('x-frame-options'), 'DENY');
+});
+
+test('/downloads: сборка-кандидат — заметная пометка у кнопок с версией; у обычной версии и на витрине её нет', async (t) => {
+  // Решение владельца 21.12: на странице загрузок сервера с кандидатом должно быть видно, что
+  // это кандидат, — а не только версия с суффиксом в подвале и в именах файлов.
+  tempDist(t);
+  const { base } = await startServer(t, { version: '1.0.0-rc.1' });
+  let html = await (await fetch(base + '/downloads')).text();
+  assert.match(html, /<p class="candidate-note" role="note">/);
+  assert.ok(html.includes(ru['landing.dl.candidate'].replace('{version}', '1.0.0-rc.1')), 'пометка называет версию');
+  // пометка — внутри раздела загрузок, до карточек платформ
+  const at = html.indexOf('class="candidate-note"');
+  assert.ok(at > html.indexOf('id="download"') && at < html.indexOf('class="cards"'), 'пометка над карточками');
+  html = await (await fetch(base + '/downloads', { headers: { 'accept-language': 'en' } })).text();
+  assert.ok(html.includes(en['landing.dl.candidate'].replace('{version}', '1.0.0-rc.1')), 'английская пометка');
+
+  // обычная версия — без пометки
+  const { base: stable } = await startServer(t, { version: '1.0.0' });
+  html = await (await fetch(stable + '/downloads')).text();
+  assert.doesNotMatch(html, /candidate-note/);
+
+  // витрина собирается из стабильного релиза — пометки там нет даже с суффиксом в версии
+  assert.doesNotMatch(landingHtml({ locale: 'ru', host: 'pages', version: '1.0.0-rc.1', items: [] }), /candidate-note/);
+  assert.match(landingHtml({ locale: 'ru', host: 'server', version: '1.0.0-rc.1', items: [] }), /candidate-note/);
+  assert.deepEqual(['1.0.0-rc.1', '0.6.31-pre.2', '1.0.0', ''].map(isPrerelease), [true, true, false, false]);
+  // стиль пометки — общий файл стилей сервера и витрины
+  const css = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'web', 'site.css'), 'utf8');
+  assert.match(css, /\.candidate-note \{[^}]*border: 1px solid var\(--warn\)/);
 });

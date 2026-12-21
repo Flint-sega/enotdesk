@@ -355,6 +355,7 @@ export default {
   "landing.start.team.p": "A shared operator console, accounts and roles, unattended access to machines and an action log.",
   "landing.dl.lead.pages": "Files come straight from the official GitHub releases.",
   "landing.dl.lead.server": "Builds from this server.",
+  "landing.dl.candidate": "Release candidate {version}: not the stable release yet, it is being checked before the release.",
   "landing.dl.difference.t": "Portable file or installer?",
   "landing.dl.difference": "The portable file just runs and installs nothing — enough for receiving help. The installer adds shortcuts and keeps the app updated.",
   "landing.dl.firstRun.t": "First launch",
