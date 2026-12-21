@@ -356,6 +356,53 @@ test('история между визитами: переподключение
   }
 });
 
+test('R6-02 (ревью 20.12): внутренняя заметка агента не доходит посетителю — ни в live, ни в истории (ready, widget/list)', async () => {
+  const { h, cookie } = await setup();
+  let guest;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    const vc = await guestCookie(h.base);
+    guest = wsOpen(h.port, '/ws/widget', { cookie: vc });
+    await guest.opened;
+    guest.send(JSON.stringify({ type: 'hello' }));
+    await guest.wait((m) => m.type === 'ready');
+    guest.send(JSON.stringify({ type: 'msg', text: 'не работает вход' }));
+    const sent = await guest.wait((m) => m.type === 'sent');
+    const post = (body) => api(h.base, 'POST', `/api/hub/threads/${sent.threadId}/messages`, { cookie, body });
+
+    const note = await post({ note: true, text: 'внутренняя заметка: сверить по логам' });
+    assert.equal(note.status, 201);
+    assert.equal(note.json.message.type, 'note', 'заметка создана');
+    const reply = await post({ text: 'Проверьте пароль' });
+    assert.equal(reply.status, 201);
+    await guest.wait((m) => m.type === 'msg' && m.message?.author === 'agent');
+    await sleep(60); // отрицательная проверка: других сообщений гостю не придёт
+    const live = guest.log.filter((m) => m?.type === 'msg' && m.message?.author === 'agent');
+    assert.deepEqual(live.map((m) => m.message.body), ['Проверьте пароль'], 'live: только ответ, без заметки');
+    guest.close();
+
+    // переподключение: история в ready — без заметок, ответ и сообщение гостя на месте
+    const guest2 = wsOpen(h.port, '/ws/widget', { cookie: vc });
+    await guest2.opened;
+    guest2.send(JSON.stringify({ type: 'hello' }));
+    const ready = await guest2.wait((m) => m.type === 'ready');
+    assert.deepEqual(ready.messages.map((m) => m.body), ['не работает вход', 'Проверьте пароль']);
+    guest2.close();
+    guest = guest2;
+
+    const list = await api(h.base, 'GET', `/api/hub/widget/list?visitorId=${ready.visitorId}&threadId=${sent.threadId}`, {
+      headers: { 'sec-fetch-site': 'same-origin' },
+    });
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.json.messages.map((m) => m.body), ['не работает вход', 'Проверьте пароль'], 'widget/list: заметок нет');
+    // заметка не потерялась — она в треде, для консоли
+    assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE type = ?').get('note').n, 1);
+  } finally {
+    guest?.close();
+    h.close();
+  }
+});
+
 // ---- consent-гейт ----
 
 test('consent-гейт: без согласия чат не стартует; согласие фиксируется в контакте', async () => {

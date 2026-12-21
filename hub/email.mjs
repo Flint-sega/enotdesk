@@ -10,9 +10,12 @@ import { SYSTEM_LOCALE } from './join.mjs';
 // Креды канала живут в hub_settings (hub/settings.mjs, AES-256-GCM) и сюда
 // приходят уже расшифрованными через геттер config().
 
-// Пределы: текст письма берём ≤20000 (потолок fetch), тема ≤300 (в треде
-// дополнительно режется THREAD_LIMITS.subject=200), ссылок References ≤20.
-export const EMAIL_LIMITS = { text: 20000, subject: 300, messageIds: 20, messageId: 998 };
+// Пределы: текст письма берём ≤20000, тема ≤300 (в треде дополнительно режется
+// THREAD_LIMITS.subject=200), ссылок References ≤20. partBytes — потолок загрузки
+// одной текстовой части с сервера (текст всё равно режется до text); perPoll —
+// писем за один опрос (каждое — отдельный запрос; остальные непрочитанными
+// ждут следующего опроса).
+export const EMAIL_LIMITS = { text: 20000, subject: 300, messageIds: 20, messageId: 998, partBytes: 262_144, perPoll: 50 };
 
 // '<a@b>' → 'a@b'; мусор/пустое/слишком длинное → null.
 export function normalizeMessageId(value) {
@@ -32,6 +35,84 @@ export function parseMessageIds(value) {
     if (out.length >= EMAIL_LIMITS.messageIds) break;
   }
   return out;
+}
+
+// Заголовки письма так, как их отдаёт imapflow (fetch {headers:true}): Buffer
+// BODY[HEADER] — сырые строки RFC 5322. → Map с ключами lowercase; свёрнутые
+// строки (продолжение с пробела/таба) разворачиваются, повторные заголовки
+// склеиваются через запятую. Строка и готовая Map/объект — тоже принимаются.
+export function parseHeaderBlock(raw) {
+  if (raw instanceof Map) return raw;
+  if (raw && typeof raw === 'object' && !Buffer.isBuffer(raw)) return raw;
+  const out = new Map();
+  const block = Buffer.isBuffer(raw) ? raw.toString('latin1') : (typeof raw === 'string' ? raw : '');
+  const store = (line) => {
+    const i = line.indexOf(':');
+    if (i <= 0) return;
+    const name = line.slice(0, i).trim().toLowerCase();
+    if (!name) return;
+    const value = line.slice(i + 1).trim();
+    out.set(name, out.has(name) ? `${out.get(name)}, ${value}` : value);
+  };
+  let current = '';
+  for (const line of block.split(/\r?\n/)) {
+    if (!line) continue;
+    if (line[0] === ' ' || line[0] === '\t') { current += ` ${line.trim()}`; continue; }
+    if (current) store(current);
+    current = line;
+  }
+  if (current) store(current);
+  return out;
+}
+
+// Номер text/plain-части по BODYSTRUCTURE (imapflow: типы lowercase, у части
+// без вложений есть part ('1', '1.2'…), у корня одного тела part нет):
+// 'TEXT' — письмо без multipart; в multipart/alternative — text/plain, а не
+// text/html; иначе — первая текстовая часть по порядку. Вложения (attachment)
+// и вложенные письма (message/rfc822) текстом письма не считаются; html-only → null.
+export function findTextPart(node) {
+  if (!node || typeof node !== 'object' || node.type === 'message/rfc822') return null;
+  if (!Array.isArray(node.childNodes)) {
+    if (node.type !== 'text/plain' || node.disposition === 'attachment') return null;
+    return node.part || 'TEXT';
+  }
+  if (node.type === 'multipart/alternative') {
+    const plain = node.childNodes.find((child) => child && !Array.isArray(child.childNodes) && child.type === 'text/plain');
+    if (plain) return findTextPart(plain);
+    return null;
+  }
+  for (const child of node.childNodes) {
+    const found = findTextPart(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+// Поток из download() imapflow (библиотека уже раскрыла transfer-encoding,
+// format=flowed и charset → UTF-8) → строка не длиннее maxBytes байтов.
+export async function readTextStream(stream, maxBytes = EMAIL_LIMITS.partBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (total >= maxBytes) continue;
+    chunks.push(buf);
+    total += buf.length;
+  }
+  return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8');
+}
+
+// Текст письма — text/plain-часть через download() imapflow (библиотека
+// раскодирует transfer-encoding и charset). html-only и письмо без структуры
+// дают '' — такое письмо processMessage честно пропускает.
+export async function textOfMessage(client, message) {
+  if (!message || message.uid === undefined) throw new Error('у письма нет uid');
+  const part = findTextPart(message.bodyStructure);
+  if (!part) return '';
+  if (typeof client.download !== 'function') throw new Error('download недоступен');
+  const { content } = await client.download(message.uid, part, { uid: true, maxBytes: EMAIL_LIMITS.partBytes });
+  if (!content) return '';
+  return readTextStream(content, EMAIL_LIMITS.partBytes);
 }
 
 // From → {email, name} | null. Принимает строку заголовка ('"Имя" <a@b>') или
@@ -81,11 +162,13 @@ export function normalizeEmail(raw) {
   };
 }
 
-// Сообщение imapflow (envelope + headers + text) → сырое письмо для
-// normalizeEmail. Заголовки бывают Map или объектом, ключи — lowercase.
-export function messageFromImap(msg) {
+// Сообщение imapflow (envelope + headers + bodyStructure) и уже полученный
+// текст text/plain-части (download(), см. textOfMessage) → сырое письмо для
+// normalizeEmail. Заголовки — Buffer/строка/Map/объект (parseHeaderBlock),
+// ключи lowercase. Текст передаёт поллер: в самом сообщении imapflow его нет.
+export function messageFromImap(msg, text = '') {
   if (!msg || typeof msg !== 'object') return null;
-  const headers = msg.headers;
+  const headers = parseHeaderBlock(msg.headers);
   const headerValue = (name) => {
     if (headers instanceof Map) return headers.get(name) ?? headers.get(name.toLowerCase());
     if (headers && typeof headers === 'object') return headers[name] ?? headers[name.toLowerCase()];
@@ -93,11 +176,7 @@ export function messageFromImap(msg) {
   };
   const env = msg.envelope && typeof msg.envelope === 'object' ? msg.envelope : {};
   const envFrom = Array.isArray(env.from?.value) ? env.from.value[0] : env.from;
-  const bodyParts = msg.bodyParts;
-  const partText = bodyParts instanceof Map
-    ? bodyParts.get('text')
-    : (bodyParts && typeof bodyParts === 'object' ? bodyParts.text : undefined);
-  const text = msg.text ?? (typeof partText === 'string' ? partText : '') ?? '';
+  const body = typeof text === 'string' ? text : (Buffer.isBuffer(text) ? text.toString('utf8') : '');
   return {
     uid: msg.uid,
     messageId: env.messageId ?? headerValue('message-id') ?? '',
@@ -105,7 +184,7 @@ export function messageFromImap(msg) {
     references: headerValue('references') ?? '',
     from: envFrom ?? msg.from ?? headerValue('from') ?? '',
     subject: env.subject ?? headerValue('subject') ?? '',
-    text: typeof text === 'string' ? text : '',
+    text: body,
     autoSubmitted: headerValue('auto-submitted') ?? '',
     date: msg.date ?? env.date ?? null,
   };
@@ -182,9 +261,11 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
 
   // ---- поллер (IMAP) ----
   // Прод использует реальный ImapFlow (ленивый импорт — только когда канал
-  // включён), тесты кладут фейк классом. Поверхность фейка: connect(),
-  // getMailbox('INBOX') → {fetch(query, opts) — async-итератор сообщений,
-  // addFlags(uid, flags)}, logout().
+  // включён), тесты кладут фейк классом. Поверхность фейка — как у imapflow
+  // 2.x: connect(), getMailboxLock('INBOX') → {release()}, fetch(query, opts)
+  // — async-итератор сообщений {uid, envelope, headers: Buffer,
+  // bodyStructure}, download(uid, part, {uid, maxBytes}) → {meta, content:
+  // поток}, messageFlagsAdd({uid}, flags), logout().
 
   let timer = null;
   let polling = false;
@@ -238,11 +319,25 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
       // падал на первом же опросе).
       const lock = await client.getMailboxLock('INBOX');
       try {
-        for await (const message of client.fetch({ seen: false }, { uid: true, envelope: true, headers: true, bodyParts: ['text'] })) {
-          try { processMessage(messageFromImap(message)); } catch (e) { log?.(`email: письмо не разобрано: ${errText(e)}`); }
-          if (message?.uid !== undefined) {
-            try { await client.messageFlagsAdd({ uid: message.uid }, ['\\Seen']); } catch (e) { log?.(`email: \\Seen не поставлен: ${errText(e)}`); }
+        // Настоящие формы imapflow (сверено с 2.5.8): fetch {headers:true} отдаёт
+        // заголовки буфером, текста в сообщении нет — тело text/plain-части
+        // забирается отдельным download(). Письма сначала собираются (за опрос —
+        // не больше perPoll, остальные ждут непрочитанными), затем идут по одному.
+        const batch = [];
+        for await (const message of client.fetch({ seen: false }, { uid: true, envelope: true, headers: true, bodyStructure: true })) {
+          if (message?.uid !== undefined) batch.push(message);
+          if (batch.length >= EMAIL_LIMITS.perPoll) break;
+        }
+        for (const message of batch) {
+          try {
+            processMessage(messageFromImap(message, await textOfMessage(client, message)));
+          } catch (e) {
+            // Не разобралось или тело не получено — письмо остаётся непрочитанным
+            // и вернётся в следующем опросе: потерять письмо хуже, чем повторить.
+            log?.(`email: письмо отложено до следующего опроса: ${errText(e)}`);
+            continue;
           }
+          try { await client.messageFlagsAdd({ uid: message.uid }, ['\\Seen']); } catch (e) { log?.(`email: \\Seen не поставлен: ${errText(e)}`); }
         }
       } finally {
         lock.release();

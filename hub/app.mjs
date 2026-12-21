@@ -662,10 +662,15 @@ export function createHub(opts = {}) {
     return { thread, message };
   }
 
+  // Гостю виджета отдаём только адресованное ему: внутренние заметки агентов
+  // (type 'note') остаются в консоли — и в живой отправке, и в истории (ready
+  // при переподключении, widget/list). Ревью 20.12, R6-02.
+  const guestHistory = (threadId) => threads.listMessages(threadId).filter((m) => m && m.type !== 'note').slice(-WIDGET_HISTORY_MAX);
+
   function guestReadyPayload(visitorId) {
     const contact = threads.getContactByVisitor(visitorId);
     const latest = contact ? threads.latestContactThread(contact.id, 'chat') : null;
-    const messages = latest ? threads.listMessages(latest.id).slice(-WIDGET_HISTORY_MAX) : [];
+    const messages = latest ? guestHistory(latest.id) : [];
     const cfgWidget = settings.getWidget();
     return {
       type: 'ready',
@@ -920,7 +925,7 @@ export function createHub(opts = {}) {
       const detail = wantId && items.find((th) => th.id === wantId);
       if (detail) {
         thread = detail;
-        messages = threads.listMessages(detail.id).slice(-WIDGET_HISTORY_MAX);
+        messages = guestHistory(detail.id);
       }
       return ok(res, 200, { threads: items, thread, messages });
     }
