@@ -176,6 +176,23 @@ test('packaging: хелпер собирается со статическим C
   assert.ok(releaseYml.includes('target-feature=+crt-static'), 'RUSTFLAGS crt-static обязателен в build-шаге хелпера');
 });
 
+// Кандидат в 1.0 (21.12): тег с дефисом (v1.0.0-rc.1) — предрелиз и не «Latest».
+// Фид автообновления стабильных клиентов живёт по releases/latest/download/ и не
+// должен переключаться на кандидата; обычный тег выпускается как раньше.
+test('packaging: тег с дефисом выходит предрелизом и не становится «Latest»', () => {
+  const rel = releaseYml.replace(/\r\n/g, '\n');
+  const start = rel.indexOf('uses: softprops/action-gh-release');
+  const ghRelease = rel.slice(start, rel.indexOf('files: |', start));
+  assert.match(ghRelease, /prerelease: \$\{\{ contains\(github\.ref_name, '-'\) \}\}/);
+  assert.match(ghRelease, /make_latest: \$\{\{ contains\(github\.ref_name, '-'\) && 'false' \|\| '' \}\}/);
+  // заметка кандидата (не стабильный выпуск, известные проблемы) — только для тега с дефисом,
+  // первой строкой описания релиза
+  const note = rel.slice(rel.indexOf('name: Заметка кандидата'), start);
+  assert.match(note, /case "\$GITHUB_REF_NAME" in\s+\*-?\*\)/);
+  assert.match(ghRelease, /body: \|\n\s+\$\{\{ env\.RC_NOTE \}\}/);
+  assert.match(rel, /Известная проблема кандидата/);
+});
+
 // Этап 4 (06.10): portable-распаковка даёт exe хелпера SYSTEM-only ACL — спавн
 // от консольного пользователя невозможен. main.mjs обязан копировать хелпер
 // в ProgramData перед спавном.

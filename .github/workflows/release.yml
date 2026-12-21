@@ -193,14 +193,43 @@ jobs:
       # бы; прежний закомментированный блок удалён). Windows — бесплатная
       # SignPath Foundation (подпись снаружи CI-раннера) или без подписи.
 
+      # Кандидат в 1.0 (тег с дефисом, как v1.0.0-rc.1): заметка в шапке описания —
+      # что это не стабильный выпуск и какие проблемы известны. Обычный тег —
+      # переменная пуста. sed снимает отступ блока (8 пробелов), иначе Markdown
+      # оформил бы абзацы кодом.
+      - name: Заметка кандидата (тег с дефисом)
+        shell: bash
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *-*)
+              {
+                echo "RC_NOTE<<RC_NOTE_EOF"
+                cat <<'NOTE' | sed -e 's/^ \{8\}//'
+                  **Кандидат в 1.0 (release candidate).** Это не стабильный выпуск: установленным клиентам обновление на него не предлагается — стабильная версия лежит в последнем обычном релизе. Кандидат нужен, чтобы проверить выпуск 1.0 в работе; о проблемах — в раздел «Сообщить о проблеме» репозитория.
+
+                  **Известная проблема кандидата.** Подключение к машине (постоянный доступ): если связь по вводу оборвётся, пока зажата клавиша или кнопка мыши, на машине она остаётся нажатой. Нажмите и отпустите её на самом компьютере; когда связь вернётся — тем же нажатием из программы оператора.
+
+                  EN: **Release candidate for 1.0** — not a stable release; installed clients are not offered it, the stable build is the latest regular release. Known issue: in a machine (unattended) session, if the input channel breaks while a key or mouse button is held down, it stays pressed on the machine — press and release it on the machine itself, or from the operator program once the connection is back.
+          NOTE
+                echo "RC_NOTE_EOF"
+              } >> "$GITHUB_ENV"
+              ;;
+          esac
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           # Windows portable не пишет latest.yml — фид опционален, win-клиент на notify-only
           fail_on_unmatched_files: false
           generate_release_notes: true
+          # Тег с дефисом — предрелиз: не становится «Latest», фид автообновления
+          # стабильных клиентов (releases/latest/download/) остаётся на обычном релизе
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || '' }}
           # история 35: инструкции запуска неподписанной сборки — в описании релиза
           body: |
+            ${{ env.RC_NOTE }}
+
             Линия **0.6.x — «Кроха»** (codename **Crumb**). The 0.6.x release line is codenamed **Crumb** («Кроха»).
 
             **Без подписи — как запустить**
