@@ -324,12 +324,16 @@ fn run() -> Result<i32, String> {
     // «успешен», а курсор стоит (ночная приёмка 02.10). Wake/тосты тоже идут
     // отсюда: broadcast достигает окон только своего десктопа.
     let (input_tx, input_rx) = std::sync::mpsc::channel::<InputJob>();
+    // R5-01: ответ input-потока на ReleaseAll по концу сеанса — главный поток
+    // ждёт его перед выходом, иначе парные «up» остались бы в очереди мёртвого
+    // процесса.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     {
         let shared = shared.clone();
         let privacy_sleep = privacy_sleep.clone();
         std::thread::Builder::new()
             .name("input".into())
-            .spawn(move || input_thread(&shared, &privacy_sleep, input_rx))
+            .spawn(move || input_thread(&shared, &privacy_sleep, input_rx, release_tx))
             .map_err(|e| format!("input thread: {e}"))?;
     }
 
@@ -500,6 +504,14 @@ fn run() -> Result<i32, String> {
         let _ = reader.join();
         pipe.disconnect();
 
+        // R5-01 (ревью 20.12): клиент ушёл, пока оператор мог держать клавишу или
+        // кнопку. Его «up» больше не придёт — отпускаем всё, что нажали в этом
+        // сеансе, и только потом выходим. Команды принимаются лишь после hello,
+        // поэтому неаутентифицированному подключению отпускать нечего.
+        if shared.authenticated.load(Ordering::SeqCst) {
+            release_held_before_exit(&input_tx, &release_rx);
+        }
+
         match end {
             SessionEnd::Auth => {
                 let msg = "pipe: hello token rejected";
@@ -638,6 +650,10 @@ const PIPE_POLL_PERIOD: Duration = Duration::from_millis(30);
 // waiting (reader thread).
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+// R5-01: сколько главный поток ждёт от input-потока исполнения ReleaseAll перед
+// выходом. Поток либо исполняет сразу (он пуст, когда клиент ушёл), либо занят
+// длинной лабораторной пробой — процесс не должен зависнуть на выходе и из-за неё.
+const RELEASE_WAIT: Duration = Duration::from_millis(1000);
 static EVER_AUTHENTICATED: AtomicBool = AtomicBool::new(false);
 
 /// Имя пайпа, которое служба передаёт в `--pipe`: `\\.\pipe\enotdesk-video-`
@@ -690,6 +706,9 @@ fn handle_command(
         }
         "wake" => enqueue(input_tx, InputJob::Wake, shared),
         "sleep" => enqueue(input_tx, InputJob::Sleep, shared),
+        // R5-01: отпустить всё нажатое и не отпущенное — канал ввода оператора
+        // оборвался или управление перешло другому, его «up» больше не придёт.
+        "release" => enqueue(input_tx, InputJob::ReleaseAll { why: "cmd" }, shared),
         // D4 (spec rev 3): manual-only input probe, lab diagnostics (X3).
         // No auto cadence here -- deliberately out of scope until the lab
         // calibration matrix is done.
@@ -733,6 +752,102 @@ enum InputJob {
     // SendInput key F15 down/up). Lab-only: reached via {"cmd":"probe3"} and
     // the ENOT_VIDEO_AUTOPROBE_SECS autoprobe; the product has no caller.
     Probe3,
+    // R5-01: отпустить всё нажатое и не отпущенное. why = "cmd" — команда
+    // {"cmd":"release"} от службы; "session-end" — клиент ушёл, хелпер выходит.
+    ReleaseAll { why: &'static str },
+}
+
+/// Нажатое и ещё не отпущенное этим хелпером (R5-01). Событие «down» переживает
+/// того, кто его послал: без парного «up» клавиша или кнопка остаётся зажатой у
+/// консольного пользователя до первого физического нажатия той же клавиши.
+/// Ведёт только input-поток — единственный исполнитель ввода, поэтому без
+/// блокировок.
+#[derive(Default)]
+struct HeldInput {
+    keys: Vec<(u8, bool)>, // (VK, extended) в порядке нажатия
+    buttons: Vec<&'static str>, // "left" | "right" | "middle"
+}
+
+impl HeldInput {
+    fn key_down(&mut self, vk: u8, ext: bool) {
+        if !self.keys.contains(&(vk, ext)) {
+            self.keys.push((vk, ext));
+        }
+    }
+
+    fn key_up(&mut self, vk: u8, ext: bool) {
+        self.keys.retain(|k| *k != (vk, ext));
+    }
+
+    // Имя кнопки нормализуется как в win::mouse_button: неизвестное — left.
+    fn button(&mut self, name: &str, down: bool) {
+        let name = match name {
+            "right" => "right",
+            "middle" => "middle",
+            _ => "left",
+        };
+        if down {
+            if !self.buttons.contains(&name) {
+                self.buttons.push(name);
+            }
+        } else {
+            self.buttons.retain(|b| *b != name);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+}
+
+/// Отпустить всё удерживаемое (R5-01). Порядок обратный нажатию: сначала кнопки,
+/// затем клавиши. Лишний «up» по клавише, которую на машине уже отпустили
+/// физически, безвреден. Одна строка в журнале — и только когда было что
+/// отпускать: пустой release (служба шлёт его на всякий переход) не шумит.
+fn release_held(shared: &Shared, held: &mut HeldInput, why: &str) {
+    if held.is_empty() {
+        return;
+    }
+    let pending = std::mem::take(held);
+    let mut failed = 0usize;
+    for b in pending.buttons.iter().rev() {
+        let (sent, gle) = win::mouse_button(b, false);
+        if !sent {
+            failed += 1;
+            set_last_err(shared, &format!("release mouse {b} sent=false {gle}"));
+        }
+    }
+    for (vk, ext) in pending.keys.iter().rev() {
+        let (sent, gle) = win::key_event(*vk, *ext, false);
+        if !sent {
+            failed += 1;
+            set_last_err(shared, &format!("release key vk={vk:#04x} sent=false {gle}"));
+        }
+    }
+    log_line(&format!(
+        "{{\"ev\":\"release\",\"why\":\"{}\",\"keys\":{},\"buttons\":{},\"failed\":{failed}}}",
+        why,
+        pending.keys.len(),
+        pending.buttons.len(),
+    ));
+}
+
+/// Конец аутентифицированного сеанса: поставить ReleaseAll в общую очередь
+/// (после всего, что успел прочитать reader) и дождаться, что input-поток его
+/// исполнил. По таймауту RELEASE_WAIT выходим всё равно.
+fn release_held_before_exit(
+    input_tx: &std::sync::mpsc::Sender<InputJob>,
+    release_rx: &std::sync::mpsc::Receiver<()>,
+) {
+    if input_tx
+        .send(InputJob::ReleaseAll { why: "session-end" })
+        .is_err()
+    {
+        return; // input thread is gone
+    }
+    if release_rx.recv_timeout(RELEASE_WAIT).is_err() {
+        log_line("{\"ev\":\"release\",\"why\":\"session-end\",\"wait\":\"timeout\"}");
+    }
 }
 
 fn enqueue(tx: &std::sync::mpsc::Sender<InputJob>, job: InputJob, shared: &Shared) {
@@ -741,7 +856,12 @@ fn enqueue(tx: &std::sync::mpsc::Sender<InputJob>, job: InputJob, shared: &Share
     }
 }
 
-fn input_thread(shared: &Shared, privacy_sleep: &AtomicBool, rx: std::sync::mpsc::Receiver<InputJob>) {
+fn input_thread(
+    shared: &Shared,
+    privacy_sleep: &AtomicBool,
+    rx: std::sync::mpsc::Receiver<InputJob>,
+    release_tx: std::sync::mpsc::Sender<()>,
+) {
     // X4-диагностика 08.10 (лаба, BDA-ВМ): поток с attach получает честный
     // Access Denied на ВЕСЬ SendInput, при этом инъекция без attach из того же
     // сеанса работает (пробник P0v2: schtasks-процесс, sent=1, курсор реально
@@ -779,6 +899,8 @@ fn input_thread(shared: &Shared, privacy_sleep: &AtomicBool, rx: std::sync::mpsc
     // расхождения с троттлом 3 с.
     let mut desktop_check_at: Option<Instant> = None;
     let mut desktop_log_at: Option<Instant> = None;
+    // R5-01: нажатое и не отпущенное — здесь, у единственного исполнителя.
+    let mut held = HeldInput::default();
     for job in rx {
         if shared.stop.load(Ordering::SeqCst) {
             break;
@@ -813,7 +935,13 @@ fn input_thread(shared: &Shared, privacy_sleep: &AtomicBool, rx: std::sync::mpsc
                 }
             }
         }
-        execute_job(shared, privacy_sleep, &mut probe_log_at, job);
+        // ReleaseAll по концу сеанса главный поток ждёт с таймаутом — отвечаем
+        // только на него; командный release службе не подтверждается.
+        let session_end_release = matches!(&job, InputJob::ReleaseAll { why: "session-end" });
+        execute_job(shared, privacy_sleep, &mut probe_log_at, job, &mut held);
+        if session_end_release {
+            let _ = release_tx.send(());
+        }
     }
 }
 
@@ -822,6 +950,7 @@ fn execute_job(
     privacy_sleep: &AtomicBool,
     probe_log_at: &mut Option<Instant>,
     job: InputJob,
+    held: &mut HeldInput,
 ) {
     match job {
         InputJob::Mouse { x, y, buttons, button } => {
@@ -837,8 +966,11 @@ fn execute_job(
             let (moved, mgle) = win::mouse_move_cursor(x, y);
             match buttons.as_str() {
                 "down" | "up" => {
-                    let (bsent, bgle) = win::mouse_button(&button, buttons == "down");
-                    if !bsent {
+                    let down = buttons == "down";
+                    let (bsent, bgle) = win::mouse_button(&button, down);
+                    if bsent {
+                        held.button(&button, down); // R5-01
+                    } else {
                         set_last_err(
                             shared,
                             &format!("cmd mouse button {button} {buttons} sent=false {bgle}"),
@@ -877,7 +1009,14 @@ fn execute_job(
             Some((vk, ext)) => {
                 *shared.input_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
                 let (sent, gle) = win::key_event(vk, ext, down);
-                if !sent {
+                if sent {
+                    // R5-01: учитывается только реально ушедшее в SendInput
+                    if down {
+                        held.key_down(vk, ext);
+                    } else {
+                        held.key_up(vk, ext);
+                    }
+                } else {
                     set_last_err(
                         shared,
                         &format!(
@@ -1007,6 +1146,7 @@ fn execute_job(
                 ku, proto::jstr(&ascii(&ku_gle)),
             ));
         }
+        InputJob::ReleaseAll { why } => release_held(shared, held, why),
     }
 }
 

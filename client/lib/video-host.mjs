@@ -12,6 +12,11 @@ export const MSG = Object.freeze({ HELLO: 0, FRAME: 1, STATUS: 2, COMMAND: 3 });
 const HEADER = 9; // 4 magic + 1 type + 4 len
 const CONNECT_TIMEOUT_MS = 4000;
 const CONNECT_RETRIES = 3;
+// После stop() хелпер выходит сам за десятки-сотни миллисекунд (reader замечает
+// обрыв пайпа опросом за 30 мс, цикл захвата — на следующем кадре, отпускание
+// нажатого — сразу). Запас на загруженной машине; дольше держать служебный
+// процесс SYSTEM в консольном сеансе смысла нет.
+const STOP_GRACE_MS = 1500;
 const MAX_FRAME_BYTES = 6 * 1024 * 1024; // 720p JPEG много меньше; больше — протокол сломан
 
 export function encodeMessage(type, payload = Buffer.alloc(0)) {
@@ -69,6 +74,8 @@ export function createVideoHost({
   log = console,
   onFrame = () => {}, onStatus = () => {},
   connectTimeoutMs = CONNECT_TIMEOUT_MS, connectRetries = CONNECT_RETRIES,
+  // Сколько после stop() хелперу дают выйти самому, прежде чем его убьют (см. stop).
+  stopGraceMs = STOP_GRACE_MS,
 } = {}) {
   let state = 'off'; // off|spawning|connecting|running|error
   let sock = null;
@@ -76,9 +83,20 @@ export function createVideoHost({
   let stopped = true;
   let activeToken = null;
   let activePipe = null;
+  let pendingKill = null; // { socket, pid, timer, resolve }: taskkill, отложенный до выхода хелпера
   const setStatus = (s, extra) => {
     state = s;
     try { onStatus({ state, ...extra }); } catch { /* потребитель не роняет хост */ }
+  };
+  const killHelper = (helperPid) => {
+    if (helperPid == null) return;
+    try { killer?.(helperPid); } catch (e) { log.warn?.(`video-host: kill ${helperPid} (${e?.message ?? e})`); }
+  };
+  // Отложенный taskkill исполнить сейчас (таймер истёк или канал уже не донёс).
+  const killPending = (pending) => {
+    try { pending.socket.destroy(); } catch { /* уже мёртв */ }
+    killHelper(pending.pid);
+    pending.resolve();
   };
 
   function connectPipe(attempt) {
@@ -171,34 +189,57 @@ export function createVideoHost({
       try { sock.write(encodeMessage(MSG.COMMAND, JSON.stringify(obj))); return true; }
       catch { return false; }
     },
+    // Возвращает промис, который сбудется, когда хелпер ушёл (сам или через
+    // taskkill), либо null, если останавливать было нечего. Служба дожидается
+    // его перед выходом (client/main.mjs, before-quit агента).
     stop() {
-      if (stopped) return;
+      if (stopped) return null;
       stopped = true;
-      // Privacy-гигиена (v0.6 fix ревью): wake обязан доехать ДО разрыва —
-      // sock.destroy() отбрасывает незаписанные данные, поэтому закрываем через
-      // end(wake-кадр) и добиваем сокет после флаша (или по таймауту-страховке).
+      const helperPid = pid;
+      let gone = null;
       if (state === 'running' && sock) {
         const s = sock;
-        const bye = encodeMessage(MSG.COMMAND, JSON.stringify({ cmd: 'wake' }));
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          try { s.destroy(); } catch { /* уже мёртв */ }
-        };
+        // Конец сеанса: нажатое оператором отпускается (R5-01), дисплей
+        // возвращается (privacy). Обе команды обязаны доехать ДО разрыва:
+        // sock.destroy() отбрасывает незаписанные данные, поэтому пишем через
+        // end() и не трогаем сокет, пока хелпер не закроет свой конец.
+        const bye = Buffer.concat([
+          encodeMessage(MSG.COMMAND, JSON.stringify({ cmd: 'release' })),
+          encodeMessage(MSG.COMMAND, JSON.stringify({ cmd: 'wake' })),
+        ]);
+        // Хелпер выходит сам, когда клиент ушёл (P2-3 ревью 22.10), и перед
+        // выходом отпускает нажатое (R5-01). taskkill не гонится с ним
+        // наперегонки (R5-02: wake терялся, когда taskkill успевал раньше):
+        // убиваем только того, кто не ушёл за stopGraceMs. Пока пайп открыт,
+        // процесс с этим pid жив — pid не подлежит повторному использованию,
+        // и убийство не попадёт в чужой процесс.
+        gone = new Promise((resolve) => {
+          const pending = { socket: s, pid: helperPid, timer: null, resolve };
+          pending.timer = setTimeout(() => { if (pendingKill === pending) killPending(pending); }, stopGraceMs);
+          pending.timer.unref?.();
+          pendingKill = pending;
+        });
+        s.once('close', () => {
+          const pending = pendingKill;
+          if (pending?.socket !== s) return;
+          pendingKill = null; // хелпер ушёл сам — убивать некого
+          clearTimeout(pending.timer);
+          pending.resolve();
+        });
         try {
-          s.end(bye, finish); // end дожидается флаша, в отличие от write+destroy
-          setTimeout(finish, 500).unref?.();
-        } catch { finish(); }
+          s.end(bye);
+        } catch {
+          const pending = pendingKill;
+          if (pending?.socket === s) { pendingKill = null; killPending(pending); }
+        }
       } else {
         try { sock?.destroy(); } catch { /* уже мёртв */ }
+        killHelper(helperPid);
       }
       sock = null;
-      if (pid != null) {
-        try { killer?.(pid); } catch (e) { log.warn?.(`video-host: kill ${pid} (${e?.message ?? e})`); }
-      }
       pid = null;
       setStatus('off');
+      return gone;
     },
   };
 }

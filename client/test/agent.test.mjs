@@ -830,6 +830,116 @@ test('W-C4: ввод не-активного оператора не доход�
   }
 });
 
+// ---- R5-01 (ревью 20.12): залипание клавиш в machine-сеансе Windows ----
+
+test('R5-01: путь хелпера — нажатое отпускается, когда управление уходит от оператора или его канал ввода закрылся', async () => {
+  const { api } = fakeApi({
+    session: () => ({ status: 200, body: { sessionId: 95, state: 'pending-consent', claimId: 'cl-r5' } }),
+  });
+  const store = memoryStore();
+  store.save('tok-r5');
+  const sig = fakeSignalFactory();
+  const pcs = new Map();
+  const makePc = (op) => ({
+    op,
+    onicecandidate: null,
+    ondatachannel: null,
+    async setRemoteDescription(d) { this.remote = d; },
+    async createAnswer() { return { type: 'answer', sdp: `v=0-a-${op}` }; },
+    async setLocalDescription(d) { this.localDescription = d; },
+    async addIceCandidate() {},
+    close() { pcs.delete(op); },
+  });
+  const rtcFactory = () => ({
+    getPcLike: (op) => pcs.get(op) ?? (pcs.set(op, makePc(op)), pcs.get(op)),
+    closeOp: (op) => pcs.get(op)?.close(),
+    ops: () => [...pcs.keys()],
+  });
+  // как в главном процессе (client/main.mjs) на Windows: без inputSink, ввод
+  // машины уходит хелперу; список нажатого ведёт хелпер — агент только просит
+  const videoGot = [];
+  const releases = [];
+  let videoStopped = false;
+  const video = {
+    start() {},
+    stop() { videoStopped = true; },
+    handleInputChannel: (ch) => { ch.onmessage = (m) => videoGot.push(String(m.data)); },
+    releaseInput: () => { releases.push('release'); },
+  };
+  const agent = createAgent({
+    api,
+    signal: sig.factory,
+    native: createNativeInput({ adapter: inertAdapter() }),
+    policy: { name: 'mk-r5', os: 'test', version: '9.9', tokenStore: store, heartbeatMs: 5, backoffBaseMs: 10, backoffMaxMs: 40 },
+    termHost: fakeTermHost(),
+    rtc: rtcFactory,
+    video,
+  });
+  try {
+    assert.equal(agent.start({}).ok, true);
+    await sleep(30);
+    const client = sig.clients[0];
+    client.emit({ type: 'approved' });
+    client.emit({ type: 'operator-joined', claimId: 'op-a', operator: { name: 'A' } });
+    client.emit({ type: 'operator-joined', claimId: 'op-b', operator: { name: 'B' } });
+    client.emit({ type: 'signal', from: 'op-a', data: { description: { type: 'offer', sdp: 'v=0-a' } } });
+    client.emit({ type: 'signal', from: 'op-b', data: { description: { type: 'offer', sdp: 'v=0-b' } } });
+    await sleep(20);
+    // адаптер канала моста: onclose зовёт релей (markClosed), как настоящий
+    const mkInputChannel = () => ({
+      label: 'input', readyState: 'open', onmessage: null, onclose: null, sent: [],
+      send(obj) { this.sent.push(String(obj)); },
+    });
+    const chA = mkInputChannel();
+    const chB = mkInputChannel();
+    pcs.get('op-a').ondatachannel({ channel: chA });
+    pcs.get('op-b').ondatachannel({ channel: chB });
+    const key = JSON.stringify({ type: 'key', key: 'shift', down: true });
+
+    // первый оператор — авто-активный: его ввод доходит до хелпера, отпускать нечего
+    chA.onmessage({ data: key });
+    assert.deepEqual(videoGot, [key]);
+    assert.deepEqual(releases, [], 'пока управление ни от кого не уходило, отпусканий нет');
+
+    // op-b забрал управление: «up» от op-a уже отфильтруется — хост просит хелпер отпустить
+    chB.onmessage({ data: JSON.stringify({ type: 'claim-input' }) });
+    assert.deepEqual(releases, ['release'], 'уход управления от активного отпускает нажатое');
+    chB.onmessage({ data: key });
+    assert.deepEqual(videoGot, [key, key], 'ввод нового активного доходит до хелпера');
+
+    // канал ввода активного оператора закрылся (сеть, вкладка): его «up» не придёт
+    chB.onclose();
+    assert.deepEqual(releases, ['release', 'release'], 'обрыв канала активного отпускает нажатое');
+
+    // канал неактивного оператора закрывается — нажатого за ним нет, команда не шлётся
+    chA.onclose();
+    assert.equal(releases.length, 2, 'закрытие канала неактивного оператора отпускание не вызывает');
+
+    // op-a снова взял управление — отпускается нажатое op-b
+    chA.onmessage({ data: JSON.stringify({ type: 'claim-input' }) });
+    assert.equal(releases.length, 3);
+    // «только смотреть» снимает управление
+    chA.onmessage({ data: JSON.stringify({ type: 'view-only', on: true }) });
+    assert.equal(releases.length, 4);
+    // явный отказ от управления
+    chB.onmessage({ data: JSON.stringify({ type: 'claim-input' }) });
+    chB.onmessage({ data: JSON.stringify({ type: 'release-input' }) });
+    assert.equal(releases.length, 5);
+    // уход активного оператора
+    chB.onmessage({ data: JSON.stringify({ type: 'claim-input' }) });
+    client.emit({ type: 'operator-left', claimId: 'op-b' });
+    assert.equal(releases.length, 6);
+
+    // конец сеанса: хелпер получает release+wake и возможность выйти (video-host)
+    client.emit({ type: 'ended' });
+    await sleep(10);
+    assert.equal(videoStopped, true, 'хелпер остановлен с сеансом');
+  } finally {
+    agent.stop();
+    await sleep(10);
+  }
+});
+
 // ---- G2 (волна G, 16.10): автор чата в machine-сеансе ----
 
 test('G2: чат оператора machine-сеанса релеется коллеге с меткой автора (from+name); тост сервиса жив; подделка from перезаписывается', async () => {

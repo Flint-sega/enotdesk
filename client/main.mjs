@@ -2228,7 +2228,11 @@ function startAgentMode() {
       }
       return videoHost.start();
     },
-    stop: () => { videoHost?.stop(); },
+    stop: () => videoHost?.stop(),
+    // R5-01: отпустить всё, что хелпер нажал и не отпустил (канал ввода
+    // оператора оборвался, управление перешло другому). Список нажатого ведёт
+    // сам хелпер — агент только просит.
+    releaseInput: () => videoHost?.sendCommand({ cmd: 'release' }),
     sendCommand: (obj) => videoHost?.sendCommand(obj),
     sendInput: (raw) => videoHost?.sendCommand({ cmd: 'input', raw }),
     handleInputChannel: (ch) => {
@@ -2342,7 +2346,18 @@ function startAgentMode() {
     },
   });
   const stopAgentUpdater = startAgentUpdater(agent);
-  app.on('before-quit', () => { stopAgentUpdater(); agent.stop(); });
+  app.on('before-quit', (e) => {
+    stopAgentUpdater();
+    // R5-01/R5-02: сначала хелпер — release и wake уходят в пайп, и ему дают
+    // выйти самому (он отпускает нажатое оператором); не вышел за отведённое —
+    // taskkill. Синхронный выход обрывал бы запись и убивал хелпера раньше,
+    // чем тот её прочитал.
+    const helperGone = videoHost?.stop() ?? null;
+    agent.stop();
+    if (!helperGone) return;
+    e.preventDefault();
+    helperGone.then(() => app.quit());
+  });
   const code = process.env.EDESK_AGENT_CODE;
   const started = agent.start(code ? { code } : {});
   svcDiag.write('agent', `start: ok=${started.ok}${started.error ? ` error=${started.error}` : ''} server=${settings.serverUrl}${code ? ' (по onboarding-коду)' : ' (по сохранённому токену)'}`);

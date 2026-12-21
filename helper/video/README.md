@@ -137,6 +137,7 @@ Commands (JSON object with `"cmd"`):
 {"cmd":"quality","jpegQ":70,"maxFps":24}
 {"cmd":"probe"}
 {"cmd":"probe3"}
+{"cmd":"release"}
 ```
 
 - `x`/`y` are normalized 0..1 over the **virtual desktop** (all monitors).
@@ -168,6 +169,20 @@ Commands (JSON object with `"cmd"`):
   positions in one `{"ev":"probe3",…}` log line. Log-only: `probe3` does NOT
   update the status `probe`/`vp` counters (those are driven by `probe`).
   No product caller.
+- `release` (R5-01): release every key and mouse button this helper has
+  injected and the operator has not released yet. A `down` injected with
+  `SendInput` outlives whoever sent it: without the matching `up` the key or
+  button stays held for the console user until the same key is pressed
+  physically. The helper keeps the list of held keys and buttons (only what
+  `SendInput` actually accepted) and sends the matching `up` events, buttons
+  first. The service sends `release` when the operator's input channel breaks
+  or control passes to another operator, and as the last command of every
+  session (`release`, then `wake`). Independently, when an authenticated
+  session's client disappears the helper releases what it holds and only then
+  exits (`{"ev":"release","why":"cmd|session-end","keys":N,"buttons":M}` — one
+  line, only when there was something to release). A forced kill of the
+  helper (`taskkill /F`, the service being stopped mid-session) leaves no time
+  for that.
 
 ## Input injection and lab diagnostics (rev-3b)
 

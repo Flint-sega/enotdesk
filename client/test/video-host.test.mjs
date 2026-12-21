@@ -52,11 +52,17 @@ function fakeServer({ onSocket = null, delayMs = 0 } = {}) {
         destroyed: false,
         written: [],
         handlers: {},
+        onceHandlers: {},
         write(b) { this.written.push(b); },
         end(b, cb) { if (b) this.written.push(b); this.ended = true; cb?.(); },
         destroy() { this.destroyed = true; this.handlers.close?.(); },
         on(ev, fn) { this.handlers[ev] = fn; },
-        emit(ev, ...a) { this.handlers[ev]?.(...a); },
+        once(ev, fn) { this.onceHandlers[ev] = fn; },
+        emit(ev, ...a) {
+          this.handlers[ev]?.(...a);
+          const once = this.onceHandlers[ev];
+          if (once) { delete this.onceHandlers[ev]; once(...a); }
+        },
       };
       sockets.push(s);
       if (onSocket) onSocket(s);
@@ -132,28 +138,68 @@ test('пайп не поднялся за ретраи — честный error 
   host.stop();
   assert.deepEqual(kills, [55], 'хелпер убит по pid');
   assert.equal(host.state, 'off');
+  assert.equal(host.stop(), null, 'повторный stop — останавливать нечего');
 });
 
-test('stop на живом хелпере сначала шлёт wake (privacy: вернуть дисплей)', async () => {
-  const kills = [];
+// R5-01/R5-02 (ревью 20.12). Раньше stop() в тот же тик ставил wake в очередь и
+// вызывал taskkill: хелпер погибал, не прочитав последних команд, а нажатые
+// оператором клавиши и кнопки оставались зажатыми у консольного пользователя.
+function liveHelper({ killer, stopGraceMs } = {}) {
+  const order = [];
   const server = fakeServer();
   const host = createVideoHost({
     spawner: { spawnInConsoleSession: async () => ({ ok: true, pid: 9 }) },
-    netFactory: server.netFactory,
-    killer: (pid) => kills.push(pid),
+    netFactory: (name) => {
+      const s = server.netFactory(name);
+      const end = s.end.bind(s);
+      s.end = (b, cb) => { order.push('end'); end(b, cb); };
+      return s;
+    },
+    killer: (pid) => { order.push('kill'); killer?.(pid); },
     exePath: 'helper.exe', commandLine: 'helper.exe', token: 't',
+    stopGraceMs,
   });
-  await host.start();
-  // ждём коннекта: wake уходит только через живой pipe (fakeServer коннектит
-  // через setTimeout 0 — под полной сьютой он приходит позже setImmediate)
-  for (let i = 0; i < 50 && host.state !== 'running'; i += 1) {
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  host.stop();
-  const last = server.sockets[0].written.at(-1);
-  assert.equal(last.readUInt8(4), MSG.COMMAND, 'wake ушёл до закрытия');
-  assert.deepEqual(JSON.parse(last.subarray(9).toString('utf8')), { cmd: 'wake' });
-  assert.deepEqual(kills, [9]);
+  return { order, server, host, connect: async () => {
+    // ждём коннекта: команды уходят только через живой pipe (fakeServer коннектит
+    // через setTimeout 0 — под полной сьютой он приходит позже setImmediate)
+    await host.start();
+    for (let i = 0; i < 50 && host.state !== 'running'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(host.state, 'running');
+  } };
+}
+
+test('stop на живом хелпере: release и wake уходят в пайп; закрывший свой конец хелпер не убивается', async () => {
+  const kills = [];
+  const { order, server, host, connect } = liveHelper({ killer: (pid) => kills.push(pid) });
+  await connect();
+  const gone = host.stop();
+  assert.ok(gone instanceof Promise, 'stop() возвращает промис, пока хелпер уходит');
+  const bye = server.sockets[0].written.at(-1);
+  const cmds = createFrameReader().feed(bye).map((m) => JSON.parse(m.payload.toString('utf8')));
+  assert.deepEqual(cmds, [{ cmd: 'release' }, { cmd: 'wake' }], 'нажатое отпускается, дисплей возвращается — одной записью до разрыва');
+  assert.deepEqual(kills, [], 'сразу после stop() убийства нет');
+  assert.equal(host.state, 'off');
+  assert.equal(host.stop(), null, 'повторный stop — останавливать нечего');
+  // хелпер вышел сам и закрыл свой конец пайпа
+  server.sockets[0].emit('close');
+  await gone;
+  assert.deepEqual(kills, [], 'ушедший сам хелпер не убивается: pid не занят повторно, taskkill не нужен');
+  assert.deepEqual(order, ['end']);
+});
+
+test('stop: хелпер не вышел за отведённое время — taskkill по pid после записи, промис stop() сбудется', async () => {
+  const kills = [];
+  const { order, server, host, connect } = liveHelper({ killer: (pid) => kills.push(pid), stopGraceMs: 30 });
+  await connect();
+  const gone = host.stop();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(kills, [], 'до истечения отсрочки хелпера не трогают');
+  await gone;
+  assert.deepEqual(kills, [9], 'не вышедший сам хелпер убит по pid');
+  assert.deepEqual(order, ['end', 'kill'], 'запись идёт до убийства (R5-02)');
+  assert.equal(server.sockets[0].destroyed, true, 'сокет закрыт');
 });
 
 test('обрыв pipe посреди работы — статус error pipe-closed (оператору честно)', async () => {

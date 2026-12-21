@@ -228,7 +228,8 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
   }
 
   // Разрыв/остановка не оставляют зажатых клавиш: ворота закрываются,
-  // всё нажатое отпускается через native.end().
+  // всё нажатое отпускается через native.end() (нативный пайплайн). Путь
+  // хелпера (Windows) отпускает нажатое сам — командой release в video.stop().
   function releaseInput() {
     gate.close();
     if (gate.needInputReset()) native.end();
@@ -280,7 +281,17 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
       }
     };
     const broadcastParticipants = () => sendInputGrants(arbiter.active(), null, arbiter.participants());
-    const arbiter = createInputArbiter({ onChange: sendInputGrants });
+    // R5-01: до хелпера (Windows) доходит только ввод активного оператора — и
+    // только он может оставить нажатое без парного «up». Когда управление уходит
+    // от него (другой забрал claim/pass, release, «только смотреть», operator-left),
+    // его «up» уже отфильтруется арбитром — нажатое отпускает хост командой хелперу.
+    let inputOwner = null;
+    const onArbiterChange = (activeOp) => {
+      if (inputOwner != null && inputOwner !== activeOp) video?.releaseInput?.();
+      inputOwner = activeOp;
+      sendInputGrants(activeOp, null, arbiter.participants());
+    };
+    const arbiter = createInputArbiter({ onChange: onArbiterChange });
     // Служебные claim/release перехватываются до валидации событий; события
     // не-активного оператора не доходят до инъекции (обёртка над каналом).
     const gateOperatorInput = (op, m) => {
@@ -380,6 +391,11 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
       // путей; grant-рассылке нужен живой канал.
       if (ch.label === 'input') {
         opInputs.set(op, ch);
+        // R5-01: канал ввода активного оператора закрылся (сеть, вкладка, pc
+        // оператора) — его «up» больше не придёт, нажатое отпускает хост.
+        ch.onclose = () => {
+          if (inputOwner === op) video?.releaseInput?.();
+        };
         arbiter.attach(op); // страховка: operator-joined мог не дойти (старый сервер)
         // Начальный input-grant (P3-1 ревью Рината, приёмка C+D): attach молчит,
         // если оператор уже учтён (operator-joined пришёл раньше канала) —
