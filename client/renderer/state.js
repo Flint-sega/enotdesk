@@ -35,3 +35,11 @@ export function endReasonText(reason) {
   if (reason && END_REASONS.includes(reason)) return t(`end.${reason}`);
   return t('end.generic', { reason: reason ?? '—' });
 }
+
+// Текст завершения для помощника: словарь end.* написан от лица получателя помощи
+// («Вы отклонили запрос оператора», «Создайте новый сеанс»), а сеанс создаёт клиент,
+// не помощник. Для каждого кода из END_REASONS есть свой ключ op.end.<код>.
+export function operatorEndReasonText(reason) {
+  if (reason && END_REASONS.includes(reason)) return t(`op.end.${reason}`);
+  return t('end.generic', { reason: reason ?? '—' });
+}

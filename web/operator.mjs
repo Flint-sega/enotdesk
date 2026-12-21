@@ -5,7 +5,7 @@
 // Отличие от desktop: вместо preload-моста — fetch + нативный WebSocket этой страницы.
 
 import { $, text, show, hide, setBusy, applyI18n, roleName } from '../client/renderer/dom.js';
-import { state, endReasonText } from '../client/renderer/state.js';
+import { state, operatorEndReasonText } from '../client/renderer/state.js';
 import { t, setLocale, getLocale } from '../client/lib/i18n.mjs';
 import { INPUT_KEYS, validateOutgoingSignal, GUEST_INVITE_RE } from '../client/lib/protocol.mjs';
 import { parseChatMessage, chatMessage } from '../client/lib/chat.mjs';
@@ -495,7 +495,7 @@ function makePc(iceServers, iceTransportPolicy = 'all') {
 
 function rtcLinkLost() {
   if (!state.connect) return;
-  const message = endReasonText('rtc');
+  const message = operatorEndReasonText('rtc');
   if (state.connect.guest) leaveSession('rtc', message);
   else showConnectForm(message);
 }
@@ -900,9 +900,9 @@ async function onSignal(msg) {
       if (!state.connect) break;
       stopSignalReconnect(); // сеанс завершён сервером — стучаться больше нечего
       hide($('op-idle-note')); // баннер простоя не протекает в следующий сеанс
-      // Словарь end.* написан от лица получателя помощи: помощнику, чей запрос
-      // отклонили, «Вы отклонили запрос оператора» врёт (приёмка 21.12).
-      const reason = msg.reason === 'denied' ? t('op.end.denied') : endReasonText(msg.reason);
+      // Тексты завершения — от лица помощника (op.end.*): словарь end.* написан для
+      // получателя помощи («Вы отклонили запрос оператора», «Создайте новый сеанс»).
+      const reason = operatorEndReasonText(msg.reason);
       showConnectForm(reason);
       break;
     }

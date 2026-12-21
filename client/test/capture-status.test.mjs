@@ -125,12 +125,28 @@ test('/operator: «Пользователь скрыл экран» — подп
   assert.equal(ru['web.video.hidden'], 'Пользователь скрыл экран');
 });
 
-test('/operator: помощнику при отказе клиента — «Пользователь отклонил запрос»', () => {
-  // словарь end.* написан от лица получателя помощи («Вы отклонили запрос оператора»)
+test('/operator: помощнику — свои тексты завершения (op.end.*), без слов от лица получателя помощи', () => {
+  // Словарь end.* написан от лица получателя помощи («Вы отклонили запрос оператора»,
+  // «Создайте новый сеанс»), а сеанс создаёт клиент, не помощник.
   const ended = operator.slice(operator.indexOf("case 'ended': {"), operator.indexOf("case 'error':", operator.indexOf("case 'ended': {")));
-  assert.match(ended, /const reason = msg\.reason === 'denied' \? t\('op\.end\.denied'\) : endReasonText\(msg\.reason\);\s*showConnectForm\(reason\);/);
+  assert.match(ended, /const reason = operatorEndReasonText\(msg\.reason\);\s*showConnectForm\(reason\);/);
+  assert.match(operator, /const message = operatorEndReasonText\('rtc'\);/);
+  assert.doesNotMatch(operator, /\bendReasonText\(/, 'страница помощника не берёт тексты получателя помощи');
+  const stateSrc = read('renderer', 'state.js');
+  const list = stateSrc.match(/export const END_REASONS = \[([^\]]*)\]/)[1].match(/'[^']+'/g).map(s => s.replace(/'/g, ''));
+  assert.ok(list.length >= 11, 'список причин прочитан');
+  assert.match(stateSrc, /if \(reason && END_REASONS\.includes\(reason\)\) return t\(`op\.end\.\$\{reason\}`\);/);
+  for (const r of list) {
+    assert.ok(ru[`op.end.${r}`] && en[`op.end.${r}`], `нет ключа op.end.${r}`);
+    for (const [loc, dict] of [['ru', ru], ['en', en]]) {
+      assert.doesNotMatch(dict[`op.end.${r}`], /Создайте новый|Create a new|(?<!Ask the user to )start a new session|You denied|Вы отклонили/i,
+        `op.end.${r} (${loc}) говорит от лица клиента`);
+    }
+  }
   assert.equal(ru['op.end.denied'], 'Пользователь отклонил запрос.');
   assert.equal(en['op.end.denied'], 'The user declined the request.');
+  assert.match(ru['op.end.consent-timeout'], /^Пользователь не ответил на запрос за отведённое время/);
+  assert.match(ru['op.end.idle'], /Попросите пользователя создать новый сеанс\.$/);
 });
 
 test('/operator: понятные тексты для Wayland и сбоя захвата; ключи в ru и en', () => {
