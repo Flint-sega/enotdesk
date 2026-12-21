@@ -1516,6 +1516,14 @@ function showMachines() {
 // ---- роли: видимость разделов как у серверных прав ----
 // адресная книга — admin/operator, история — все, журнал — admin/auditor,
 // машины и команда — admin; «К подключению» — тем, кто подключается.
+// Вкладки панели по ролям (21.12: при редизайне 20.10 у аудитора не осталось
+// ни одной видимой вкладки — журнал обещан ему ADR 0033 и WEB-OPERATOR):
+const PANEL_TABS = ['btn-nav-contacts', 'btn-nav-machines', 'btn-nav-team', 'btn-nav-history', 'btn-nav-audit'];
+const ROLE_TABS = {
+  admin: ['btn-nav-contacts', 'btn-nav-machines', 'btn-nav-team', 'btn-nav-history', 'btn-nav-audit'],
+  operator: ['btn-nav-contacts', 'btn-nav-machines', 'btn-nav-history'],
+  auditor: ['btn-nav-history', 'btn-nav-audit'],
+};
 let records = null;
 let account = null; // смена пароля и 2FA (ADR 0033, этап 3)
 let currentRole = null;
@@ -1525,11 +1533,12 @@ function applyRoleUi(role) {
   currentRole = role;
   const staff = CONNECT_ROLES.includes(role);
   show($('btn-nav-account')); // аккаунт — у любой вошедшей роли
-  for (const id of ['btn-nav-team', 'btn-nav-audit', 'btn-machines-add']) (role === 'admin' ? show : hide)($(id));
+  const tabs = ROLE_TABS[role] ?? [];
+  for (const id of PANEL_TABS) (tabs.includes(id) ? show : hide)($(id));
+  (role === 'admin' ? show : hide)($('btn-machines-add'));
   // «Машины» — операция поддержки, как на сервере: список, подключение, сообщение и WoL
   // у admin и operator; управление машиной — см. ADMIN_MACHINE_ACTIONS
-  for (const id of ['btn-nav-machines', 'btn-nav-contacts', 'btn-nav-history', 'conn-contact-field', 'btn-history-back', 'btn-audit-back', 'btn-contacts-back']) (staff ? show : hide)($(id));
-  (role === 'admin' || role === 'auditor' ? show : hide)($('btn-history-audit'));
+  for (const id of ['conn-contact-field', 'btn-history-back', 'btn-audit-back', 'btn-contacts-back']) (staff ? show : hide)($(id));
   if (staff) void records.loadContactsIntoSelect();
 }
 function showLanding(role) {
@@ -1850,8 +1859,6 @@ function wire() {
   $('btn-nav-contacts')?.addEventListener('click', () => records.showContacts());
   $('btn-nav-history')?.addEventListener('click', () => records.showHistory());
   $('btn-nav-audit')?.addEventListener('click', () => records.showAudit());
-  $('btn-history-audit')?.addEventListener('click', () => records.showAudit());
-  $('btn-audit-history')?.addEventListener('click', () => records.showHistory());
   $('btn-contacts-back')?.addEventListener('click', () => showConnectForm());
   $('btn-history-back')?.addEventListener('click', () => showConnectForm());
   $('btn-audit-back')?.addEventListener('click', () => showConnectForm());

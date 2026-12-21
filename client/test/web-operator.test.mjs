@@ -135,9 +135,10 @@ test('web/operator.html: панель машин скрыта для не-admin 
 });
 
 test('web/*.mjs: панель машин — admin и operator, управление машиной — только admin; ходит в machines API (включая toast R08)', () => {
-  // видимость разделов собрана в applyRoleUi; с 24.10 «Машины» видит и operator (как разрешает сервер)
-  assert.match(operatorJs, /\['btn-nav-team', 'btn-nav-audit', 'btn-machines-add'\]\) \(role === 'admin' \? show : hide\)/, '«Команда», «Журнал» и «Добавить машину» — только admin');
-  assert.match(operatorJs, /\['btn-nav-machines', 'btn-nav-contacts'[^\]]*\]\) \(staff \? show : hide\)/, '«Машины» видят admin и operator');
+  // видимость разделов собрана в applyRoleUi (таблица ROLE_TABS проверяется в тесте B6);
+  // с 24.10 «Машины» видит и operator (как разрешает сервер)
+  assert.match(operatorJs, /const tabs = ROLE_TABS\[role\] \?\? \[\];\s*for \(const id of PANEL_TABS\) \(tabs\.includes\(id\) \? show : hide\)\(\$\(id\)\);/, 'вкладки панели показывает таблица ролей');
+  assert.match(operatorJs, /\(role === 'admin' \? show : hide\)\(\$\('btn-machines-add'\)\)/, '«Добавить машину» — только admin');
   assert.match(operatorJs, /const ADMIN_MACHINE_ACTIONS = \['pin', 'pinUnlock', 'revoke', 'deleteAction'\]/, 'PIN, снятие блокировки PIN, отзыв и удаление — действия только admin');
   assert.match(operatorJs, /currentRole !== 'admin' && ADMIN_MACHINE_ACTIONS\.includes\(action\)\) continue/, 'оператору кнопки управления машиной не рисуются');
   const paths = [...operatorJs.matchAll(/api\('(?:GET|POST|DELETE)',\s*(`[^`]*`|'[^']*')/g)].map((m) => m[1]);
@@ -290,15 +291,33 @@ test('B6: разделы адресной книги, истории и журн
   assert.match(html, /<select id="conn-contact"><\/select>/, 'выбор контакта в форме подключения (как desktop)');
 });
 
-test('B6: права разделов — как у сервера (контакты и машины admin/operator, журнал admin/auditor, команда admin)', () => {
+test('B6: права разделов — как у сервера (контакты и машины admin/operator, журнал admin/auditor, история — всем, команда admin)', () => {
   const code = operatorJs.replace(/\/\/[^\n]*/g, '');
   assert.match(code, /const ALLOWED_ROLES = \['admin', 'operator', 'auditor'\]/, 'аудитор допускается на страницу');
-  assert.match(code, /const CONNECT_ROLES = \['admin', 'operator'\]/, 'подключаются только admin/operator');
-  assert.match(code, /\['btn-nav-team', 'btn-nav-audit', 'btn-machines-add'\]\) \(role === 'admin' \? show : hide\)/, 'команда, журнал из подключения и добавление машины — только admin');
-  assert.match(code, /\['btn-nav-machines', 'btn-nav-contacts', 'btn-nav-history'/, 'машины — тем, кто подключается (admin и operator)');
-  assert.match(code, /'btn-nav-contacts', 'btn-nav-history', 'conn-contact-field'/, 'адресная книга/история/выбор контакта — тем, кто подключается');
-  assert.match(code, /\(role === 'admin' \|\| role === 'auditor' \? show : hide\)\(\$\('btn-history-audit'\)\)/, 'переход в журнал — admin и auditor');
+  assert.match(code, /const CONNECT_ROLES = \['admin', 'operator'\]/, 'подключаются только admin и operator');
+  assert.match(code, /const tabs = ROLE_TABS\[role\] \?\? \[\];\s*for \(const id of PANEL_TABS\) \(tabs\.includes\(id\) \? show : hide\)\(\$\(id\)\);/, 'вкладки панели показывает таблица ролей');
+  assert.match(code, /\(role === 'admin' \? show : hide\)\(\$\('btn-machines-add'\)\)/, 'добавление машины — только admin');
   assert.match(code, /records\.showHistory\(\); \/?/, 'стартовый экран аудитора — история');
+  // Таблица вкладок разбирается из исходника и проверяется как данные: при редизайне
+  // 20.10 у аудитора не осталось ни одной видимой вкладки, а «Журнал» обещан ему
+  // ADR 0033 и WEB-OPERATOR (решение владельца 21.12 — вернуть).
+  const start = operatorJs.indexOf('const ROLE_TABS = {');
+  const table = operatorJs.slice(start, operatorJs.indexOf('};', start));
+  const tabsOf = {};
+  for (const m of table.matchAll(/^\s*(\w+): \[([^\]]*)\],?\r?$/gm)) {
+    tabsOf[m[1]] = m[2].split(',').map((s) => s.trim().replace(/^'|'$/g, ''));
+  }
+  assert.deepEqual(tabsOf, {
+    admin: ['btn-nav-contacts', 'btn-nav-machines', 'btn-nav-team', 'btn-nav-history', 'btn-nav-audit'],
+    operator: ['btn-nav-contacts', 'btn-nav-machines', 'btn-nav-history'],
+    auditor: ['btn-nav-history', 'btn-nav-audit'],
+  });
+  for (const tabs of Object.values(tabsOf)) {
+    for (const id of tabs) assert.ok(html.includes(`id="${id}"`), `вкладка «${id}» есть в разметке`);
+  }
+  // прежние кнопки-переходы «История ↔ Журнал» заменены вкладками и всегда были скрыты CSS
+  assert.doesNotMatch(html, /btn-history-audit|btn-audit-history/);
+  assert.doesNotMatch(operatorJs, /btn-history-audit|btn-audit-history/);
 });
 
 test('B6: подключение передаёт contactId из адресной книги только когда он выбран', () => {
