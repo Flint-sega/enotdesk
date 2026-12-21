@@ -66,6 +66,7 @@ async function setup(t, extra = {}) {
 
 async function makeSession(base, port, admin) {
   const reg = await api(base, 'POST', '/sessions');
+  assert.equal(reg.status, 201, `регистрация сеанса: ${JSON.stringify(reg.json)}`);
   const { sessionId, password, hostToken } = reg.json;
   const host = wsConnect(port);
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
@@ -605,9 +606,10 @@ test('multi-operator: join по ID+паролю в approved, свой claimId, W
 test('idle: host завершает сеанс с причиной idle по POST end', async (t) => {
   const { base, admin } = await setup(t);
   const reg = await api(base, 'POST', '/sessions');
+  assert.equal(reg.status, 201, `регистрация сеанса: ${JSON.stringify(reg.json)}`);
   const { sessionId, password, hostToken } = reg.json;
   const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
-  assert.equal(claim.status, 201);
+  assert.equal(claim.status, 201, `claim: ${JSON.stringify(claim.json)}`);
   await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: hostToken, body: { claimId: claim.json.claimId, allow: true } });
   const end = await api(base, 'POST', `/sessions/${sessionId}/end`, { token: hostToken, body: { reason: 'idle' } });
   assert.equal(end.status, 200);

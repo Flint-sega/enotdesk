@@ -230,7 +230,7 @@ jobs:
           body: |
             ${{ env.RC_NOTE }}
 
-            Линия **0.6.x — «Кроха»** (codename **Crumb**). The 0.6.x release line is codenamed **Crumb** («Кроха»).
+            Кодовое имя линейки — **«Кроха»** (codename **Crumb**). The release line is codenamed **Crumb** («Кроха»).
 
             **Без подписи — как запустить**
 
@@ -247,7 +247,7 @@ jobs:
               - `EnotDesk-win-x64-setup.exe` — **installer**: installs to the system (Program Files) with shortcuts.
             - **Linux**: `chmod +x EnotDesk-linux-*.AppImage` and run it.
 
-            Целостность: `sha256sum -c checksums-sha256.txt`. Клиент проверяет обновление раз в сутки по фиду этого релиза (latest.yml / latest-linux.yml); установленная Windows-сборка и Linux обновляются сами после подтверждения, Windows portable и macOS — скачиванием новой версии со страницы релизов.
+            Целостность: `sha256sum -c checksums-sha256.txt`. Клиент проверяет обновление раз в сутки по фиду последнего обычного релиза (`releases/latest/download/`: latest.yml / latest-linux.yml); установленная Windows-сборка и Linux обновляются сами после подтверждения, Windows portable и macOS — скачиванием новой версии со страницы релизов.
           files: |
             dist/EnotDesk-*
             dist/enotdesk-server.tar.gz
