@@ -71,5 +71,5 @@ test('пустое окно: страница не загрузилась за 3
   assert.match(main, /win\.on\('closed', \(\) => \{ clearTimeout\(loadWatch\);/);
   assert.equal((main.match(/win\.loadFile\(path\.join\(import\.meta\.dirname, 'renderer', 'index\.html'\)\)/g) ?? []).length, 1,
     'index.html грузится в одном месте — под страховкой');
-  assert.match(main, /\n  loadMainPage\(\);\n  armLoadWatch\(\);\n\}/, 'загрузка и страховка — при создании окна');
+  assert.match(main, /\n {2}loadMainPage\(\);\n {2}armLoadWatch\(\);\n\}/, 'загрузка и страховка — при создании окна');
 });
