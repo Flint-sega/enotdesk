@@ -66,6 +66,19 @@ test('install-server.sh: конфиг coturn создаётся 0600 до зап
   assert.ok(at < script.indexOf('echo "static-auth-secret=$TURN_SECRET"'), 'права выставляются раньше, чем пишется секрет');
 });
 
+test('quick-setup.sh: план dry-run (docker) предупреждает о порте TURN/TLS и глобальном listening-ip (ревью 16.11)', () => {
+  const qs = readFileSync(path.join(import.meta.dirname, '..', '..', 'scripts', 'quick-setup.sh'), 'utf8').replace(/\r\n/g, '\n');
+  const plan = qs.slice(qs.indexOf('print_plan() {'), qs.indexOf('\n}\n', qs.indexOf('print_plan() {')));
+  // обе языковые ветки плана: каждая оговорка под своим условием и только в docker-ветке плана
+  const tlsPort = [...plan.matchAll(/if \[ -n "\$TURN_TLS_PORT" \]; then\n\s+echo " {2}TURN\/TLS: +(порт|port) \$TURN_TLS_PORT\/tcp — [^"]+"\n\s+fi/g)];
+  assert.equal(tlsPort.length, 2, 'оговорка о порте TURN/TLS — в русской и английской ветках плана');
+  const listenIp = [...plan.matchAll(/if \[ -n "\$TURN_TLS_LISTEN_IP" \]; then\n\s+echo " {2}TURN listening-ip: \$TURN_TLS_LISTEN_IP — [^"]+"\n\s+fi/g)];
+  assert.equal(listenIp.length, 2, 'оговорка о listening-ip — в русской и английской ветках плана');
+  for (const m of [...tlsPort, ...listenIp]) {
+    assert.ok(plan.indexOf('coturn)"') < plan.indexOf(m[0]), 'оговорки стоят в docker-ветке плана (после строки портов)');
+  }
+});
+
 test('quick-setup.sh: копия .env и скрипт сборок — во временной папке, не в корне ФС (ревью 1.13, 24.10)', () => {
   const qs = readFileSync(path.join(import.meta.dirname, '..', '..', 'scripts', 'quick-setup.sh'), 'utf8');
   // SETUP_TMP обнуляется только при объявлении: иначе "$SETUP_TMP/env.docker-prev" = /env.docker-prev

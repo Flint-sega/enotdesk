@@ -362,3 +362,17 @@ test('«Выйти» видна всегда: до входа уводит на 
   assert.match(handler, /api\('POST', '\/auth\/logout'\)[\s\S]*forgetSession\(\);[\s\S]*location\.replace\('\/operator'\)/, 'с токеном — logout и форма входа');
   assert.ok(!/btn-logout'\)\?\.classList\.add\('hidden'\)/.test(code), 'forgetSession больше не прячет «Выйти»');
 });
+
+// ---- ADR 0039: выключение помощи по ссылке в панели действовало на открытой ----
+// странице только после перезагрузки (самопроверка 20.12).
+test('помощь по ссылке: выключатель панели применяется сразу — форма, признак страницы и другие вкладки', () => {
+  const code = operatorJs.replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(code, /const guestHelp = /, 'значение должно меняться при смене выключателя');
+  assert.match(code, /let guestHelp = document\.body\.dataset\.guestHelp === '1';/);
+  assert.match(code, /function setGuestHelp\(enabled\) \{[\s\S]*?guestHelp = enabled === true;[\s\S]*?document\.body\.dataset\.guestHelp = guestHelp \? '1' : '0';[\s\S]*?\$\('guest-form'\)[\s\S]*?if \(guestHelp\) show\(form\); else hide\(form\);/);
+  // панель → страница: успешная смена на сервере сразу применяется и рассылается вкладкам
+  assert.match(code, /onGuestHelpChange: \(enabled\) => \{ setGuestHelp\(enabled\); guestHelpChannel\?\.postMessage\(\{ type: 'guest-help', enabled \}\); \}/);
+  // чужое сообщение вкладки меняет только видимость формы, и только с логическим значением
+  assert.match(code, /e\.data\?\.type === 'guest-help' && typeof e\.data\.enabled === 'boolean'\) setGuestHelp\(e\.data\.enabled\)/);
+  assert.match(teamJs, /else onGuestHelpChange\(box\.checked === true\);/, 'панель сообщает странице только после ответа 200');
+});

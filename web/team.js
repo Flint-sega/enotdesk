@@ -122,7 +122,7 @@ export function teamRoute({ api, t, getMe, getLocale } = {}) {
   void renderTeam({ api, t, getMe, getLocale });
 }
 
-export function bindTeam({ api, t, showOnly, getMe, getLocale, onOpenMachines = () => {} } = {}) {
+export function bindTeam({ api, t, showOnly, getMe, getLocale, onOpenMachines = () => {}, onGuestHelpChange = () => {} } = {}) {
   const panel = document.getElementById('view-team');
   if (!panel) return;
   const err = () => document.getElementById('team-error');
@@ -173,13 +173,15 @@ export function bindTeam({ api, t, showOnly, getMe, getLocale, onOpenMachines = 
     }
   });
   // ADR 0039: помощь по ссылке без аккаунта; отказ сервера — честная ошибка и
-  // возврат галочки. Выключение действует сразу (это делает сервер).
+  // возврат галочки. Выключение действует сразу (это делает сервер), и открытая
+  // страница применяет его сразу же — onGuestHelpChange(включено).
   document.getElementById('team-allow-guest-help')?.addEventListener('change', async (e) => {
     const box = e.target;
     box.disabled = true;
     try {
       const r = await api('POST', '/settings/security', { guestHelp: box.checked });
       if (r.status !== 200) { fail(r); box.checked = !box.checked; }
+      else onGuestHelpChange(box.checked === true);
     } catch (e2) {
       err().textContent = e2.message;
       box.checked = !box.checked;

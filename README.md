@@ -134,7 +134,7 @@ Paid Apple and Windows certificates are not used (ADR 0037); the macOS build is 
 ## Development
 
 ```bash
-npm test          # ~917 node:test tests: server + hub HTTP/WS + client lib shims + renderer contract
+npm test          # ~980 node:test tests: server + hub HTTP/WS + client lib shims + renderer contract
 npm run lint      # ESLint
 npm run smoke:local
 ```

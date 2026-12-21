@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { resolveServerUrl, SERVER_FILE_NAME } from '../lib/first-run.mjs';
+import { fileURLToPath } from 'node:url';
+import { resolveServerUrl, isFirstRun, SERVER_FILE_NAME } from '../lib/first-run.mjs';
+
+// Исходники читаются с диска: на windows-чекауте переводы строк CRLF — нормализуем
+const clientRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(path.join(clientRoot, p), 'utf8').replace(/\r\n/g, '\n');
 
 // Временный «exe»: рядом с ним живёт enotdesk-server.txt
 function makeExeDir({ withFile = null } = {}) {
@@ -133,4 +138,43 @@ test('SEC-007: не-loopback http в saved без галочки отклонё�
     resolveServerUrl({ saved: 'http://192.168.1.10:8080', savedAllowInsecureHttp: true, execPath: null, baked: null }),
     { url: 'http://192.168.1.10:8080', source: 'saved' },
   );
+});
+
+// ---- экран первого запуска (ADR 0019): показывается, только если до старта ----
+// не было settings.json, и один раз за запуск. С 02.10 по 20.12 он не показывался
+// вовсе: закреплённый ID ПК сохранялся в settings.json при первом старте, а признак
+// считался по наличию этого же файла.
+
+test('первый запуск: только когда файла настроек не было, и до подтверждения', () => {
+  assert.equal(isFirstRun({ settingsFileExisted: false }), true, 'чистый профиль — первый запуск');
+  assert.equal(isFirstRun({ settingsFileExisted: false, confirmed: true }), false, 'после «Продолжить» экран не возвращается');
+  assert.equal(isFirstRun({ settingsFileExisted: true }), false, 'файл был (в т.ч. записан прошлой версией) — не первый запуск');
+  assert.equal(isFirstRun({}), false, 'неизвестное состояние окном первого запуска не считается');
+});
+
+test('первый запуск: main считает признак до записи settings.json и не по наличию файла', () => {
+  const main = read('main.mjs');
+  const body = main.slice(main.indexOf('function loadSettings() {'), main.indexOf('function saveSettings() {'));
+  assert.ok(body, 'loadSettings найден');
+  const asked = body.indexOf('settingsFileExistedAtBoot = fs.existsSync(settingsPath)');
+  const saved = body.indexOf('saveSettings()');
+  assert.ok(asked !== -1, 'признак снимается в loadSettings');
+  assert.ok(saved === -1 || asked < saved, 'признак снимается ДО первой записи settings.json');
+  assert.doesNotMatch(main, /firstRun: !fs\.existsSync\(settingsPath\)/, 'признак по наличию файла после записи всегда ложен');
+  assert.match(main, /firstRun: firstRun\(\)/);
+});
+
+test('первый запуск: «Продолжить» доходит до main — мост, обработчик с проверкой отправителя, словари', () => {
+  const preload = read('preload.cjs');
+  assert.match(preload, /firstRunDone: \(\) => ipcRenderer\.invoke\('enot:firstRunDone'\)/);
+  assert.match(read('main.mjs'), /ipcMain\.handle\('enot:firstRunDone', \(e\) => \{ guard\(e\); firstRunConfirmed = true; return \{ ok: true \}; \}\);/);
+  const html = read('renderer/index.html');
+  assert.match(html, /<button id="btn-firstrun-continue" class="cta" data-i18n="firstRun\.continue">/);
+  const js = read('renderer/settings.js');
+  assert.match(js, /\$\('btn-firstrun-continue'\)\.addEventListener\('click', finishFirstRun\)/);
+  assert.match(js, /if \(open\.id === 'firstrun-overlay'\) \{ finishFirstRun\(\); return; \}/, 'Escape на экране первого запуска тоже подтверждает его');
+  assert.match(js, /async function finishFirstRun\(\) \{[\s\S]*?await enot\.firstRunDone\(\);[\s\S]*?closeOverlay\(\$\('firstrun-overlay'\)\);/);
+  for (const locale of ['ru', 'en']) {
+    assert.match(read(`locales/${locale}.mjs`), /"firstRun\.continue": "[^"]+",/);
+  }
 });

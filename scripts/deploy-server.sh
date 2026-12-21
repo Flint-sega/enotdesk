@@ -88,8 +88,12 @@ if ! "${SSH[@]}" "$DEST" "mkdir -p '$REMOTE_DIR'"; then
 fi
 "${SCP[@]}" "$TMP/app.tar.gz" "$DEST:$REMOTE_TAR" || die "scp tarball не удался"
 "${SCP[@]}" "$ROOT/scripts/install-server.sh" "$DEST:$REMOTE_INSTALLER" || die "scp install-server.sh не удался"
+# deploy.env — права 0600 с момента появления на сервере: пустой файл создаётся с 0600
+# до передачи, scp пишет в уже существующий файл (режим сохраняется). Раньше файл
+# приходил с правами по umask (0644) и до отдельного chmod лежал читаемым всем —
+# при внешнем TURN там учётка и пароль (ревью 20.12, R7-02).
+"${SSH[@]}" "$DEST" "install -m 0600 /dev/null '$REMOTE_ENVFILE'" || die "не удалось создать deploy.env с правами 0600 на сервере"
 "${SCP[@]}" "$ENV_FILE_LOCAL" "$DEST:$REMOTE_ENVFILE" || die "scp deploy.env не удался"
-"${SSH[@]}" "$DEST" "chmod 600 '$REMOTE_ENVFILE'" || die "не удалось выставить 0600 на deploy.env"
 
 REMOTE_LOG="$REMOTE_DIR/install.log"
 REMOTE_RC="$REMOTE_DIR/install.rc"

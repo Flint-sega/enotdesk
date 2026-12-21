@@ -40,3 +40,23 @@ test('хвостовой слэш срезается, пробелы обрез�
   assert.deepEqual(normalizeServerUrl('  https://enot.example.com/  '), { ok: true, url: 'https://enot.example.com' });
   assert.deepEqual(normalizeServerUrl('http://127.0.0.1:8080/'), { ok: true, url: 'http://127.0.0.1:8080' });
 });
+
+// Ревью 20.12 (R4-02): адрес — это origin. Путь, запрос и якорь раньше сохранялись и
+// попадали только в REST (WS строился от корня), логин с паролем в адресе проходил.
+
+test('адрес страницы вместо адреса сервера приводится к серверу: путь, запрос и якорь отбрасываются', () => {
+  assert.deepEqual(normalizeServerUrl('https://enot.example.com/downloads'), { ok: true, url: 'https://enot.example.com' });
+  assert.deepEqual(normalizeServerUrl('https://enot.example.com/?lang=en#top'), { ok: true, url: 'https://enot.example.com' });
+  assert.deepEqual(normalizeServerUrl('http://127.0.0.1:8080/operator'), { ok: true, url: 'http://127.0.0.1:8080' });
+});
+
+test('логин с паролем в адресе отклоняются — подключиться с ними клиент всё равно не может', () => {
+  assert.deepEqual(normalizeServerUrl('https://user:pass@enot.example.com'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(normalizeServerUrl('https://user@enot.example.com'), { ok: false, reason: 'invalid' });
+});
+
+test('из нормализованного адреса REST и сигнальный WS получаются на одном origin', () => {
+  const { url } = normalizeServerUrl('https://enot.example.com/downloads/');
+  assert.equal(new URL('/api/v1/health', url).origin, url);
+  assert.equal(new URL('/signal', url).pathname, '/signal');
+});

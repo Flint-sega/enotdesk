@@ -12,9 +12,12 @@ function fakeEl(id) {
     textContent: '',
     innerHTML: '',
     value: 'operator',
+    checked: false,
     disabled: false,
     classList: { add() {}, remove() {}, toggle() {} },
-    addEventListener() {},
+    handlers: {},
+    addEventListener(type, fn) { (this.handlers[type] ??= []).push(fn); },
+    dispatch(type) { return Promise.all((this.handlers[type] ?? []).map((fn) => fn({ target: this, preventDefault() {} }))); },
   };
 }
 globalThis.document = { getElementById: (id) => els.get(id) ?? null };
@@ -83,4 +86,35 @@ test('renderTeam: 403 — честное «только админ», не ош�
 test('teamRoute/bindTeam вызываются без исключений (панель может отсутствовать)', () => {
   assert.doesNotThrow(() => teamRoute({ api: stubApi({}), t }));
   assert.doesNotThrow(() => bindTeam({ api: stubApi({}), t, showOnly: () => {} }));
+});
+
+// ADR 0039: выключатель помощи по ссылке. Сервер применяет смену сразу — открытая
+// страница обязана узнать о ней от панели (onGuestHelpChange), а не после перезагрузки.
+test('выключатель помощи по ссылке: успех сервера вызывает onGuestHelpChange, отказ — возвращает галочку и молчит', async () => {
+  const posts = [];
+  const securityApi = (status) => async (method, path, body) => {
+    if (path === '/settings/security' && method === 'POST') { posts.push(body); return { status, body: status === 200 ? { ok: true } : { error: { message: 'nope' } } }; }
+    return { status: 404, body: {} };
+  };
+  for (const id of ['view-team', 'team-error', 'team-allow-guest-help', 'team-security', 'team-require-admin-totp', 'team-guest-help-locked']) els.set(id, fakeEl(id));
+  const seen = [];
+  const api = securityApi(200);
+  bindTeam({ api, t, showOnly: () => {}, onGuestHelpChange: (enabled) => seen.push(enabled) });
+  const box = els.get('team-allow-guest-help');
+
+  box.checked = false;
+  await box.dispatch('change');
+  assert.deepEqual(posts, [{ guestHelp: false }], 'серверу ушла смена выключателя');
+  assert.deepEqual(seen, [false], 'страница узнала о выключении сразу');
+  assert.equal(box.disabled, false);
+
+  els.set('team-allow-guest-help', fakeEl('team-allow-guest-help'));
+  const before = seen.length;
+  bindTeam({ api: securityApi(500), t, showOnly: () => {}, onGuestHelpChange: (enabled) => seen.push(enabled) });
+  const box2 = els.get('team-allow-guest-help');
+  box2.checked = true;
+  await box2.dispatch('change');
+  assert.equal(box2.checked, false, 'отказ сервера — галочка вернулась');
+  assert.equal(seen.length, before, 'отказ сервера страницу не меняет');
+  assert.equal(els.get('team-error').textContent, 'nope');
 });

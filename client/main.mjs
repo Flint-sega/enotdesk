@@ -18,7 +18,7 @@ import { createInputPipeline } from './lib/input-pipeline.mjs';
 import { createInputArbiter } from './lib/input-arbiter.mjs';
 import { INPUT_KEYS, GUEST_INVITE_RE } from './lib/protocol.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
-import { resolveServerUrl, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
+import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
 import { safeCode, resolveInstallSource, buildInstallScript, installWorkRoot, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
 import { parseJoinLink, reportJoin, joinServerDecision } from './lib/join.mjs';
 import { parseInviteLink } from './lib/invite-link.mjs';
@@ -207,6 +207,11 @@ const BRIDGE_CAPTURE = (process.platform === 'linux' || process.platform === 'da
 let win = null;
 let settingsPath = null;
 let settings = { serverUrl: DEFAULT_SERVER_URL, allowInsecureHttp: false, locale: null, hostId: null };
+// Первый запуск: был ли settings.json до старта (заполняется в loadSettings ДО
+// записи файла) и подтвердил ли его рендерер («Продолжить»).
+let settingsFileExistedAtBoot = true;
+let firstRunConfirmed = false;
+const firstRun = () => isFirstStartup({ settingsFileExisted: settingsFileExistedAtBoot, confirmed: firstRunConfirmed });
 
 // Закреплённый ID ПК (просьба владельца, приёмка 02.10): 9 цифр, генерируется
 // один раз и живёт в settings.json — переустановка/снос профиля меняет его,
@@ -455,8 +460,11 @@ let windowRectAt = 0;      // момент последнего обновлен
 
 function loadSettings() {
   let savedUrl = null;
+  settingsPath = path.join(app.getPath('userData'), 'settings.json');
+  // Первый запуск считаем по отсутствию файла ДО его записи: закреплённый ID ПК
+  // сохраняется сразу (ниже), и позже файл уже есть у всех.
+  settingsFileExistedAtBoot = fs.existsSync(settingsPath);
   try {
-    settingsPath = path.join(app.getPath('userData'), 'settings.json');
     // Срезаем BOM, если файл писался Windows PowerShell 5.1 (Set-Content -Encoding
     // UTF8 ставит BOM, JSON.parse на нём падает — ревью 28.09).
     const text = fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '');
@@ -785,6 +793,32 @@ function stopSignal() {
   inputArbiter.reset(); // операторы сеанса ушли вместе с ним (W-C4)
 }
 
+// Сеанс помощи закончился для этого окна — решением сервера или оператора,
+// обрывом, таймаутом, кнопкой «Завершить»: запрет сна живёт ровно с сеансом
+// (иначе Windows не засыпает, пока клиент открыт, — ревью 20.12). Сам stopSignal()
+// остаётся чистым: им же перезапускают сигналинг внутри того же сеанса
+// (startSignal), и там запрет сна снимать нельзя.
+function finishSignal() {
+  keepAwake.release();
+  stopSignal();
+}
+
+// Heartbeat хоста раз в 5 с. Заодно — проверка жизни соединения (ping/pong, см.
+// signal.mjs): «тихо мёртвый» сокет раньше не давал close-события минутами, и ворота
+// ввода оставались открытыми после того, как сервер уже завершил сеанс по грейсу.
+function startHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(() => {
+    if (!signal) return;
+    if (!signal.alive()) {
+      bootLog.write('main', 'сигналинг не отвечает на ping — соединение мертво, разрываем');
+      signal.terminate();
+      return;
+    }
+    signal.heartbeat();
+  }, 5000);
+}
+
 // Грейс-переподключение сигналинга (ADR 0013, живой сеанс 28.09 / W-A9): физический
 // обрыв сети не даёт ни серверу close-события, ни клиенту — сокет «тихо мёртв».
 // Вместо мгновенного локального конца утверждённого сеанса участник рвётся теми же
@@ -805,7 +839,7 @@ function scheduleSignalReconnect(auth, role) {
   if (!windowMs || windowMs <= 0) {
     // сервер настроен fail-closed (ENOT_GRACE_MS=0) — грейса нет и не будет
     sendToRenderer('enot:signal', { type: 'ended', reason: 'signal-lost' });
-    stopSignal();
+    finishSignal();
     api.clearSessionTokens();
     return;
   }
@@ -813,7 +847,7 @@ function scheduleSignalReconnect(auth, role) {
   if (Date.now() - reconnectStartedAt > windowMs) {
     reconnectStartedAt = 0;
     sendToRenderer('enot:signal', { type: 'ended', reason: 'signal-lost' });
-    stopSignal();
+    finishSignal();
     api.clearSessionTokens();
     return;
   }
@@ -832,7 +866,7 @@ function scheduleSignalReconnect(auth, role) {
       reconnectGraceMs = typeof ready.graceMs === 'number' ? ready.graceMs : reconnectGraceMs;
       reconnectStartedAt = 0;
       if (role === 'host') {
-        heartbeatTimer = setInterval(() => signal?.heartbeat(), 5000);
+        startHeartbeat();
         if (powerBlockerId === null) powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
       }
     } catch (e) {
@@ -840,7 +874,7 @@ function scheduleSignalReconnect(auth, role) {
         // сервер честно ответил «сеанса нет» — ретраиться бессмысленно
         reconnectStartedAt = 0;
         sendToRenderer('enot:signal', { type: 'ended', reason: 'signal-lost' });
-        stopSignal();
+        finishSignal();
         api.clearSessionTokens();
         return;
       }
@@ -882,7 +916,7 @@ function wireSignal(client, auth, role) {
       }
       // Разрыв сигналинга завершает сеанс локально, fail closed (R15.2/R16)
       sendToRenderer('enot:signal', { type: 'ended', reason: msg.type === 'ended' ? msg.reason : 'signal-lost' });
-      stopSignal();
+      finishSignal();
       api.clearSessionTokens();
       return;
     }
@@ -907,7 +941,7 @@ function startSignal(params) {
     // повторная подача здесь сбрасывала бы approved (гонка ready+approved).
     reconnectGraceMs = typeof ready.graceMs === 'number' ? ready.graceMs : null;
     if (role === 'host') {
-      heartbeatTimer = setInterval(() => signal?.heartbeat(), 5000);
+      startHeartbeat();
       // Активный сеанс помощи: не даём ОС/Электрону усыплять приложение и душить
       // таймеры/рендер (класс зависаний из находки №9 — окно перестаёт отвечать
       // и рисовать, heartbeat'ы встают).
@@ -917,7 +951,7 @@ function startSignal(params) {
   }).catch((e) => {
     // неудачное открытие WS не должно зажимать роль: иначе окно навсегда
     // отвечает «уже идёт сеанс» при смене роли (ревью GLM-5.3 v0.3.0)
-    stopSignal();
+    finishSignal();
     throw e;
   });
 }
@@ -1109,6 +1143,7 @@ function chatWidgetIncoming(text) {
 // только «запомнить меня» (operator-preload.cjs).
 let operatorWin = null;
 let operatorOrigin = null;     // origin сервера, чью страницу показывает окно
+let operatorUrl = null;        // адрес, который окно показывает сейчас (перезагрузка после краша)
 let operatorCredsLoaded = false; // креды отдаются странице один раз за загрузку
 const OPERATOR_PARTITION = 'enot-operator';
 let operatorSessionReady = false;
@@ -1158,7 +1193,7 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
   if (operatorWin && !operatorWin.isDestroyed() && operatorOrigin === urls.origin) {
     // та же страница с другим #guest=…: это не перезагрузка, а смена адреса при
     // живом окне — страницу в сеансе она не прерывает (см. hashchange в web/operator.mjs)
-    if (inviteToken || guestInvite) operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
+    if (inviteToken || guestInvite) { operatorUrl = target; operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ }); }
     if (operatorWin.isMinimized()) operatorWin.restore();
     operatorWin.focus();
     operatorStatus({ state: 'open' });
@@ -1196,6 +1231,7 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
       spellcheck: false,
     },
   });
+  const thisWin = operatorWin;
   const wc = operatorWin.webContents;
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   const guardNav = (e, url) => { if (!isAllowedNavigation(url, operatorOrigin)) e.preventDefault(); };
@@ -1215,6 +1251,12 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
   });
   wc.on('render-process-gone', (_e, details) => {
     bootLog.write('operator', `render-process-gone ${JSON.stringify(details)}`);
+    // cleaned — штатная выгрузка (закрытие окна, смена процесса), а не краш
+    if (details.reason === 'cleaned' || operatorWin !== thisWin) return;
+    void offerReloadAfterCrash(thisWin, 'crash.operator.message', 'crash.operator.detail', () => {
+      if (thisWin.isDestroyed()) return;
+      thisWin.loadURL(operatorUrl).catch(() => { /* did-fail-load уже сообщил */ });
+    });
   });
   wc.on('context-menu', (_e, params) => {
     if (!params.isEditable) return;
@@ -1225,14 +1267,37 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
       { label: t('menu.selectAll'), role: 'selectAll' },
     ]).popup({ window: operatorWin });
   });
-  const thisWin = operatorWin;
   operatorWin.on('closed', () => {
-    if (operatorWin === thisWin) { operatorWin = null; operatorOrigin = null; }
+    if (operatorWin === thisWin) { operatorWin = null; operatorOrigin = null; operatorUrl = null; }
     operatorStatus({ state: 'closed' });
   });
+  operatorUrl = target;
   operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
   operatorStatus({ state: 'open', version: probe.version });
   return { ok: true, version: probe.version };
+}
+
+// Рендерер окна упал: своего содержимого у окна больше нет, и тёмный прямоугольник
+// ничего не объясняет. Честный выход — системный диалог с двумя действиями:
+// перезагрузить страницу (сеанс связи уже прерван — соединение RTC жило в упавшей
+// странице) или закрыть окно. Диалог недоступен — окно закрываем.
+async function offerReloadAfterCrash(target, messageKey, detailKey, reload) {
+  try {
+    const r = await dialog.showMessageBox(target, {
+      type: 'warning',
+      message: t(messageKey),
+      detail: t(detailKey),
+      buttons: [t('crash.reload'), t('crash.close')],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (r.response === 0) reload();
+    else if (!target.isDestroyed()) target.close();
+  } catch {
+    if (target.isDestroyed()) return;
+    try { target.close(); } catch { /* уже закрывается */ }
+  }
 }
 
 // Помощь по ссылке без аккаунта (ADR 0039): ссылка на сервер из настроек
@@ -1298,7 +1363,10 @@ function registerIpc() {
     destroyChatWidget();
   });
 
-  ipcMain.handle('enot:getSettings', (e) => { guard(e); return { serverUrl: settings.serverUrl, allowInsecureHttp: settings.allowInsecureHttp, locale: settings.locale, firstRun: !fs.existsSync(settingsPath), version: app.isPackaged ? app.getVersion() : pkg.version }; });
+  ipcMain.handle('enot:getSettings', (e) => { guard(e); return { serverUrl: settings.serverUrl, allowInsecureHttp: settings.allowInsecureHttp, locale: settings.locale, firstRun: firstRun(), version: app.isPackaged ? app.getVersion() : pkg.version }; });
+  // «Продолжить» на экране первого запуска: подтверждение живёт в памяти процесса —
+  // со следующего старта settings.json уже есть, и экран не возвращается
+  ipcMain.handle('enot:firstRunDone', (e) => { guard(e); firstRunConfirmed = true; return { ok: true }; });
 
   // «Запомнить меня» на входе оператора: пароль хранится ТОЛЬКО шифротекстом
   // safeStorage (DPAPI/Keychain/keyring; Linux basic_text = как «нет») в файле
@@ -1572,7 +1640,7 @@ function registerIpc() {
     return { url: body.url, name: body.name ?? name, size: body.size ?? bytes.length };
   });
 
-  ipcMain.handle('enot:closeSignal', (e) => { guard(e); stopSignal(); return { ok: true }; });
+  ipcMain.handle('enot:closeSignal', (e) => { guard(e); finishSignal(); return { ok: true }; });
 
   // systemPicked: на Wayland список — то, что человек уже выбрал в окне GNOME
   ipcMain.handle('enot:sources', async (e) => { guard(e); return { items: await listSources(), systemPicked: isWaylandSession() }; });
@@ -1795,18 +1863,27 @@ function createWindow() {
   // «Окно не молчит» (лаба 05.10): packaged-отказ рендерера раньше был немым —
   // пустое окно без единой строки в логах, дефект искали неделю. Все жизненные
   // события главного окна идут в svc-diag; краш рендерера — один честный
-  // автоперезапуск страницы.
+  // автоперезапуск страницы, повторный краш — системный диалог вместо тёмного окна.
   let rendererReloaded = false;
   win.webContents.on('render-process-gone', (e, details) => {
     svcDiag.write('win', `render-process-gone ${JSON.stringify(details)}`);
     bootLog.write('win', `render-process-gone ${JSON.stringify(details)}`);
     console.error('render-process-gone:', JSON.stringify(details));
-    if (!rendererReloaded && !win.isDestroyed()) {
+    if (win.isDestroyed()) return;
+    if (!rendererReloaded) {
       rendererReloaded = true;
       svcDiag.write('win', 'auto-reload после краша рендерера');
       bootLog.write('win', 'auto-reload после краша рендерера');
       win.webContents.reload();
+      return;
     }
+    // автоперезапуск уже был и не помог — человек выбирает: перезагрузить или закрыть
+    svcDiag.write('win', 'повторный краш рендерера — диалог');
+    bootLog.write('win', 'повторный краш рендерера — диалог');
+    rendererReloaded = false; // после решения человека счёт автоперезапусков начинается заново
+    void offerReloadAfterCrash(win, 'crash.host.message', 'crash.host.detail', () => {
+      if (!win.isDestroyed()) win.webContents.reload();
+    });
   });
   win.webContents.on('did-fail-load', (e, code, desc, url, isMain) => {
     if (!isMain) return; // ошибки подресурсов не убивают страницу
@@ -2304,15 +2381,17 @@ app.whenReady().then(() => {
   bootLog.write('main', 'app ready');
   if (!gotLock) return; // второй экземпляр уже уходит через app.quit()
   if (SMOKE) {
-    // Скриншот главного экрана: не first-run, иначе модалки закрывают окно.
+    // Скриншот главного экрана: не first-run (иначе модалки закрывают окно).
     // EDESK_SMOKE_FIRSTRUN=1 — наоборот, изолированный профиль первого запуска
     // (см. setPath выше): settings.json не создаём, чтобы firstRun был честным.
+    // Файл пустой: адрес сервера в смоук собирается как у пользователя (файл
+    // рядом с exe → вшитый → дефолт), а не перекрывался «сохранённым» дефолтом.
     if (process.env.EDESK_SMOKE_FIRSTRUN !== '1') {
       try {
         const p = path.join(app.getPath('userData'), 'settings.json');
         if (!fs.existsSync(p)) {
           fs.mkdirSync(path.dirname(p), { recursive: true });
-          fs.writeFileSync(p, JSON.stringify({ serverUrl: DEFAULT_SERVER_URL }));
+          fs.writeFileSync(p, '{}');
         }
       } catch { /* smoke: честный скриншот first-run, если записать не вышло */ }
     }
@@ -2421,7 +2500,7 @@ if (IDLE_MINUTES > 0) {
       if (api.hostSessionId && api.hostToken) {
         api.request('session.end', { sessionId: api.hostSessionId, asHost: true, reason: 'idle' }).catch(() => {});
       }
-      stopSignal();
+      finishSignal();
       return;
     }
     if (!idleWarned) {

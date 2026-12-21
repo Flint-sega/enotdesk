@@ -10,6 +10,17 @@ import { toCsv } from '../client/lib/csv.mjs';
 const PAGE = 20;
 const CSV_LIMIT = 1000;
 
+// Код из журнала (состояние или причина завершения сеанса) — словами из словаря
+// (ключ: префикс, точка, код): история читается людьми, и технический код в строке
+// ничего не объясняет. Строки end.* не подходят — они написаны от лица получателя
+// помощи в момент события. Неизвестный код показывается как есть, пустой — прочерк.
+export function journalWord(t, prefix, code) {
+  if (!code) return '—';
+  const key = `${prefix}.${code}`;
+  const text = t(key);
+  return text === key ? code : text;
+}
+
 export function bindRecords({ api, t, getLocale, showOnly, $, getRole = () => null }) {
   const pages = { contacts: 0, history: 0, audit: 0 };
   let contactsQuery = '';
@@ -131,8 +142,8 @@ export function bindRecords({ api, t, getLocale, showOnly, $, getRole = () => nu
 
   const when = (iso) => new Date(iso).toLocaleString(getLocale());
   const renderHistory = () => renderTimeList('history', '/history', 'history.empty', {
-    title: (it) => t('history.item', { id: it.id, state: it.state }),
-    sub: (it) => t('history.sub', { operator: it.operatorName ?? t('history.operatorDefault'), date: when(it.createdAt), reason: it.endReason ?? '—' }),
+    title: (it) => t('history.item', { id: it.id, state: journalWord(t, 'history.state', it.state) }),
+    sub: (it) => t('history.sub', { operator: it.operatorName ?? t('history.operatorDefault'), date: when(it.createdAt), reason: journalWord(t, 'history.end', it.endReason) }),
   });
   // понятное название действия из словаря; неизвестный код показывается как есть
   const actionName = (code) => {

@@ -37,7 +37,21 @@ const CONNECT_ROLES = ['admin', 'operator'];
 // честно требует повторного входа.
 let token = null;
 let guestToken = null;
-const guestHelp = document.body.dataset.guestHelp === '1';
+// Помощь по ссылке без аккаунта (ADR 0039): страница получает значение при отдаче,
+// а смену выключателя в панели применяет сразу — и эта страница, и другие вкладки
+// этого браузера (BroadcastChannel — только тот же источник). В чужом браузере
+// поле исчезнет при перезагрузке; до того сервер честно откажет кодом.
+let guestHelp = document.body.dataset.guestHelp === '1';
+const guestHelpChannel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('enotdesk-operator');
+function setGuestHelp(enabled) {
+  guestHelp = enabled === true;
+  document.body.dataset.guestHelp = guestHelp ? '1' : '0';
+  const form = $('guest-form');
+  if (form) { if (guestHelp) show(form); else hide(form); }
+}
+guestHelpChannel?.addEventListener('message', (e) => {
+  if (e.data?.type === 'guest-help' && typeof e.data.enabled === 'boolean') setGuestHelp(e.data.enabled);
+});
 
 function parseGuestInvite(input) {
   let code = input.trim();
@@ -1811,7 +1825,11 @@ function wire() {
     showConnectForm();
   });
   // Панель команды: монтируем один раз (формы/кнопки внутри view-team).
-  bindTeam({ api, t, showOnly, getMe, getLocale, onOpenMachines: () => showMachines() });
+  bindTeam({
+    api, t, showOnly, getMe, getLocale, onOpenMachines: () => showMachines(),
+    // выключатель помощи по ссылке сработал на сервере — применяем сразу и сообщаем другим вкладкам
+    onGuestHelpChange: (enabled) => { setGuestHelp(enabled); guestHelpChannel?.postMessage({ type: 'guest-help', enabled }); },
+  });
 
   // B6 этап 1: адресная книга, история, журнал (паритет с desktop)
   records = bindRecords({ api, t, getLocale, showOnly, $, getRole: () => currentRole });

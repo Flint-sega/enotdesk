@@ -33,6 +33,7 @@ document.addEventListener('keydown', (e) => {
   const open = [...document.querySelectorAll('.overlay:not(.hidden)')].pop();
   if (!open) return;
   e.preventDefault();
+  if (open.id === 'firstrun-overlay') { finishFirstRun(); return; }
   closeOverlay(open);
 });
 
@@ -205,8 +206,18 @@ export async function openFirstRun() {
   await runFirstRunCheck();
 }
 
+// «Продолжить» (и Escape): экран закрывается и подтверждается в main — за этот
+// запуск он больше не вернётся, со следующего старта settings.json уже есть.
+async function finishFirstRun() {
+  try {
+    await enot.firstRunDone();
+  } catch { /* окно закрываем и без подтверждения — экран просто покажется ещё раз */ }
+  closeOverlay($('firstrun-overlay'));
+}
+$('btn-firstrun-continue').addEventListener('click', finishFirstRun);
 $('btn-firstrun-check').addEventListener('click', runFirstRunCheck);
 $('btn-firstrun-settings').addEventListener('click', async () => {
   closeOverlay($('firstrun-overlay'));
+  enot.firstRunDone().catch(() => {});
   await openSettings();
 });
