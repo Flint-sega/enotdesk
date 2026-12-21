@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -311,6 +312,37 @@ test('watch-server check: URL пинга не попадает в аргумен
   assert.match(pingFn, /printf 'url = "%s%s"\\n' "\$1" "\$2" \| curl .* -K -/);
   assert.doesNotMatch(pingFn, /curl[^|]*"\$1"/);
   t.diagnostic('ping_hc передаёт URL через конфиг curl на stdin');
+});
+
+test('watch-server check: порт TURN — открытый проходит, закрытый даёт тревогу; на macOS проверяется nc, а не /dev/tcp', { skip }, async (t) => {
+  // На MacBook-наблюдателе (macOS 15.8, bash 3.2) «exec 3<>/dev/tcp/…» при удачном подключении
+  // убивает процесс (код 137): открытый порт 3478 показывался «не отвечает» (21.12.2026).
+  const src = fs.readFileSync(WATCH, 'utf8');
+  const fn = src.slice(src.indexOf('c_tcp() {'), src.indexOf('c_remote() {'));
+  assert.match(fn, /\[ "\$\(uname -s\)" = Darwin \] && command -v nc/);
+  assert.match(fn, /nc -z -G 5 "\$host" "\$port"/);
+  assert.match(fn, /bash -c 'exec 3<>"\/dev\/tcp\/\$1\/\$2"'/, 'на Linux и без nc — /dev/tcp');
+
+  const s = stand(t);
+  const h = await fakeHttp(t);
+  dump(s.backups, 'enotdesk-', 4);
+  const cfg = (tcp) => conf(s.dir, [`WATCH_URL=${h.base}`, 'WATCH_SSH=root@server', `WATCH_SSH_BIN=${s.ssh}`,
+    `WATCH_TCP=${tcp}`, `WATCH_PING_CHECK=${h.base}/ping/t`, 'WATCH_RETRY_SEC=0', 'WATCH_DISK_MAX=100']);
+  const esc = (x) => x.replace(/[.]/g, '\\.');
+  const open = h.base.replace('http://', ''); // 127.0.0.1:<порт> поддельного health-сервера
+  let r = await run('bash', [WATCH, 'check', cfg(open)], s.env);
+  assert.equal(r.code, 0, r.stdout.toString() + r.stderr);
+  assert.match(h.pings.at(-1).body, new RegExp(`порт ${esc(open)}: открыт`));
+
+  // закрытый порт: слушатель подняли и погасили — номер свободен, никто не отвечает
+  const probe = net.createServer();
+  await new Promise((res) => probe.listen(0, '127.0.0.1', res));
+  const shut = `127.0.0.1:${probe.address().port}`;
+  await new Promise((res) => probe.close(res));
+  r = await run('bash', [WATCH, 'check', cfg(shut)], s.env);
+  assert.equal(r.code, 1);
+  assert.equal(h.pings.at(-1).url, '/ping/t/fail');
+  assert.match(h.pings.at(-1).body, new RegExp(`СБОЙ порт ${esc(shut)}: не отвечает`));
 });
 
 test('watch-server pull: копия age в папке, старые сверх WATCH_KEEP удалены, пинг копии', { skip }, async (t) => {

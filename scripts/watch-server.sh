@@ -109,7 +109,16 @@ c_tls() { # $1 — хост[:порт]; цепочку уже проверил c
 }
 
 c_tcp() { # $1 — хост:порт
-  if tmo 6 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${1%:*}" "${1##*:}" 2>/dev/null; then echo открыт; else echo "не отвечает"; return 1; fi
+  local host=${1%:*} port=${1##*:} ok=1
+  if [ "$(uname -s)" = Darwin ] && command -v nc >/dev/null 2>&1; then
+    # macOS: у bash 3.2 «exec 3<>/dev/tcp/…» при удавшемся подключении процесс убивается (код 137),
+    # и открытый порт показывался «не отвечает» (наблюдатель на MacBook, 21.12.2026).
+    # nc из системы: -z — без данных, -G — таймаут подключения (есть только в nc macOS).
+    tmo 8 nc -z -G 5 "$host" "$port" >/dev/null 2>&1 && ok=0
+  else
+    tmo 6 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null && ok=0
+  fi
+  if [ "$ok" = 0 ]; then echo открыт; else echo "не отвечает"; return 1; fi
 }
 
 c_remote() { # ssh status: диск и возраст дампов
