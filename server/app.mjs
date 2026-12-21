@@ -2775,7 +2775,8 @@ export function createServer(opts = {}) {
         if (nowMv > rt.sigReset) { rt.sigReset = nowMv + SIGNAL_WINDOW_MS; rt.sigCount = 0; }
         rt.sigCount += 1;
         if (rt.sigCount > SIGNAL_MAX) return ws.close(1008, 'slow-consumer');
-        const state = ['spawning', 'connecting', 'running', 'error', 'off'].includes(msg.state) ? msg.state : 'error';
+        // paused — клиент помощи нажал «Скрыть экран» (приёмка 21.12)
+        const state = ['spawning', 'connecting', 'running', 'error', 'off', 'paused'].includes(msg.state) ? msg.state : 'error';
         const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 60) : '';
         const helperState = typeof msg.helper?.state === 'string' ? msg.helper.state.slice(0, 30) : '';
         const helperDisplayOff = typeof msg.helper?.displayOff === 'boolean' ? msg.helper.displayOff : null;
