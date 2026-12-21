@@ -51,7 +51,7 @@ main{flex:1;width:100%;max-width:1280px;margin:0 auto;padding:28px 24px 44px}
 .ws-panel>.card>.lead{margin-bottom:4px}
 .ws-panel>.card>h1+.btn,.ws-panel>.card>.lead+.btn{margin-top:10px}
 /* tabs replace the old back and cross links inside sections */
-#btn-contacts-back,#btn-history-back,#btn-audit-back,#btn-nav-connect,#btn-nav-connect2,#btn-nav-machines2,#btn-history-audit,#btn-audit-history{display:none!important}
+#btn-contacts-back,#btn-history-back,#btn-audit-back,#btn-nav-connect,#btn-nav-connect2,#btn-nav-machines2{display:none!important}
 .card{padding:24px;background:var(--panel)}
 .card + .card{margin-top:16px}
 .auth-card{max-width:440px;margin:9vh auto 0;display:flex;flex-direction:column;gap:14px;background:linear-gradient(180deg,rgba(26,238,178,.07),rgba(26,238,178,.02) 46%),var(--panel);border-color:rgba(26,238,178,.24);box-shadow:var(--top-hl),0 0 0 1px rgba(26,238,178,.08),0 0 60px rgba(26,238,178,.10),var(--shadow-card)}
@@ -502,7 +502,6 @@ video.fit-cover{object-fit:cover}
       <section id="view-history" class="card hidden">
         <h1 data-i18n="history.title">История сеансов</h1>
         <button id="btn-history-back" class="btn ghost" type="button" data-i18n="web.team.backConnect">К подключению</button>
-        <button id="btn-history-audit" class="btn ghost hidden" type="button" data-i18n="op.paneAudit">Журнал</button>
         <div class="records-tools">
           <button id="history-csv" class="btn ghost sm" type="button" data-i18n="common.downloadCsv">Скачать CSV</button>
         </div>
@@ -543,7 +542,6 @@ video.fit-cover{object-fit:cover}
       <section id="view-audit" class="card hidden">
         <h1 data-i18n="audit.title">Журнал действий</h1>
         <button id="btn-audit-back" class="btn ghost" type="button" data-i18n="web.team.backConnect">К подключению</button>
-        <button id="btn-audit-history" class="btn ghost" type="button" data-i18n="op.paneHistory">История</button>
         <div class="records-tools">
           <button id="audit-csv" class="btn ghost sm" type="button" data-i18n="common.downloadCsv">Скачать CSV</button>
         </div>
