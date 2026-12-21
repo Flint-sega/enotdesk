@@ -70,9 +70,9 @@ test('quick-setup.sh: план dry-run (docker) предупреждает о п
   const qs = readFileSync(path.join(import.meta.dirname, '..', '..', 'scripts', 'quick-setup.sh'), 'utf8').replace(/\r\n/g, '\n');
   const plan = qs.slice(qs.indexOf('print_plan() {'), qs.indexOf('\n}\n', qs.indexOf('print_plan() {')));
   // обе языковые ветки плана: каждая оговорка под своим условием и только в docker-ветке плана
-  const tlsPort = [...plan.matchAll(/if \[ -n "\$TURN_TLS_PORT" \]; then\n\s+echo "  TURN\/TLS: +(порт|port) \$TURN_TLS_PORT\/tcp — [^"]+"\n\s+fi/g)];
+  const tlsPort = [...plan.matchAll(/if \[ -n "\$TURN_TLS_PORT" \]; then\n\s+echo " {2}TURN\/TLS: +(порт|port) \$TURN_TLS_PORT\/tcp — [^"]+"\n\s+fi/g)];
   assert.equal(tlsPort.length, 2, 'оговорка о порте TURN/TLS — в русской и английской ветках плана');
-  const listenIp = [...plan.matchAll(/if \[ -n "\$TURN_TLS_LISTEN_IP" \]; then\n\s+echo "  TURN listening-ip: \$TURN_TLS_LISTEN_IP — [^"]+"\n\s+fi/g)];
+  const listenIp = [...plan.matchAll(/if \[ -n "\$TURN_TLS_LISTEN_IP" \]; then\n\s+echo " {2}TURN listening-ip: \$TURN_TLS_LISTEN_IP — [^"]+"\n\s+fi/g)];
   assert.equal(listenIp.length, 2, 'оговорка о listening-ip — в русской и английской ветках плана');
   for (const m of [...tlsPort, ...listenIp]) {
     assert.ok(plan.indexOf('coturn)"') < plan.indexOf(m[0]), 'оговорки стоят в docker-ветке плана (после строки портов)');
