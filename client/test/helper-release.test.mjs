@@ -9,7 +9,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 const root = path.join(import.meta.dirname, '..', '..');
-const read = (p) => readFileSync(path.join(root, p), 'utf8');
+// CRLF-чекаут на Windows: якоря с \n ищутся по нормализованному тексту
+const read = (p) => readFileSync(path.join(root, p), 'utf8').replace(/\r\n/g, '\n');
 const main = read('helper/video/src/main.rs');
 const slice = (from, to) => {
   const a = main.indexOf(from);
