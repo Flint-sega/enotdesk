@@ -80,6 +80,8 @@ main{flex:1;width:100%;max-width:1280px;margin:0 auto;padding:28px 24px 44px}
 .video-box{position:relative;background:#020A08;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;box-shadow:var(--top-hl),var(--shadow-card)}
 video{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#020A08;touch-action:none}
 video.fit-cover{object-fit:cover}
+/* пояснение поверх чёрного поля, когда клиент скрыл экран: по центру и не перехватывает ввод */
+.video-note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;padding:12px;text-align:center;color:var(--text-2);font:500 15px/1.5 var(--font-mono)}
 .stage-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .status{color:var(--text-3);font:500 13px/1.5 var(--font-mono);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 /* полоса сеанса: статусов до четырёх — делить строку поровну и резать «…»
@@ -679,6 +681,7 @@ video.fit-cover{object-fit:cover}
     <div class="stage">
       <div class="video-box">
         <video id="remote-video" tabindex="0" autoplay playsinline disablepictureinpicture data-i18n-aria-label="web.aria.video" aria-label="Экран удалённого компьютера"></video>
+        <div id="op-remote-hidden" class="video-note hidden" role="status" data-i18n="web.video.hidden"></div>
       </div>
       <div class="stage-bar">
         <button id="btn-fullscreen" class="btn ghost" type="button" data-i18n="web.session.fullscreen">Во весь экран</button>

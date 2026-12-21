@@ -23,6 +23,9 @@ $('btn-pause-stream').addEventListener('click', () => {
   setVideoEnabled(state.localStream, !streamPaused);
   text($('btn-pause-stream'), streamPaused ? t('client.showScreen') : t('client.hideScreen'));
   text($('client-live-note'), streamPaused ? t('client.pausedNote') : '');
+  // Помощнику — пояснение вместо немого чёрного поля (приёмка 21.12): тем же
+  // статусом, что сбой захвата; снова показывает — running.
+  enot.captureStatus(streamPaused ? 'paused' : 'running', streamPaused ? 'host-hidden' : '').catch(() => {});
 });
 
 // Адаптивный битрейт (A3): решение по тем же rtc-stats принимает чистая
@@ -313,6 +316,9 @@ export function routeOperatorSignal(from, data) {
 // startHostRtc в «Не удалось начать» сразу после «Разрешить»)
 export async function attachOperator(claimId, name = '', { rejoin = false } = {}) {
   if (!claimId || typeof claimId !== 'string') return;
+  // Оператор (пере)подключился при скрытом экране: его страница свежая, статус
+  // ушёл раньше её — напоминаем, иначе чёрное поле без пояснения (приёмка 21.12)
+  if (streamPaused && state.localStream) enot.captureStatus('paused', 'host-hidden').catch(() => {});
   if (state.operators.has(claimId)) {
     // Повторный operator-joined того же claim (WS оператора (пере)подключился):
     // живой pc не трогаем; pc без ответа или упавший — пересоздаём с новым offer.
@@ -548,6 +554,10 @@ $('btn-switch-source').addEventListener('click', () => {
     pickEl.remove();
     const old = state.localStream;
     state.localStream = stream;
+    // На паузе новый источник тоже гасим: иначе «Сменить экран» при «Скрыть экран»
+    // показал бы помощнику новую картинку под подписью «оператор не видит экран»
+    // (приёмка 21.12, приватность)
+    setVideoEnabled(stream, !streamPaused);
     // Смена источника: track подменяется в КАЖДОМ персональном pc (мультиоператор)
     for (const op of state.operators.values()) {
       const videoSender = op.pc.getSenders().find((s) => s.track?.kind === 'video');

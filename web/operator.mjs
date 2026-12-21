@@ -395,6 +395,7 @@ function stopMedia() {
   $('remote-video').srcObject = null;
   clearRtcHold(); // сеанс закрыт — hold №15 не должен переживать его
   videoNote = null; // статус видео не протекает в следующий сеанс (v0.6)
+  showHostHidden(false); // подпись «скрыл экран» — тоже
   privacyDimmed = false;
   hide($('btn-privacy')); // privacy-кнопка не переживает сеанс
   const qp = $('quality-preset'); // пресет качества тоже не переживает сеанс
@@ -439,6 +440,12 @@ let videoNote = null;
 function setVideoStatus(note) {
   videoNote = note;
   if (note) showStatus(note);
+}
+// «Скрыть экран» у клиента помощи (приёмка 21.12): чёрные кадры приходили без
+// объяснения. Хост сообщает тем же статусом (machine-video: paused, а когда
+// снова показывает — running); страница кладёт подпись поверх поля.
+function showHostHidden(hidden) {
+  if (hidden) show($('op-remote-hidden')); else hide($('op-remote-hidden'));
 }
 function stopTimers() {
   clearInterval(sessionTimer); clearInterval(qualityTimer);
@@ -847,6 +854,9 @@ async function onSignal(msg) {
       text($('op-idle-note'), '');
       break;
     case 'machine-video':
+      // «Скрыть экран» у клиента: paused — подпись вместо немого чёрного поля;
+      // любой другой статус (снова running, сбой захвата) подпись снимает.
+      showHostHidden(msg.state === 'paused');
       // v0.6 (ADR 0027): статус хелпера. running — видео идёт (ontrack уже
       // очистил заметку); spawning/connecting — штатный старт (v0.6 fix ревью:
       // не показывать ложное «недоступно» ~13 с); error/off — честная причина
@@ -890,7 +900,9 @@ async function onSignal(msg) {
       if (!state.connect) break;
       stopSignalReconnect(); // сеанс завершён сервером — стучаться больше нечего
       hide($('op-idle-note')); // баннер простоя не протекает в следующий сеанс
-      const reason = endReasonText(msg.reason);
+      // Словарь end.* написан от лица получателя помощи: помощнику, чей запрос
+      // отклонили, «Вы отклонили запрос оператора» врёт (приёмка 21.12).
+      const reason = msg.reason === 'denied' ? t('op.end.denied') : endReasonText(msg.reason);
       showConnectForm(reason);
       break;
     }

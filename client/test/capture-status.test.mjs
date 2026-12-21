@@ -85,9 +85,52 @@ test('мост: enot:captureStatus проверяет отправителя и 
   assert.match(preload, /captureStatus: \(state, reason\) => ipcRenderer\.invoke\('enot:captureStatus', \{ state, reason \}\)/);
   const h = main.slice(main.indexOf("ipcMain.handle('enot:captureStatus'"), main.indexOf("ipcMain.handle('enot:sendSignal'"));
   assert.match(h, /^ipcMain\.handle\('enot:captureStatus', \(e, status\) => \{\s*guard\(e\);/);
-  assert.match(h, /\['connecting', 'running', 'error'\]\.includes\(status\?\.state\)/);
-  assert.match(h, /\['wayland-portal', 'capture-denied'\]\.includes\(status\?\.reason\)/);
+  assert.match(h, /\['connecting', 'running', 'error', 'paused'\]\.includes\(status\?\.state\)/);
+  assert.match(h, /\['wayland-portal', 'capture-denied', 'host-hidden'\]\.includes\(status\?\.reason\)/);
   assert.match(h, /signal\.sendMachineVideo\(/);
+});
+
+// «Скрыть экран» (приёмка 21.12): помощник видел немое чёрное поле, а «Сменить
+// экран» на паузе показывал ему новую картинку. Хост сообщает статус (machine-video:
+// paused / снова running), /operator пишет поверх поля, новый источник на паузе гасится.
+test('клиент помощи: «Скрыть экран» объясняет помощнику чёрное поле', () => {
+  const toggle = media.slice(media.indexOf("$('btn-pause-stream').addEventListener('click'"), media.indexOf('// Адаптивный битрейт'));
+  assert.match(toggle, /setVideoEnabled\(state\.localStream, !streamPaused\);[\s\S]*enot\.captureStatus\(streamPaused \? 'paused' : 'running', streamPaused \? 'host-hidden' : ''\)\.catch\(\(\) => \{\}\);/);
+  // оператор, (пере)подключившийся при скрытом экране, получает статус заново — до своего оффера
+  const attach = media.slice(media.indexOf('export async function attachOperator('), media.indexOf('function scheduleReattach'));
+  assert.match(attach, /^export async function attachOperator\([^)]*\) \{\s*if \(!claimId \|\| typeof claimId !== 'string'\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(streamPaused && state\.localStream\) enot\.captureStatus\('paused', 'host-hidden'\)\.catch\(\(\) => \{\}\);/);
+});
+
+test('клиент помощи: «Сменить экран» на паузе гасит новый источник (приватность)', () => {
+  const start = media.indexOf("$('btn-switch-source').addEventListener('click'");
+  const swap = media.slice(start);
+  const assigned = swap.indexOf('state.localStream = stream;');
+  const paused = swap.indexOf('setVideoEnabled(stream, !streamPaused);', assigned);
+  const replaced = swap.indexOf('replaceTrack(', assigned);
+  assert.ok(assigned > 0 && paused > assigned, 'новый поток сразу гасится на паузе');
+  assert.ok(paused < replaced, 'до подмены трека в pc операторов');
+});
+
+test('/operator: «Пользователь скрыл экран» — подпись поверх поля по статусу paused; ключи в ru и en', () => {
+  const operatorHtml = readFileSync(path.join(dir, '..', 'web', 'operator.html'), 'utf8');
+  assert.match(operatorHtml, /<video id="remote-video"[^\n]*<\/video>\s*<div id="op-remote-hidden" class="video-note hidden" role="status" data-i18n="web\.video\.hidden"><\/div>/);
+  // подпись лежит поверх видео и не перехватывает ввод помощника
+  assert.match(operatorHtml, /\.video-note\{[^}]*position:absolute[^}]*pointer-events:none[^}]*\}/);
+  assert.match(operator, /case 'machine-video':[\s\S]{0,400}showHostHidden\(msg\.state === 'paused'\);/);
+  assert.match(operator, /if \(hidden\) show\(\$\('op-remote-hidden'\)\); else hide\(\$\('op-remote-hidden'\)\);/);
+  assert.match(operator, /videoNote = null;[^\n]*\n\s*showHostHidden\(false\);/, 'подпись не протекает в следующий сеанс');
+  for (const k of ['web.video.hidden', 'op.end.denied']) {
+    assert.ok(ru[k] && en[k], `нет ключа ${k}`);
+  }
+  assert.equal(ru['web.video.hidden'], 'Пользователь скрыл экран');
+});
+
+test('/operator: помощнику при отказе клиента — «Пользователь отклонил запрос»', () => {
+  // словарь end.* написан от лица получателя помощи («Вы отклонили запрос оператора»)
+  const ended = operator.slice(operator.indexOf("case 'ended': {"), operator.indexOf("case 'error':", operator.indexOf("case 'ended': {")));
+  assert.match(ended, /const reason = msg\.reason === 'denied' \? t\('op\.end\.denied'\) : endReasonText\(msg\.reason\);\s*showConnectForm\(reason\);/);
+  assert.equal(ru['op.end.denied'], 'Пользователь отклонил запрос.');
+  assert.equal(en['op.end.denied'], 'The user declined the request.');
 });
 
 test('/operator: понятные тексты для Wayland и сбоя захвата; ключи в ru и en', () => {

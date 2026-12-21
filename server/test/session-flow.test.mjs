@@ -230,6 +230,18 @@ test('attended: статус показа экрана клиента (machine-v
   host.send(JSON.stringify({ type: 'machine-video', state: 'error', reason: 'capture-denied' }));
   const mv2 = await op.wait((m) => m.type === 'machine-video' && m.state === 'error');
   assert.equal(mv2.reason, 'capture-denied');
+  // «Скрыть экран» у клиента (приёмка 21.12): помощнику приходит paused, снова
+  // показывает — running; неизвестное состояние по-прежнему превращается в error
+  host.send(JSON.stringify({ type: 'machine-video', state: 'paused', reason: 'host-hidden' }));
+  const mv3 = await op.wait((m) => m.type === 'machine-video' && m.state === 'paused');
+  assert.deepEqual(mv3, { type: 'machine-video', state: 'paused', reason: 'host-hidden' });
+  host.send(JSON.stringify({ type: 'machine-video', state: 'running' }));
+  const mv4 = await op.wait((m) => m.type === 'machine-video' && m.state === 'running');
+  assert.deepEqual(mv4, { type: 'machine-video', state: 'running' });
+  host.send(JSON.stringify({ type: 'machine-video', state: 'whatever' }));
+  // wait видит всю очередь: отличаем от прежнего error с причиной (его reason был)
+  const mv5 = await op.wait((m) => m.type === 'machine-video' && m.state === 'error' && !m.reason);
+  assert.deepEqual(mv5, { type: 'machine-video', state: 'error' });
   host.close(); op.close();
 });
 
