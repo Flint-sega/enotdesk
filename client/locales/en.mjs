@@ -105,6 +105,8 @@ export default {
   "crash.close": "Close",
   "crash.operator.message": "The operator window stopped because of an error",
   "crash.operator.detail": "The operator page stopped working and was closed. “Reload” opens it again — you will need to sign in once more; a live session, if there was one, has ended.",
+  "crash.host.empty.message": "The help window stayed blank",
+  "crash.host.empty.detail": "The page did not load on the first or the second attempt. “Reload” tries once more; “Close” quits the app.",
   "crash.host.message": "The help window stopped because of an error",
   "crash.host.detail": "The app has already reloaded the window once, but the error repeated. “Reload” opens the window again; “Close” quits the app. A live session, if there was one, has ended.",
   "opwin.title": "Company operator",

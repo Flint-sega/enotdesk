@@ -149,6 +149,9 @@ if (process.platform === 'win32' && process.env.EDESK_AGENT !== '1' && process.a
 }
 
 const SMOKE = process.env.EDESK_SMOKE === '1';
+// Страховка пустого окна (приёмка R-1, 21.12): за это время страница главного окна
+// должна загрузиться; иначе — одна повторная загрузка, затем диалог вместо пустого окна.
+const WINDOW_LOAD_TIMEOUT_MS = 30_000;
 // Режим агента-службы (EDESK_AGENT=1): без окна, логи честные в stdout.
 // Отдельный userData-профиль даёт агенту свой single-instance-замок, поэтому
 // служба и обычный клиент работают на одной машине одновременно.
@@ -1855,9 +1858,42 @@ function createWindow() {
     }
   });
 
+  // Страховка пустого окна (приёмка R-1, 21.12): у установленной копии при первом запуске
+  // окно 11 минут оставалось пустым без единого события — ни did-finish-load, ни краша
+  // рендерера, поэтому «окно не молчит» ниже молчало тоже. Если страница не загрузилась за
+  // WINDOW_LOAD_TIMEOUT_MS — одна повторная загрузка; не вышло и во второй раз — системный
+  // диалог вместо пустого окна. В смоук-режиме выключено: там своя проверка загрузки.
+  let loadWatch = null;
+  let loadRetried = false;
+  const loadMainPage = () => win.loadFile(path.join(import.meta.dirname, 'renderer', 'index.html'))
+    .catch(() => { /* did-fail-load уже сообщил */ });
+  const armLoadWatch = () => {
+    clearTimeout(loadWatch);
+    loadWatch = null;
+    if (SMOKE) return;
+    loadWatch = setTimeout(() => {
+      loadWatch = null;
+      if (win.isDestroyed() || winLoaded) return;
+      const line = `страница не загрузилась за ${WINDOW_LOAD_TIMEOUT_MS / 1000} с (${loadRetried ? 'повторно' : 'в первый раз'})`;
+      svcDiag.write('win', line);
+      bootLog.write('win', line);
+      if (!loadRetried) {
+        loadRetried = true;
+        loadMainPage(); // незавершённая загрузка прервётся самой (did-fail-load ERR_ABORTED)
+        armLoadWatch();
+        return;
+      }
+      loadRetried = false; // после решения человека счёт автоперезагрузок начинается заново
+      void offerReloadAfterCrash(win, 'crash.host.empty.message', 'crash.host.empty.detail', () => {
+        loadMainPage();
+        armLoadWatch();
+      });
+    }, WINDOW_LOAD_TIMEOUT_MS);
+  };
+
   win.on('minimize', () => { svcDiag.write('win', 'minimize'); });
   win.on('restore', () => { svcDiag.write('win', 'restore'); });
-  win.on('closed', () => { win = null; winLoaded = false; closeOperatorWindow(); });
+  win.on('closed', () => { clearTimeout(loadWatch); win = null; winLoaded = false; closeOperatorWindow(); });
   // A-6: сервер узнаёт о закрытии сразу, не дожидаясь разбора окон (startHostRevoke)
   win.on('close', () => { void startHostRevoke(); });
   // «Окно не молчит» (лаба 05.10): packaged-отказ рендерера раньше был немым —
@@ -1902,6 +1938,8 @@ function createWindow() {
   // слушатели (client-view) уже установлены (R04)
   win.webContents.on('did-finish-load', () => {
     winLoaded = true;
+    clearTimeout(loadWatch); // страница пришла — страховка пустого окна больше не нужна
+    loadWatch = null;
     bootMarks.loaded ??= Math.round(performance.now());
     bootLog.write('win', 'страница загружена');
     flushPendingJoin();
@@ -1910,7 +1948,8 @@ function createWindow() {
     // новые — при перезапуске. Рендерер не делает join-report без server/token.
     if (TEST_AUTO_SESSION) sendToRenderer('enot:onJoinStart', {});
   });
-  win.loadFile(path.join(import.meta.dirname, 'renderer', 'index.html'));
+  loadMainPage();
+  armLoadWatch();
 }
 
 // Скрытый renderer-мост RTC терминала (R09): по approved (rtc()) создаётся
