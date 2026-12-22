@@ -16,6 +16,7 @@ import {
 } from '../client/lib/file-transfer.mjs';
 import { summarizeStats, formatQuality } from '../client/lib/rtc-stats.mjs';
 import { wireBrowserInput } from './input-source.mjs';
+import { createMachineResume, RESUME_TIMEOUT_MS } from './machine-resume.mjs';
 import { bindTeam, teamRoute } from './team.js';
 import { bindRecords } from './records.js';
 import { bindAccount } from './account.js';
@@ -136,6 +137,10 @@ let inputDetach = null;
 let privacyDimmed = false; // privacy MVP (v0.6): экран машины погашен
 // оффер/ответ в полёте: replay 'approved' при переподключении не должен собрать второй pc
 let offerStarting = false;
+// RV-02-3: восстановление экрана machine-сеанса — решение принимает machine-resume.mjs
+const resume = createMachineResume();
+let pcBornAt = 0; // создан текущий state.pc (makePc)
+let resumeTimer = null; // контроль срока оффера machine-сеанса
 
 function sendSignal(data) {
   const v = validateOutgoingSignal({ type: 'signal', data });
@@ -394,6 +399,8 @@ function stopMedia() {
   state.iceQueue = [];
   $('remote-video').srcObject = null;
   clearRtcHold(); // сеанс закрыт — hold №15 не должен переживать его
+  stopResumeTimer(); // контроль повторного оффера — тоже (RV-02-3)
+  resume.reset();
   videoNote = null; // статус видео не протекает в следующий сеанс (v0.6)
   showHostHidden(false); // подпись «скрыл экран» — тоже
   privacyDimmed = false;
@@ -460,6 +467,7 @@ function stopQualityTimer() {
 
 function makePc(iceServers, iceTransportPolicy = 'all') {
   const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy });
+  pcBornAt = Date.now(); // RV-02-3: pc, созданный до потери агента, к новому процессу не подойдёт
   pc.onicecandidate = (e) => { if (e.candidate) sendSignal({ candidate: e.candidate.toJSON() }); };
   // краткое дрожание сети самовосстанавливается — 10с грейс, 'failed' рвёт сразу.
   // Гвард `state.pc !== pc`: pc заменён новым оффером — его события и осиротевший
@@ -487,8 +495,12 @@ function makePc(iceServers, iceTransportPolicy = 'all') {
       return;
     }
     if (pc.connectionState === 'connected' && rtcGrace) { clearTimeout(rtcGrace); rtcGrace = null; }
-    if (pc.connectionState === 'connected') clearRtcHold(); // связь вернулась — hold больше не нужен
-    if (['failed', 'closed'].includes(pc.connectionState) && state.connect && !rtcHoldActive()) rtcLinkLost();
+    if (pc.connectionState === 'connected') {
+      clearRtcHold(); // связь вернулась — hold больше не нужен
+      stopResumeTimer(); // экран поднялся — повторный оффер не нужен (RV-02-3)
+      resume.onConnected();
+    }
+    if (['failed', 'closed'].includes(pc.connectionState) && state.connect && !rtcHoldActive() && !resumeAfterFailure()) rtcLinkLost();
   };
   return pc;
 }
@@ -496,8 +508,63 @@ function makePc(iceServers, iceTransportPolicy = 'all') {
 function rtcLinkLost() {
   if (!state.connect) return;
   const message = operatorEndReasonText('rtc');
-  if (state.connect.guest) leaveSession('rtc', message);
+  // RV-02-3: сеанс машины без экрана некому закрыть — у клиента помощи нет
+  // человека, аренду продлевает сам агент. Уходим, как помощник по ссылке:
+  // сеанс закрывается на сервере, машина свободна для нового подключения.
+  if (state.connect.guest || state.connect.machineId) leaveSession('rtc', message);
   else showConnectForm(message);
+}
+
+// ---- RV-02-3: восстановление экрана machine-сеанса ----
+// Офферит оператор, поэтому новый оффер после потери медиа обязана сделать
+// страница; когда именно — решает machine-resume.mjs (чистая логика с тестами).
+
+function resumePc() {
+  return state.pc
+    ? { state: state.pc.connectionState, hasRemote: !!state.pc.remoteDescription, bornAt: pcBornAt }
+    : null;
+}
+function stopResumeTimer() {
+  if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null; }
+}
+// true — экран собирается заново (повторный оффер); false — честный разрыв, как раньше
+function resumeAfterFailure() {
+  if (!state.connect?.machineId) return false;
+  if (resume.onFailed() !== 'offer') return false; // null или 'leave'
+  void resumeMachineOffer();
+  return true;
+}
+// Контроль срока оффера: ответ агента должен прийти, а экран подняться; иначе
+// оффер повторяется (machine-resume.mjs считает) либо сеанс честно закрывается —
+// вместо «утверждённого» сеанса с мёртвым экраном.
+function armOfferWatch() {
+  stopResumeTimer();
+  if (!state.connect?.machineId) return;
+  resumeTimer = setTimeout(() => {
+    resumeTimer = null;
+    if (!state.connect?.machineId || !state.pc) return;
+    const action = resume.onOfferTimeout(resumePc(), Date.now() - pcBornAt);
+    if (action === 'offer') void resumeMachineOffer();
+    else if (action === 'leave') rtcLinkLost(); // офферы исчерпаны
+    else if (action === 'wait') armOfferWatch(); // ответ есть, связь ещё собирается
+  }, RESUME_TIMEOUT_MS);
+}
+// Повторный оффер: прежний pc и его каналы закрываются ДО нового оффера (как в
+// doOperatorAnswer) — кандидаты прежнего оффера не попадают в новый pc.
+async function resumeMachineOffer() {
+  if (!state.connect?.machineId || offerStarting) return;
+  offerStarting = true;
+  try {
+    inputDetach?.detach?.();
+    inputDetach = null;
+    try { state.pc?.close(); } catch { /* уже закрыт */ }
+    state.pc = null; state.dc = null; state.dcs = {};
+    state.fileRx = null; fileTx.cancel();
+    state.iceQueue = [];
+    showOnly('op-remote');
+    showStatus(t('op.clientReconnecting'));
+    await machineOffer();
+  } finally { offerStarting = false; }
 }
 
 function drainIce(pc) {
@@ -641,6 +708,7 @@ async function machineOffer() {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     sendSignal({ description: { type: 'offer', sdp: pc.localDescription.sdp } });
+    armOfferWatch(); // RV-02-3: ответ агента и экран — под контролем срока
   } catch {
     // честный откат: оффер не собрался (нет rtc-config и т.п.)
     showConnectForm();
@@ -815,7 +883,14 @@ async function onSignal(msg) {
         } else if (msg.data?.description && msg.data.description.type === 'answer'
                    && state.connect?.machineId && state.pc && !state.pc.remoteDescription) {
           // machine-сеанс: ответ агента на наш offer
-          await state.pc.setRemoteDescription({ type: 'answer', sdp: msg.data.description.sdp });
+          try {
+            await state.pc.setRemoteDescription({ type: 'answer', sdp: msg.data.description.sdp });
+          } catch (err) {
+            // RV-02-3: ответ на прежний оффер (страница уже офферила заново) новому pc
+            // не подходит — ждём ответ на действующий; срок держит контроль оффера
+            if (!resume.active()) throw err;
+            return;
+          }
           drainIce(state.pc);
           if (!state.connect) return;
           showOnly('op-remote');
@@ -837,7 +912,8 @@ async function onSignal(msg) {
         }
       } catch {
         if (state.connect !== connection) break;
-        if (connection?.guest) leaveSession('rtc', t('common.serverError'));
+        // RV-02-3: сеанс машины, как и гостевой, без экрана не держим — уходим
+        if (connection?.guest || connection?.machineId) leaveSession('rtc', t('common.serverError'));
         else showConnectForm(t('common.serverError'));
       }
       break;
@@ -857,6 +933,12 @@ async function onSignal(msg) {
       // «Скрыть экран» у клиента: paused — подпись вместо немого чёрного поля;
       // любой другой статус (снова running, сбой захвата) подпись снимает.
       showHostHidden(msg.state === 'paused');
+      // RV-02-3: агент вернулся в грейсе и запускает видео заново — его процесс
+      // новый, наш прежний pc мёртв: оффер заново (решение — в machine-resume.mjs).
+      // spawning — начало start(); running без статуса хелпера — захват Linux/macOS.
+      if (!offerStarting && state.connect?.machineId
+          && (msg.state === 'spawning' || (msg.state === 'running' && !msg.helperState))
+          && resume.onVideoStarted(resumePc()) === 'offer') void resumeMachineOffer();
       // v0.6 (ADR 0027): статус хелпера. running — видео идёт (ontrack уже
       // очистил заметку); spawning/connecting — штатный старт (v0.6 fix ревью:
       // не показывать ложное «недоступно» ~13 с); error/off — честная причина
@@ -885,17 +967,23 @@ async function onSignal(msg) {
       // Guard по state.connect: осиротевшая страница (уже вышедшая из сеанса,
       // но с живым ws) hold не взводит — иначе он протечёт в следующий сеанс
       // (ревью v0.4.4)
+      if (msg.role !== 'operator') resume.onHostLost(); // потерян агент, не коллега (RV-02-3)
       if (state.connect) holdRtcLinkLost();
       showStatus(t('op.clientReconnecting'));
       break;
-    case 'resumed':
+    case 'resumed': {
       stopSignalReconnect();
       hide($('op-reconnect'));
       // «Подключено» — только при живом pc: сигналинг вернулся раньше медиа
       // (новый оффер ещё в пути), заявлять успех при мёртвом pc — фейк (№13b
       // ревью v0.4.6: сервер сам устранил эту ложь для возвращающегося оператора)
       showStatus(state.pc?.connectionState === 'connected' ? t('status.connected') : t('op.clientReconnecting'));
+      // RV-02-3: machine-сеанс — агент вернулся, а наш pc мёртв или его оффер
+      // пропал вместе с каналом агента: оффер заново (оффер в полёте не дублируем)
+      const back = state.connect ? resume.onHostBack(resumePc()) : null;
+      if (back === 'offer' && !offerStarting) void resumeMachineOffer();
       break;
+    }
     case 'ended': {
       if (!state.connect) break;
       stopSignalReconnect(); // сеанс завершён сервером — стучаться больше нечего

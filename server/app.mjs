@@ -160,6 +160,8 @@ const OPERATOR_ASSETS = {
       'operator.mjs': 'text/javascript', 'input-source.mjs': 'text/javascript',
       'team.js': 'text/javascript', 'invite.js': 'text/javascript', 'records.js': 'text/javascript',
       'account.js': 'text/javascript',
+      // machine-resume.mjs — восстановление экрана сеанса машины (RV-02-3), операторский модуль страницы
+      'machine-resume.mjs': 'text/javascript',
       // site.css — раскладка витрины и /downloads (server/landing.mjs)
       'theme.css': 'text/css', 'site.css': 'text/css', 'grain.svg': 'image/svg+xml',
     },

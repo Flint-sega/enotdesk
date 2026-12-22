@@ -18,7 +18,8 @@ const inputJs = readSrc('input-source.mjs');
 const teamJs = readSrc('team.js'); // UI команды (admin): свои id/кнопки в operator.html
 const recordsJs = readSrc('records.js'); // B6 этап 1: адресная книга, история, журнал, CSV
 const accountJs = readSrc('account.js'); // B6 этап 3: смена пароля и 2FA (перенос из desktop)
-const allJs = `${operatorJs}\n${inputJs}\n${teamJs}\n${recordsJs}\n${accountJs}`;
+const resumeJs = readSrc('machine-resume.mjs'); // RV-02-3: решение о повторном оффере machine-сеанса
+const allJs = `${operatorJs}\n${inputJs}\n${teamJs}\n${recordsJs}\n${accountJs}\n${resumeJs}`;
 
 import ru from '../locales/ru.mjs';
 import en from '../locales/en.mjs';
@@ -89,7 +90,8 @@ test('web/operator.mjs: peer-reconnecting держит видео-сеанс (rt
   assert.ok(clearCalls.length >= 2, `clearRtcHold живых вызова (connected + stopMedia), найдено: ${clearCalls.length}`);
   assert.match(operatorJs, /if \(rtcHoldActive\(\)\) \{ rtcGrace = setTimeout\(tick, 10_000\); return; \}[\s\S]{0,80}rtcLinkLost\(\)/,
     '10с-таймер должен ждать hold и разорвать сеанс после его истечения');
-  assert.match(operatorJs, /&& !rtcHoldActive\(\)\) rtcLinkLost\(\)/,
+  // RV-02-3: failed при вернувшемся агенте — сначала восстановление, потом разрыв
+  assert.match(operatorJs, /&& !rtcHoldActive\(\) && !resumeAfterFailure\(\)\) rtcLinkLost\(\)/,
     'ветка failed/closed должна уважать rtc-hold');
   // hold не длиннее server-grace + запас и не берётся при ENOT_GRACE_MS=0
   assert.match(operatorJs, /SIGNAL_GRACE_MS \+ 10_000/, 'hold считается от серверного graceMs');
@@ -108,6 +110,57 @@ test('web/operator.mjs: resumed не заявляет «Подключено» �
   // статус честно остаётся «переподключается» до фактического connected (ревью v0.4.6)
   assert.match(operatorJs, /case 'resumed':[\s\S]{0,500}connectionState === 'connected'/,
     'resumed обязан проверять состояние pc перед «Подключено»');
+});
+
+// ---- RV-02-3: восстановление экрана machine-сеанса после перезапуска агента ----
+// Находка 22.12 (Win11, живьём): агент, убитый в сеансе, возвращается службой за
+// секунду, но офферит оператор — нового оффера нет, экран мёртвый, сеанс
+// «утверждён» без срока. Решение — в machine-resume.mjs (machine-resume.test.mjs);
+// здесь — его проводка в страницу.
+
+test('web/operator.mjs: RV-02-3 — экран machine-сеанса собирается заново, сеанс без экрана закрывается', () => {
+  assert.match(operatorJs, /import \{ createMachineResume, RESUME_TIMEOUT_MS \} from '\.\/machine-resume\.mjs';/);
+  // потерян агент (не коллега-оператор) — решение запоминает
+  assert.match(operatorJs, /if \(msg\.role !== 'operator'\) resume\.onHostLost\(\)/);
+  // resumed: решение по текущему pc; оффер в полёте не дублируется
+  assert.match(operatorJs, /const back = state\.connect \? resume\.onHostBack\(resumePc\(\)\) : null;\n\s*if \(back === 'offer' && !offerStarting\) void resumeMachineOffer\(\);/,
+    'по resumed страница офферит заново, если pc мёртв или оффер пропал');
+  // старт видео вернувшегося агента — только настоящий start (spawning) и захват Linux/macOS;
+  // статус хелпера (running с helperState) — не повод
+  assert.match(operatorJs, /\(msg\.state === 'spawning' \|\| \(msg\.state === 'running' && !msg\.helperState\)\)\n\s*&& resume\.onVideoStarted\(resumePc\(\)\) === 'offer'\) void resumeMachineOffer\(\);/,
+    'перезапущенный агент узнаётся по повторному запуску видео');
+  // возраст pc: созданный до потери агента — к новому процессу не подойдёт
+  assert.match(operatorJs, /const pc = new RTCPeerConnection\(\{ iceServers, iceTransportPolicy \}\);\n\s*pcBornAt = Date\.now\(\);/);
+  assert.match(operatorJs, /function resumePc\(\) \{\n\s*return state\.pc\n\s*\? \{ state: state\.pc\.connectionState, hasRemote: !!state\.pc\.remoteDescription, bornAt: pcBornAt \}/,
+    'вид pc для решения — состояние, наличие ответа и время создания');
+  // ICE failed при вернувшемся агенте — сначала восстановление
+  assert.match(operatorJs, /if \(resume\.onFailed\(\) !== 'offer'\) return false; \/\/ null или 'leave'\n\s*void resumeMachineOffer\(\);/);
+  // экран поднялся: hold, контроль срока и счётчик офферов сбрасываются вместе
+  assert.match(operatorJs, /clearRtcHold\(\); \/\/ связь вернулась — hold больше не нужен\n\s*stopResumeTimer\(\);[^\n]*\n\s*resume\.onConnected\(\);/);
+  // без экрана сеанс машины не держим: уходим с закрытием на сервере, как помощник по ссылке
+  assert.match(operatorJs, /if \(state\.connect\.guest \|\| state\.connect\.machineId\) leaveSession\('rtc', message\);\n\s*else showConnectForm\(message\);/,
+    'rtcLinkLost: сеанс машины закрывается, а не остаётся «утверждённым»');
+  assert.match(operatorJs, /if \(connection\?\.guest \|\| connection\?\.machineId\) leaveSession\('rtc', t\('common\.serverError'\)\);/,
+    'ошибка сигналинга machine-сеанса тоже закрывает сеанс');
+  // каждый оффер machine-сеанса — под контролем срока
+  assert.match(operatorJs, /sendSignal\(\{ description: \{ type: 'offer', sdp: pc\.localDescription\.sdp \} \}\);\n\s*armOfferWatch\(\);/,
+    'после оффера машины взводится контроль срока');
+  const watch = operatorJs.match(/function armOfferWatch\(\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  assert.match(watch, /\}, RESUME_TIMEOUT_MS\);/);
+  assert.match(watch, /resume\.onOfferTimeout\(resumePc\(\), Date\.now\(\) - pcBornAt\)/);
+  assert.match(watch, /action === 'offer'\) void resumeMachineOffer\(\);\n\s*else if \(action === 'leave'\) rtcLinkLost\(\);[^\n]*\n\s*else if \(action === 'wait'\) armOfferWatch\(\);/,
+    'оффер заново, выход или отсрочка — только по решению модуля');
+  // повторный оффер: прежний pc закрывается ДО нового оффера
+  const resumeFn = operatorJs.match(/async function resumeMachineOffer\(\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  assert.match(resumeFn, /if \(!state\.connect\?\.machineId \|\| offerStarting\) return;/,
+    'повторный оффер — только machine-сеанс и не поверх собирающегося');
+  assert.ok(resumeFn.indexOf('state.pc?.close()') !== -1 && resumeFn.indexOf('state.pc?.close()') < resumeFn.indexOf('await machineOffer()'),
+    'прежний pc закрывается до нового оффера');
+  // ответ на прежний оффер не рвёт сеанс: ждём ответ на действующий
+  assert.match(operatorJs, /if \(!resume\.active\(\)\) throw err;\n\s*return;/);
+  // конец сеанса: контроль срока снят, решение сброшено
+  const stopMedia = operatorJs.match(/function stopMedia\(\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  assert.match(stopMedia, /stopResumeTimer\(\);[\s\S]{0,200}resume\.reset\(\);/);
 });
 
 // ---- панель «Машины» (R07): только существующий machines API, admin-only ----

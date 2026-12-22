@@ -75,6 +75,10 @@ test('статика страницы оператора: модули и сло
   assert.match(mod.headers.get('content-type') ?? '', /text\/javascript/);
   assert.match(await mod.text(), /wireBrowserInput/);
   assert.equal((await fetch(`${base}/web/input-source.mjs`)).status, 200);
+  // RV-02-3: модуль решения о повторном оффере — страница импортирует его из operator.mjs
+  const resumeMod = await fetch(`${base}/web/machine-resume.mjs`);
+  assert.equal(resumeMod.status, 200, 'web/machine-resume.mjs отдаётся');
+  assert.match(await resumeMod.text(), /createMachineResume/);
   assert.equal((await fetch(`${base}/client/lib/i18n.mjs`)).status, 200);
   assert.equal((await fetch(`${base}/client/renderer/dom.js`)).status, 200);
   assert.equal((await fetch(`${base}/client/locales/ru.mjs`)).status, 200);
