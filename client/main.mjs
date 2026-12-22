@@ -2241,9 +2241,9 @@ function startAgentMode() {
         if (typeof m?.data !== 'string') return;
         let ev;
         try { ev = JSON.parse(m.data); } catch { return; }
-        // svc-diag: только тип события, без тела — в JSON ввода бывают пароли,
-        // набираемые оператором на удалённой машине (аудит 12.10, P3)
-        svcDiag.write('video', `input msg: type=${typeof ev?.type === 'string' ? ev.type : 'unknown'}`);
+        // События ввода не журналируются вовсе (волна 1.0.1): в JSON бывают пароли,
+        // набираемые оператором на удалённой машине, а запись на каждое движение
+        // мыши — лишняя работа (аудит 12.10 P3 оставлял в svc-diag тип события)
         // privacy MVP: управление дисплеем через тот же канал (v0.6)
         if (ev?.display === 'off' || ev?.display === 'on') {
           videoHost.sendCommand({ cmd: ev.display === 'off' ? 'sleep' : 'wake' });

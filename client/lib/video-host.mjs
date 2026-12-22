@@ -182,9 +182,10 @@ export function createVideoHost({
       connectPipe(0);
     },
     // Команда хелперу (input/wake/sleep/quality); не-running — false, не фейк.
+    // Без записи в журнал: на каждый ввод приходят десятки команд в секунду,
+    // поток предупреждений глушит настоящие (волна 1.0.1).
     sendCommand(obj) {
       const ok = state === 'running' && !!sock;
-      log.warn?.(`sendCommand ${obj?.cmd} state=${state} sock=${!!sock}`);
       if (!ok) return false;
       try { sock.write(encodeMessage(MSG.COMMAND, JSON.stringify(obj))); return true; }
       catch { return false; }

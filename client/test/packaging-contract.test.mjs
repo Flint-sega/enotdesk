@@ -298,10 +298,19 @@ test('packaging: видео вне Windows — честный video-unsupported-
 
 // Аудит 12.10 (P3): svc-diag в видео-канале писал ТЕЛА событий ввода (JSON с
 // клавишами — оператор мог набирать пароль на удалённой машине) в
-// %ProgramData%/EnotDesk/svc-diag.log. Контракт: только тип события.
-test('packaging: svc-diag не пишет тела ввода — только тип события', () => {
-  assert.ok(!mainJs.includes('input msg: ${m.data'), 'логирование сырого тела ввода запрещено');
-  assert.match(mainJs, /input msg: type=/, 'логируется только ev.type');
+// %ProgramData%/EnotDesk/svc-diag.log; тогда в журнале остался тип события.
+// Волна 1.0.1: события ввода не журналируются вовсе — ни тела, ни типа (запись
+// на каждое движение мыши), и команды хелперу не пишут предупреждений.
+test('packaging: события ввода machine-сеанса не журналируются — ни тела, ни потока на событие', () => {
+  const main = mainJs.replace(/\r\n/g, '\n');
+  const handler = main.match(/handleInputChannel: \(ch\) => \{[\s\S]*?\n    \},\n/)?.[0];
+  assert.ok(handler, 'обработчик канала ввода найден в main.mjs');
+  assert.ok(!/svcDiag\.(write|Defer)\(/.test(handler), 'обработчик ввода не пишет в svc-diag — ни тело, ни тип события');
+  assert.ok(!main.includes('input msg:'), 'логирование событий ввода в svc-diag запрещено');
+  const videoHost = readFileSync(fileURLToPath(new URL('../lib/video-host.mjs', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
+  const send = videoHost.match(/sendCommand\(obj\) \{[\s\S]*?\n    \},/)?.[0];
+  assert.ok(send, 'sendCommand найден в video-host.mjs');
+  assert.ok(!/log\.(warn|info)\??\.?\(/.test(send), 'команда хелперу не пишет в журнал: десятки команд в секунду');
 });
 
 // 22.10.2026: при ОБНОВЛЕНИИ (старый деинсталлятор запускается с --updated)
