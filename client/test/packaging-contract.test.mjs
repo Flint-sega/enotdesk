@@ -303,12 +303,12 @@ test('packaging: видео вне Windows — честный video-unsupported-
 // на каждое движение мыши), и команды хелперу не пишут предупреждений.
 test('packaging: события ввода machine-сеанса не журналируются — ни тела, ни потока на событие', () => {
   const main = mainJs.replace(/\r\n/g, '\n');
-  const handler = main.match(/handleInputChannel: \(ch\) => \{[\s\S]*?\n    \},\n/)?.[0];
+  const handler = main.match(/handleInputChannel: \(ch\) => \{[\s\S]*?\n {4}\},\n/)?.[0];
   assert.ok(handler, 'обработчик канала ввода найден в main.mjs');
   assert.ok(!/svcDiag\.(write|Defer)\(/.test(handler), 'обработчик ввода не пишет в svc-diag — ни тело, ни тип события');
   assert.ok(!main.includes('input msg:'), 'логирование событий ввода в svc-diag запрещено');
   const videoHost = readFileSync(fileURLToPath(new URL('../lib/video-host.mjs', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
-  const send = videoHost.match(/sendCommand\(obj\) \{[\s\S]*?\n    \},/)?.[0];
+  const send = videoHost.match(/sendCommand\(obj\) \{[\s\S]*?\n {4}\},/)?.[0];
   assert.ok(send, 'sendCommand найден в video-host.mjs');
   assert.ok(!/log\.(warn|info)\??\.?\(/.test(send), 'команда хелперу не пишет в журнал: десятки команд в секунду');
 });
