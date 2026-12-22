@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 // страницы: когда офферить заново, когда выйти из сеанса, когда не трогать.
 
 import {
-  createMachineResume, RESUME_WINDOW_MS, RESUME_INCIDENT_MS, RESUME_SLOW_MS,
+  createMachineResume, createLinkWatch, LINK_WATCH_MS, RESUME_WINDOW_MS, RESUME_INCIDENT_MS, RESUME_SLOW_MS,
 } from '../../web/machine-resume.mjs';
 
 // часы теста: время двигаем сами
@@ -152,4 +152,43 @@ test('machine-resume: reset возвращает в исходное состо�
   assert.equal(r.active(), false);
   assert.equal(r.onFailed(), null, 'авария забыта');
   assert.equal(r.onOfferTimeout({ state: 'new', hasRemote: false, bornAt: 1 }, 15_000), 'offer');
+});
+
+// ---- «Проверяем связь…»: живой замер 22.12 (Win11) — при закрытом исходящем UDP в госте
+// страница 47 с показывала «Подключено · 0% потерь» на мёртвом канале: ICE ждёт ответов
+// на проверки живости, соединение числится «connected», а задержка не измеряется с 3-й
+// секунды. Решение владельца: подпись после 10 с, только machine-сеанс, сеанс не рвать.
+
+function watch() {
+  let t = 1_000_000;
+  const w = createLinkWatch({ now: () => t });
+  return { w, at: (ms) => { t += ms; } };
+}
+
+test('machine-resume: «Проверяем связь…» — задержка пропала на 10 с; вернулась — подпись уходит', () => {
+  const { w, at } = watch();
+  assert.equal(LINK_WATCH_MS, 10_000);
+  assert.equal(w.unconfirmed({ rttMs: 3 }), false);
+  assert.equal(w.unconfirmed({ rttMs: null }), false, 'первый тик без задержки');
+  at(8000);
+  assert.equal(w.unconfirmed({ rttMs: null }), false, '8 с — краткий обрыв (перезапуск агента 1–2 с) в порог не попадает');
+  at(2000);
+  assert.equal(w.unconfirmed({ rttMs: null }), true, '10 с без замера — связь не подтверждена');
+  assert.equal(w.unconfirmed({ rttMs: 4 }), false, 'задержка вернулась');
+  at(9000);
+  assert.equal(w.unconfirmed({ rttMs: null }), false, 'отсчёт начат заново');
+  at(10_000);
+  assert.equal(w.unconfirmed({ rttMs: null }), true, 'снова 10 с без замера');
+});
+
+test('machine-resume: «Проверяем связь…» не там, где задержка не измерывается никогда, и не в других состояниях pc', () => {
+  const { w, at } = watch();
+  at(120_000);
+  assert.equal(w.unconfirmed({ rttMs: null }), false, 'задержки не было ни разу — браузер не отдаёт RTT');
+  assert.equal(w.unconfirmed({}), false, 'статистики нет вовсе');
+  w.unconfirmed({ rttMs: 2 });
+  assert.equal(w.unconfirmed({ connected: false, rttMs: null }), false, 'disconnected/failed — статусом управляет страница');
+  w.reset();
+  at(60_000);
+  assert.equal(w.unconfirmed({ rttMs: null }), false, 'reset: новое соединение, задержки на нём ещё не было');
 });

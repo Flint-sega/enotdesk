@@ -119,7 +119,7 @@ test('web/operator.mjs: resumed не заявляет «Подключено» �
 // здесь — его проводка в страницу.
 
 test('web/operator.mjs: RV-02-3 — экран machine-сеанса собирается заново, сеанс без экрана закрывается', () => {
-  assert.match(operatorJs, /import \{ createMachineResume, RESUME_TIMEOUT_MS \} from '\.\/machine-resume\.mjs';/);
+  assert.match(operatorJs, /import \{ createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS \} from '\.\/machine-resume\.mjs';/);
   // потерян агент (не коллега-оператор) — решение запоминает
   assert.match(operatorJs, /if \(msg\.role !== 'operator'\) resume\.onHostLost\(\)/);
   // resumed: решение по текущему pc; оффер в полёте не дублируется
@@ -161,6 +161,22 @@ test('web/operator.mjs: RV-02-3 — экран machine-сеанса собира
   // конец сеанса: контроль срока снят, решение сброшено
   const stopMedia = operatorJs.match(/function stopMedia\(\) \{[\s\S]*?\n\}/)?.[0] ?? '';
   assert.match(stopMedia, /stopResumeTimer\(\);[\s\S]{0,200}resume\.reset\(\);/);
+});
+
+// ---- «Проверяем связь…» (machine-сеанс): на мёртвом канале страница до таймаута ICE
+// (живой замер 22.12 — 47 с) показывала «Подключено · 0% потерь». Решение владельца:
+// после 10 с без замера задержки — честная подпись, сеанс не рвать, только machine-сеанс.
+// Решение — createLinkWatch в machine-resume.mjs (machine-resume.test.mjs).
+
+test('web/operator.mjs: «Проверяем связь…» — только machine-сеанс и только после 10 с без замера задержки', () => {
+  assert.match(operatorJs, /const linkWatch = createLinkWatch\(\);/);
+  assert.match(operatorJs, /pcBornAt = Date\.now\(\);[^\n]*\n\s*linkWatch\.reset\(\);/, 'новое соединение — отсчёт заново');
+  const timer = operatorJs.match(/qualityTimer = setInterval\(async \(\) => \{[\s\S]*?\n\s*\}, 2000\);/)?.[0] ?? '';
+  assert.match(timer, /const checking = Boolean\(state\.connect\?\.machineId\) && linkWatch\.unconfirmed\(\{ rttMs: summary\?\.rttMs \}\);\n\s*const quality = checking \? t\('op\.checkingLink'\) : formatQuality\(t\('status\.connected'\), summary\);\n\s*showStatus\(videoNote \? `\$\{videoNote\} · \$\{quality\}` : quality\);/,
+    'обычный сеанс помощи не затронут; без подтверждённой задержки — подпись без «0% потерь»; статус видео — поверх');
+  assert.match(resumeJs, /export function createLinkWatch\(/);
+  assert.match(resumeJs, /export const LINK_WATCH_MS = 10_000;/);
+  assert.ok(ru['op.checkingLink'] && en['op.checkingLink'], 'текст подписи — в обоих словарях');
 });
 
 // ---- панель «Машины» (R07): только существующий machines API, admin-only ----

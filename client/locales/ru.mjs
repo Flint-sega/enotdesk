@@ -154,6 +154,7 @@ export default {
   "op.messageBy": "Оператор {name}",
   "status.connected": "Подключено",
   "op.clientReconnecting": "Клиент переподключается…",
+  "op.checkingLink": "Проверяем связь…",
   "op.operatorReconnecting": "Оператор переподключается…",
   "op.genericReconnecting": "Переподключение…",
   "password.title": "Сменить пароль",

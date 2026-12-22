@@ -16,7 +16,7 @@ import {
 } from '../client/lib/file-transfer.mjs';
 import { summarizeStats, formatQuality } from '../client/lib/rtc-stats.mjs';
 import { wireBrowserInput } from './input-source.mjs';
-import { createMachineResume, RESUME_TIMEOUT_MS } from './machine-resume.mjs';
+import { createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS } from './machine-resume.mjs';
 import { bindTeam, teamRoute } from './team.js';
 import { bindRecords } from './records.js';
 import { bindAccount } from './account.js';
@@ -139,6 +139,7 @@ let privacyDimmed = false; // privacy MVP (v0.6): экран машины пог
 let offerStarting = false;
 // RV-02-3: восстановление экрана machine-сеанса — решение принимает machine-resume.mjs
 const resume = createMachineResume();
+const linkWatch = createLinkWatch(); // «Проверяем связь…»: задержка пропала на 10 с (machine-сеанс)
 let pcBornAt = 0; // создан текущий state.pc (makePc)
 let resumeTimer = null; // контроль срока оффера machine-сеанса
 
@@ -434,8 +435,13 @@ function startTimers(pc) {
       const summary = summarizeStats(await pc.getStats());
       if (pc.connectionState === 'connected') {
         // статус видео-хелпера живёт ПОВЕРХ качества (v0.6, ADR 0027):
-        // ошибка видео не должна затираться таймером через 2 секунды
-        showStatus(videoNote ? `${videoNote} · ${formatQuality(t('status.connected'), summary)}` : formatQuality(t('status.connected'), summary));
+        // ошибка видео не должна затираться таймером через 2 секунды.
+        // machine-сеанс: задержка была и пропала на 10 с — ICE ждёт ответов на
+        // проверки живости, медиа мертво, а соединение ещё «connected» (до 47 с).
+        // Краткий обрыв (перезапуск агента — 1–2 с) в порог не попадает.
+        const checking = Boolean(state.connect?.machineId) && linkWatch.unconfirmed({ rttMs: summary?.rttMs });
+        const quality = checking ? t('op.checkingLink') : formatQuality(t('status.connected'), summary);
+        showStatus(videoNote ? `${videoNote} · ${quality}` : quality);
       }
     } catch { /* соединение закрывается — не критично */ }
   }, 2000);
@@ -468,6 +474,7 @@ function stopQualityTimer() {
 function makePc(iceServers, iceTransportPolicy = 'all') {
   const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy });
   pcBornAt = Date.now(); // RV-02-3: pc, созданный до потери агента, к новому процессу не подойдёт
+  linkWatch.reset(); // новое соединение — задержка на нём ещё не измерялась
   pc.onicecandidate = (e) => { if (e.candidate) sendSignal({ candidate: e.candidate.toJSON() }); };
   // краткое дрожание сети самовосстанавливается — 10с грейс, 'failed' рвёт сразу.
   // Гвард `state.pc !== pc`: pc заменён новым оффером — его события и осиротевший

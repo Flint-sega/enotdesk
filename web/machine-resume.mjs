@@ -74,3 +74,27 @@ export function createMachineResume({
     onConnected() { tries = 0; return null; },
   };
 }
+
+// Подпись «Проверяем связь…» (machine-сеанс). Пока ICE ждёт ответов на проверки
+// живости (живой замер 22.12 — 47 с), соединение числится «connected», а задержка
+// уже не измеряется: страница показывала «Подключено · 0% потерь» на мёртвом
+// канале. Сигнал — задержка измерялась, а потом пропала на thresholdMs подряд.
+// Где задержка не измеряется никогда (браузер не отдаёт RTT), подпись не
+// появляется: перехода «была — пропала» нет.
+export const LINK_WATCH_MS = 10_000;
+
+export function createLinkWatch({ now = Date.now, thresholdMs = LINK_WATCH_MS } = {}) {
+  let seen = false; // задержка измерялась хотя бы раз на этом соединении
+  let lostAt = 0;
+  return {
+    reset() { seen = false; lostAt = 0; },
+    // rttMs — из summarizeStats (null, когда не измерена); connected — pc.connectionState
+    unconfirmed({ connected = true, rttMs = null } = {}) {
+      if (!connected) { lostAt = 0; return false; } // другим состоянием управляет страница
+      if (typeof rttMs === 'number') { seen = true; lostAt = 0; return false; }
+      if (!seen) return false;
+      lostAt ||= now();
+      return now() - lostAt >= thresholdMs;
+    },
+  };
+}
