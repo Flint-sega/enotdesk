@@ -1,6 +1,6 @@
-// Настройки: язык, адрес сервера, допуск HTTP, честный отчёт о разрешениях платформы.
-// Здесь же — статус сервера: чип на главном экране и экран первого запуска (B3).
-// И установка машины (службы агента) из клиента — только Windows (ADR 0029).
+// Настройки: тема, язык, адрес сервера, допуск HTTP, честный отчёт о разрешениях платформы.
+// Здесь же — статус сервера (чип в шапке), мастер первого запуска с запросом разрешений ОС (ADR 0042)
+// и установка машины (службы агента) из клиента — только Windows (ADR 0029).
 
 import { $, enot, text, show, hide, setBusy, applyI18n } from './dom.js';
 import { t, setLocale, getLocale } from '../lib/i18n.mjs';
@@ -9,24 +9,76 @@ import { isNewerVersion, latestVersionFrom } from '../lib/version-check.mjs';
 $('btn-settings').addEventListener('click', openSettings);
 $('btn-settings-close').addEventListener('click', () => closeOverlay($('settings-overlay')));
 
+// ---------- переключение тёмной / светлой темы (ADR 0042) ----------
+
+let currentTheme = 'dark';
+
+function refreshThemeToggleA11y() {
+  const btn = $('btn-theme-toggle');
+  if (!btn) return;
+  const key = currentTheme === 'dark' ? 'theme.toLight' : 'theme.toDark';
+  const label = t(key);
+  btn.setAttribute('data-i18n-aria-label', key);
+  btn.setAttribute('data-i18n-title', key);
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('title', label);
+}
+
+export function applyTheme(theme) {
+  currentTheme = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = currentTheme;
+  if ($('settings-theme')) $('settings-theme').value = currentTheme;
+  refreshThemeToggleA11y();
+}
+
+export async function switchTheme(next) {
+  const normalized = next === 'light' ? 'light' : 'dark';
+  applyTheme(normalized);
+  await enot.setTheme?.(normalized).catch(() => {});
+}
+
+export async function toggleTheme() {
+  await switchTheme(currentTheme === 'dark' ? 'light' : 'dark');
+}
+
+$('settings-theme').addEventListener('change', (e) => { void switchTheme(e.target.value); });
+
 // Окна поверх приложения (настройки, первый запуск) ведут себя как модальные
 // (проход доступности 23.10): фон недоступен клавиатуре и диктору (inert),
 // Escape закрывает верхнее окно, фокус возвращается туда, откуда окно открыли.
 // окна лежат внутри <main> — закрываем не его, а всё, кроме самих окон
 const OVERLAY_BACKGROUND = ['.topbar', '#main > :not(.overlay)', '#app-footer'];
 let overlayReturnFocus = null;
+let firstRunPollTimer = null;
+let pendingFirstRunFinish = false;
+let lastFirstRunPermsKey = '';
+
+function stopFirstRunPoll() {
+  if (firstRunPollTimer) {
+    clearInterval(firstRunPollTimer);
+    firstRunPollTimer = null;
+  }
+}
+
 export function openOverlay(el) {
   if (!document.querySelector('.overlay:not(.hidden)')) overlayReturnFocus = document.activeElement;
   for (const sel of OVERLAY_BACKGROUND) document.querySelectorAll(sel).forEach((n) => n.setAttribute('inert', ''));
   show(el);
 }
 export function closeOverlay(el) {
+  if (el?.id === 'firstrun-overlay') stopFirstRunPoll();
   hide(el);
   if (document.querySelector('.overlay:not(.hidden)')) return; // открыто другое окно — фон остаётся закрытым
   for (const sel of OVERLAY_BACKGROUND) document.querySelectorAll(sel).forEach((n) => n.removeAttribute('inert'));
   const back = overlayReturnFocus;
   overlayReturnFocus = null;
   if (back?.isConnected) back.focus();
+  // Если настройки открывали из мастера первого запуска (ревью P2-5),
+  // запускаем авто-старт хоста после их закрытия.
+  if (el?.id === 'settings-overlay' && pendingFirstRunFinish) {
+    pendingFirstRunFinish = false;
+    onFirstRunClosed?.();
+  }
 }
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
@@ -92,7 +144,7 @@ async function checkHealth() {
     const health = await enot.request('health', {});
     const ok = health?.status === 200;
     const version = ok ? (health.body?.version ?? '—') : '—';
-    setChip(ok ? 'server-chip--ok' : 'server-chip--down', ok ? 'server.statusOk' : 'server.statusDown', { version });
+    setChip(ok ? 'server-chip--ok' : 'server-chip--down', ok ? 'server.statusShortOk' : 'server.statusDown', { version });
     // ADR 0037: сервер называет минимальную поддерживаемую версию клиента —
     // устаревший клиент честно просит обновиться (ссылка — страница загрузок)
     const min = ok ? health.body?.minClientVersion : null;
@@ -117,6 +169,7 @@ export async function updateServerChip() {
 
 export async function openSettings() {
   const s = await enot.getSettings();
+  $('settings-theme').value = currentTheme;
   $('settings-locale').value = getLocale();
   $('settings-url').value = s.serverUrl;
   $('settings-insecure').checked = !!s.allowInsecureHttp;
@@ -127,7 +180,7 @@ export async function openSettings() {
   $('settings-url').focus();
 }
 
-// Переключатель языка (R08.2 + ADR 0041): синхронизирует шапку и настройки
+// Переключатель языка (R08.2 + ADR 0042): синхронизирует настройки и интерфейс
 // без перезагрузки окна — живой сеанс и токен не теряются.
 const localeListeners = new Set();
 export function onLocaleChanged(cb) { localeListeners.add(cb); }
@@ -141,15 +194,15 @@ export async function switchLocale(next) {
   setLocale(actual);
   document.documentElement.lang = getLocale();
   if ($('settings-locale')) $('settings-locale').value = getLocale();
-  if ($('topbar-lang')) $('topbar-lang').value = getLocale();
   applyI18n();
+  refreshThemeToggleA11y();
   // Перерисовываем чип статуса сервера, чтобы applyI18n не вернул «Проверяем сервер…» (ревью P3-2)
   setChip(lastChip.cls, lastChip.key, lastChip.vars);
+  if (!$('firstrun-overlay').classList.contains('hidden')) void renderFirstRunPermissions(true);
   for (const cb of localeListeners) cb();
 }
 
 $('settings-locale').addEventListener('change', (e) => { void switchLocale(e.target.value); });
-$('topbar-lang')?.addEventListener('change', (e) => { void switchLocale(e.target.value); });
 
 $('btn-settings-save').addEventListener('click', async () => {
   const btn = $('btn-settings-save');
@@ -194,14 +247,123 @@ export async function checkForUpdate(currentVersion) {
 // Автообновление через GitHub Releases (история 34): main решает сам и сообщает
 // сюда. auto=true — сборка скачается и применится при перезапуске; auto=false —
 // платформа не умеет автоустановку (портативный .exe Windows), только уведомление.
-// Тот же баннер, что у серверных сборок, — нового UI нет.
 enot.onUpdate?.(({ version, auto }) => {
   if (!version) return;
   text($('update-banner'), t(auto ? 'update.autoBanner' : 'update.manualBanner', { version }));
   show($('update-banner'));
 });
 
-// ---------- первый запуск (B3): честный статус соединения ----------
+// ---------- первый запуск (ADR 0042): чек-лист разрешений ОС + статус сервера ----------
+
+function makePermRow({ title, desc, ok, warn = false, actionLabel = null, onAction = null }) {
+  const row = document.createElement('div');
+  row.className = `perm-item${ok ? ' perm-item--ok' : (warn ? ' perm-item--warn' : '')}`;
+  const info = document.createElement('div');
+  info.className = 'perm-item-info';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'perm-item-title';
+  titleEl.textContent = title;
+  const descEl = document.createElement('span');
+  descEl.className = 'perm-item-desc';
+  descEl.textContent = desc;
+  info.append(titleEl, descEl);
+  row.append(info);
+  if (ok) {
+    const badge = document.createElement('span');
+    badge.className = 'perm-item-status';
+    badge.textContent = t('firstRun.permGranted');
+    row.append(badge);
+  } else if (actionLabel && onAction) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-sm';
+    btn.textContent = actionLabel;
+    btn.addEventListener('click', onAction);
+    row.append(btn);
+  }
+  return row;
+}
+
+async function renderFirstRunPermissions(force = false) {
+  const box = $('firstrun-perms-list');
+  const skipBtn = $('btn-firstrun-skip');
+  const perms = await enot.permissions().catch(() => null);
+  if (!perms) {
+    lastFirstRunPermsKey = '';
+    box.replaceChildren();
+    hide(skipBtn);
+    return null;
+  }
+  // Не перестраиваем DOM без смены статуса (ревью P2-6): иначе 2-секундный опрос
+  // сбрасывает фокус клавиатуры, рвёт клики и спамит скринридеры (aria-live).
+  const key = `${getLocale()}|${perms.platform}|${perms.screenCapture}|${perms.accessibility}|${perms.wayland}`;
+  if (!force && key === lastFirstRunPermsKey) return perms;
+  lastFirstRunPermsKey = key;
+
+  box.replaceChildren();
+  hide(skipBtn);
+
+  if (perms.platform === 'darwin') {
+    const screenOk = perms.screenCapture === 'granted';
+    const accOk = perms.accessibility === true;
+    box.append(
+      makePermRow({
+        title: t('firstRun.permScreenTitle'),
+        desc: t(screenOk ? 'firstRun.permScreenReady' : 'firstRun.permScreenDesc'),
+        ok: screenOk,
+        warn: !screenOk,
+        actionLabel: t('firstRun.permGrantBtn'),
+        onAction: async () => {
+          await enot.requestPermission?.('screen').catch(() => {});
+          await renderFirstRunPermissions(true);
+        },
+      }),
+      makePermRow({
+        title: t('firstRun.permAccTitle'),
+        desc: t(accOk ? 'firstRun.permAccReady' : 'firstRun.permAccDesc'),
+        ok: accOk,
+        warn: !accOk,
+        actionLabel: t('firstRun.permGrantBtn'),
+        onAction: async () => {
+          await enot.requestPermission?.('accessibility').catch(() => {});
+          await renderFirstRunPermissions(true);
+        },
+      }),
+    );
+    if (!screenOk || !accOk) show(skipBtn);
+    else stopFirstRunPoll();
+    return perms;
+  }
+
+  if (perms.platform === 'win32') {
+    box.append(
+      makePermRow({
+        title: t('firstRun.permWinScreenTitle'),
+        desc: t('firstRun.permWinScreenDesc'),
+        ok: true,
+      }),
+      makePermRow({
+        title: t('firstRun.permWinUacTitle'),
+        desc: t('firstRun.permWinUacDesc'),
+        ok: false,
+      }),
+    );
+    return perms;
+  }
+
+  // Linux (X11 vs Wayland)
+  box.append(
+    makePermRow({
+      title: t('firstRun.permLinuxTitle'),
+      desc: perms.wayland
+        ? (perms.controlNote || t('client.waylandInputNote'))
+        : t('firstRun.permLinuxX11Desc'),
+      ok: !perms.wayland,
+      warn: Boolean(perms.wayland),
+    }),
+  );
+  return perms;
+}
 
 async function runFirstRunCheck() {
   const btn = $('btn-firstrun-check');
@@ -214,21 +376,36 @@ async function runFirstRunCheck() {
   setBusy(btn, false);
 }
 
-// Первый запуск: показываем резолвленный адрес и результат health-проверки.
-// Проверка заодно обновляет чип статуса на главном экране.
+// Первый запуск: показываем чек-лист разрешений ОС (с автоопросом раз в 2 с на macOS)
+// и результат health-проверки. Проверка заодно обновляет чип статуса в шапке.
 export async function openFirstRun() {
   const s = await enot.getSettings();
   text($('firstrun-url'), s.serverUrl);
+  lastFirstRunPermsKey = '';
   openOverlay($('firstrun-overlay'));
-  await runFirstRunCheck();
+  $('btn-firstrun-continue').focus();
+  const [perms] = await Promise.all([renderFirstRunPermissions(true), runFirstRunCheck()]);
+  stopFirstRunPoll();
+  if ($('firstrun-overlay').classList.contains('hidden')) return;
+  if (perms?.platform === 'darwin' && (perms.screenCapture !== 'granted' || perms.accessibility !== true)) {
+    firstRunPollTimer = setInterval(() => {
+      if ($('firstrun-overlay').classList.contains('hidden')) {
+        stopFirstRunPoll();
+        return;
+      }
+      void renderFirstRunPermissions(false);
+    }, 2000);
+  }
 }
 
-// «Продолжить» (и Escape): экран закрывается и подтверждается в main — за этот
-// запуск он больше не вернётся, со следующего старта settings.json уже есть.
+// «Продолжить» (и «Пропустить», и Escape): экран закрывается и подтверждается в main —
+// за этот запуск он больше не вернётся, со следующего старта settings.json уже есть.
 let onFirstRunClosed = null;
 export function setOnFirstRunClosed(cb) { onFirstRunClosed = cb; }
 
 async function finishFirstRun() {
+  stopFirstRunPoll();
+  pendingFirstRunFinish = false;
   try {
     await enot.firstRunDone();
   } catch { /* окно закрываем и без подтверждения — экран просто покажется ещё раз */ }
@@ -236,8 +413,10 @@ async function finishFirstRun() {
   onFirstRunClosed?.();
 }
 $('btn-firstrun-continue').addEventListener('click', finishFirstRun);
+$('btn-firstrun-skip').addEventListener('click', finishFirstRun);
 $('btn-firstrun-check').addEventListener('click', runFirstRunCheck);
 $('btn-firstrun-settings').addEventListener('click', async () => {
+  pendingFirstRunFinish = true;
   closeOverlay($('firstrun-overlay'));
   enot.firstRunDone().catch(() => {});
   await openSettings();

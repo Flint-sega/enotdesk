@@ -21,12 +21,12 @@
 
 | Запрос | Кто | Что делает |
 |---|---|---|
-| `POST /sessions` | клиент (без входа) | Создаёт сеанс: `{hostId?, password?, allowIdOnly?}` → `{sessionId, password, hostToken, expiresAt, allowIdOnly}`; пока на сервере включена помощь по ссылке — ещё `guestHelp: true`. 9-значный `hostId` — закреплённый ID ПК; прежний живой сеанс этого ID завершается (`superseded`). Лимит: 3 ждущих сеанса с адреса. |
-| `PATCH /sessions/:id/policy` | хост (`hostToken`) | На лету меняет `{allowIdOnly?, password?}` у attended-сеанса без пересоздания сеанса и смены ID (ADR 0041). |
-| `POST /sessions/:id/claim` | оператор | `{password?, contactId?}` по `sessionId` или `hostId` → `{sessionId, claimId, operator, state, mode}`. В `waiting` при `allowIdOnly: true` пароль необязателен (`mode: "id-only"`); если `allowIdOnly: false` — `403 password_required`. Присоединение вторым оператором к занятому сеансу (`joined: true`) всегда требует пароль. |
+| `POST /sessions` | клиент (без входа) | Создаёт сеанс: `{hostId?, password?, autoApprovePassword?}` → `{sessionId, password, hostToken, expiresAt, allowIdOnly: false, autoApprovePassword}`; пока на сервере включена помощь по ссылке — ещё `guestHelp: true`. 9-значный `hostId` — закреплённый ID ПК; прежний живой сеанс этого ID завершается (`superseded`). Лимит: 3 ждущих сеанса с адреса. |
+| `PATCH /sessions/:id/policy` | хост (`hostToken`) | На лету ротирует `{password}` у attended-сеанса без пересоздания сеанса и смены ID (`allowIdOnly: true` отвергается с `400 id_only_unsupported`, ADR 0042). |
+| `POST /sessions/:id/claim` | оператор | `{password, contactId?}` по `sessionId` или `hostId` → `{sessionId, claimId, operator, state, mode, autoApproved?}`. Без пароля — `403 password_required`. При `autoApprovePassword: true` у сеанса вход происходит сразу (`state: "approved"`, `autoApproved: true`, ADR 0042). Присоединение вторым оператором (`joined: true`) всегда требует пароль. |
 | `POST /sessions/:id/guest-invite` | хост (`hostToken`) | Одноразовое приглашение на ожидающий сеанс — помощь по ссылке без аккаунта (ADR 0039). Она включена по умолчанию; выключает администратор в панели (настройка `security.guestHelp`, действует сразу), `ENOT_GUEST_HELP=0` — жёсткий запрет развёртывания. Выключена — `403 guest_help_disabled`. Новый выпуск заменяет прежний. Срок действия пять минут. |
-| `POST /guest/claim` | гость с приглашением | Меняет `{invite, callerName?}` на `{sessionId, claimId, token, operator, state}`. Сеанс переходит к запросу согласия хоста. Помощь по ссылке выключена — `403 guest_help_disabled`; неверное или истёкшее приглашение — `404 guest_invite_unavailable`; лимит 12 попыток в минуту с адреса (`429`). |
-| `POST /guest/claim-id` | гость по 9-значному ID | `{hostId, callerName?, password?}` → `{sessionId, claimId, token, operator, state, mode}` (ADR 0041). Действует под `security.guestHelp`; лимиты 6/мин по IP, 10/мин по цели и 60-с cooldown после отказа/таймаута (`429`); при `allowIdOnly: false` без пароля — `403 password_required`. |
+| `POST /guest/claim` | гость с приглашением | Меняет `{invite, callerName?}` на `{sessionId, claimId, token, operator, state}`. Сеанс всегда переходит в `pending-consent` (обязательное согласие хоста). Помощь по ссылке выключена — `403 guest_help_disabled`; неверное или истёкшее приглашение — `404 guest_invite_unavailable`; лимит 12 попыток в минуту с адреса (`429`). |
+| `POST /guest/claim-id` | гость по ID и паролю | `{hostId, password, callerName?}` → `{sessionId, claimId, token, operator, state, mode: "password", autoApproved?}` (ADR 0042). Без пароля — `403 password_required`. Действует под `security.guestHelp`; лимиты 6/мин по IP, 10/мин по цели и 60-с cooldown (`429`). При `autoApprovePassword: true` после подключения гостя к `/signal` сеанс утверждается автоматически без окна согласия. |
 | `GET /sessions/:id/connect` | оператор | Свой `claimId` для сеанса (по `sessionId` или активному `hostId`), закреплённого за оператором (one-click хаба, ADR 0024). |
 | `POST /sessions/:id/decision` | хост (`hostToken`) | `{claimId, allow}` — согласие или отказ (`denied`). Для attended-сеанса отказ возвращает хоста в `waiting` (`claim-cleared`) и закрывает только сокет звонящего (ADR 0041). |
 | `POST /sessions/:id/end` | хост, оператор или гость этого сеанса | Завершить (`ended`; хост может передать `reason: "idle"`). |
@@ -62,7 +62,7 @@
 |---|---|---|
 | `auth` | участник → сервер | Вход (см. выше). |
 | `ready` | сервер → участник | Вход принят, текущее состояние и `graceMs`. |
-| `claim` | сервер → хост | Оператор или гость просит доступ: `{claimId, operator, reason?, mode?}` (`reason` — для машины; `mode` — `id-only`/`link`/`password`). |
+| `claim` | сервер → хост | Оператор или гость подключается: `{claimId, operator, reason?, mode?, autoApproved?}` (`reason` — для машины; `mode` — `link`/`password`; при `autoApproved: true` хост сразу переходит к `approved` и показывает уведомление ОС, ADR 0042). |
 | `claim-cleared` | сервер → хост | Входящая заявка снята (`{claimId, reason}` — `denied`, `consent-timeout` или `operator-lost`); attended-хост возвращён в `waiting` и сохраняет свой 9-значный ID (ADR 0041). |
 | `approved` | сервер → все | Хост согласился. |
 | `operator-joined` | сервер → хост | Оператор подключился или переподключился: `{claimId, operator}` — хосту поднять для него свой pc. |

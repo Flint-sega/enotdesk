@@ -413,7 +413,7 @@ video.cursor-hidden{cursor:none}
       <h2 id="guest-form-heading" data-i18n="guest.title">Помочь без аккаунта</h2>
       <div class="row" id="guest-mode-switch">
         <button id="btn-guest-mode-link" class="btn ghost" type="button" aria-pressed="true" data-i18n="web.guest.modeLink">По ссылке</button>
-        <button id="btn-guest-mode-id" class="btn ghost" type="button" aria-pressed="false" data-i18n="web.guest.modeId">По ID (9 цифр)</button>
+        <button id="btn-guest-mode-id" class="btn ghost" type="button" aria-pressed="false" data-i18n="web.guest.modeId">По ID и паролю</button>
       </div>
       <div class="field" id="guest-link-field">
         <label for="guest-link" data-i18n="guest.invitation">Ссылка от человека, которому вы помогаете</label>
@@ -424,8 +424,8 @@ video.cursor-hidden{cursor:none}
         <input id="guest-id" type="text" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore maxlength="32" data-i18n-placeholder="web.guest.idPlaceholder" placeholder="123 456 789">
       </div>
       <div class="field hidden" id="guest-pass-field">
-        <label for="guest-pass" data-i18n="web.guest.passLabel">Пароль (если требуется)</label>
-        <input id="guest-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore maxlength="128" data-i18n-placeholder="web.guest.passPlaceholder" placeholder="Необязательно, если владелец подтвердит вход">
+        <label for="guest-pass" data-i18n="web.guest.passLabel">Одноразовый пароль</label>
+        <input id="guest-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore maxlength="128" data-i18n-placeholder="web.guest.passPlaceholder" placeholder="Введите пароль компьютера">
       </div>
       <div class="field" id="guest-name-field">
         <label for="guest-name" data-i18n="web.guest.nameLabel">Ваше имя (необязательно)</label>
@@ -453,12 +453,12 @@ video.cursor-hidden{cursor:none}
       <p class="lead ws-lead" data-i18n="web.connect.lead">Клиент называет ID и пароль из своего окна EnotDesk.</p>
       <form id="connect-form" class="connect-stack">
         <div class="field">
-          <label for="conn-id" data-i18n="web.connect.idOrPassHint">ID клиента (пароль необязателен, если разрешён вход по ID)</label>
+          <label for="conn-id" data-i18n="web.connect.idOrPassHint">ID клиента (9 цифр)</label>
           <input id="conn-id" name="session-id" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="web.connect.smartPlaceholder" placeholder="123 456 789">
         </div>
         <div class="field">
           <label for="conn-password" data-i18n="web.connect.password">Пароль сеанса</label>
-          <input id="conn-password" name="session-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="web.connect.passOptional" placeholder="Необязательно для входа с подтверждением">
+          <input id="conn-password" name="session-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="web.connect.passOptional" placeholder="Одноразовый пароль компьютера">
         </div>
         <div class="field" id="conn-contact-field">
           <label for="conn-contact" data-i18n="op.contactLabel">Клиент из адресной книги</label>
@@ -779,8 +779,8 @@ video.cursor-hidden{cursor:none}
   </section>
 
   <section id="op-waiting" class="card center-card hidden">
-    <h1 data-i18n="web.waiting.title">Ожидание согласия клиента</h1>
-    <p class="wait-note" data-i18n="web.waiting.note"></p>
+    <h1 id="op-waiting-title" data-i18n="web.waiting.title">Ожидание согласия клиента</h1>
+    <p id="op-waiting-note" class="wait-note" data-i18n="web.waiting.note"></p>
     <button id="btn-cancel" class="btn danger" type="button" data-i18n="web.waiting.cancel">Отменить</button>
   </section>
 

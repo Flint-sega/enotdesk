@@ -512,18 +512,44 @@ test('единое нативное главное окно: умный ввод
   assert.match(html, /id="remote-input"[^>]*type="text"/, 'поле подключения к ПК — type="text", не password');
   assert.ok(!/id="remote-input"[^>]*type="password"/.test(html), 'ссылка не маскируется как пароль');
   assert.ok(!/opCredentials/.test(preload) && !/'enot:opCredentials/.test(mainJs), 'старого моста кредов в главном окне нет');
-  for (const m of ['openOperatorWindow', 'openManagementConsole', 'connectDirect', 'authLogin', 'authLogout', 'openSystemSettings', 'downloadRelayFile']) {
+  for (const m of ['openOperatorWindow', 'openManagementConsole', 'connectDirect', 'authLogin', 'authLogout', 'openSystemSettings', 'requestPermission', 'setTheme', 'downloadRelayFile']) {
     assert.ok(preload.includes(m), `preload выставляет ${m}`);
   }
   assert.match(mainJs, /ipcMain\.handle\('enot:openOperatorWindow'/);
   assert.match(mainJs, /ipcMain\.handle\('enot:openManagementConsole'/);
   assert.match(mainJs, /ipcMain\.handle\('enot:connectDirect'/);
+  assert.match(mainJs, /ipcMain\.handle\('enot:setTheme'/);
+  assert.match(mainJs, /ipcMain\.handle\('enot:requestPermission'/);
   // мост api.mjs принимает только операции клиента помощи
   const api = readFileSync(path.join(dir, '..', 'lib', 'api.mjs'), 'utf8');
   const ops = /const OPERATIONS = \{([\s\S]*?)\n\};/.exec(api)?.[1] ?? '';
   for (const gone of ['login', 'session.claim', 'contacts.', 'members.', 'invites.', 'history.list', 'audit.list', 'totp.', 'password.change']) {
     assert.ok(!ops.includes(`'${gone}`) && !ops.includes(`  ${gone}:`), `операции ${gone} нет в мосте главного окна`);
   }
+});
+
+// ADR 0042: разделённые вкладки «Этот компьютер» | «Подключиться», тёмная/светлая тема,
+// убран выбор политики доступа (#host-policy), прямой вход по ID+паролю и мастер прав ОС.
+test('ADR 0042: разделённые экраны, переключение тем, отсутствие #host-policy и мастер прав ОС', () => {
+  const css = readFileSync(path.join(dir, 'styles.css'), 'utf8');
+  const appSrc = readFileSync(path.join(dir, 'app.js'), 'utf8');
+  assert.ok(!html.includes('id="host-policy"'), 'выбор политики входящего доступа (#host-policy) удалён');
+  assert.match(html, /id="main-tabs"[^>]*role="tablist"/, 'верхний переключатель вкладок на месте');
+  assert.match(html, /id="tab-this-pc"[^>]*aria-selected="true"/, 'вкладка «Этот компьютер» активна при запуске');
+  assert.match(html, /id="tab-connect"[^>]*aria-selected="false"/, 'вкладка «Подключиться» отделена');
+  assert.match(html, /<section id="view-connect"[^>]*class="[^"]*\bhidden\b/, 'экран «Подключиться» скрыт на старте');
+  assert.match(html, /id="toggle-accept" checked/, 'тумблер «Принимать подключения» включён по умолчанию');
+  assert.match(html, /id="btn-theme-toggle"/, 'кнопка переключения темы в шапке');
+  assert.match(html, /id="firstrun-perms-list"/, 'чек-лист разрешений ОС на экране первого запуска');
+  assert.match(html, /id="btn-firstrun-skip"/, 'кнопка пропуска прав для тех, кто только подключается');
+  assert.match(css, /:root\[data-theme="dark"\]/, 'тёмная тема (Концепт A) в CSS');
+  assert.match(css, /:root\[data-theme="light"\]/, 'светлая тема (Концепт B) в CSS');
+  assert.match(mainJs, /autoApprovePassword:\s*true/, 'main создаёт хост-сеанс с автоподтверждением по паролю');
+  assert.match(mainJs, /const autoApproved = connect\?\.autoApproved === true;/, 'openOperatorSessionWindow пробрасывает autoApproved в окно управления');
+  assert.match(appSrc, /if \(msg\.autoApproved === true\)/, 'app.js не показывает окно согласия при входе по ID+паролю');
+  const introPos = appSrc.indexOf("setI18nText(intro, 'data-i18n-html'");
+  const opNamePos = appSrc.indexOf("text($('consent-operator'), callerDisplay)");
+  assert.ok(introPos > 0 && opNamePos > introPos, 'имя звонящего записывается в #consent-operator ПОСЛЕ setI18nText (P1-1)');
 });
 
 // Регресс этапа 3 (найден живой приёмкой на лабе): main звал api.clearAuth(),

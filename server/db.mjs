@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
 // Последняя версия схемы; растёт с каждым версионированным шагом (A01 и далее).
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 // Версионированные шаги схемы (A01): каждая база — старая или новая — проходит
 // недостающие шаги по порядку, версия хранится в таблице schema_version.
@@ -229,6 +229,14 @@ const MIGRATIONS = [
     version: 12,
     up: (db) => {
       try { db.exec('ALTER TABLE sessions ADD COLUMN allow_id_only INTEGER NOT NULL DEFAULT 1'); } catch { /* колонка уже есть */ }
+    },
+  },
+  {
+    // v13 (ADR 0042): прямой вход по ID+паролю без отдельного диалога согласия
+    // (1 — клиент передал autoApprovePassword: true; 0 — прежний поток pending-consent).
+    version: 13,
+    up: (db) => {
+      try { db.exec('ALTER TABLE sessions ADD COLUMN auto_approve_password INTEGER NOT NULL DEFAULT 0'); } catch { /* колонка уже есть */ }
     },
   },
 ];

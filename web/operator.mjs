@@ -430,7 +430,10 @@ function leaveSession(reason, message) {
   const wasRecording = Boolean(activeRecorder && activeRecorder.state !== 'inactive');
   // Отмена до согласия хоста (!graceEligible): закрываем WS без /end,
   // чтобы сервер вернул хоста в waiting и не сбросил его 9-значный ID (ADR 0041).
-  const shouldEndOnServer = Boolean(sessionId) && !(reason === 'cancel' && !graceEligible);
+  // Исключение (ревью P2-7): при autoApproved операторском claim сервер уже перевёл
+  // хоста в approved на HTTP 201 — отмена до WS ready обязана отправить /end.
+  const serverApproved = graceEligible || Boolean(state.connect?.autoApproved && !guest);
+  const shouldEndOnServer = Boolean(sessionId) && !(reason === 'cancel' && !serverApproved);
   const ending = shouldEndOnServer ? api('POST', `/sessions/${encodeURIComponent(sessionId)}/end`).catch(() => {}) : null;
   ws = null;
   // При активной записи оставляем окно на #op-ended, чтобы асинхронный onstop и
@@ -1379,7 +1382,7 @@ async function onSignal(msg) {
             showStatus(t('op.waitingScreen'));
             await machineOffer();
           } else {
-            showOnly('op-waiting');
+            showWaitingScreen(true);
             showStatus(t('op.waitingScreen'));
           }
         } finally { offerStarting = false; }
@@ -2226,6 +2229,22 @@ function setGuestMode(mode) {
   text($('guest-error'), '');
 }
 
+function showWaitingScreen(direct = false) {
+  const titleEl = $('op-waiting-title');
+  const noteEl = $('op-waiting-note');
+  const titleKey = direct ? 'web.waiting.directTitle' : 'web.waiting.title';
+  const noteKey = direct ? 'web.waiting.directNote' : 'web.waiting.note';
+  if (titleEl) {
+    titleEl.setAttribute('data-i18n', titleKey);
+    text(titleEl, t(titleKey));
+  }
+  if (noteEl) {
+    noteEl.setAttribute('data-i18n', noteKey);
+    text(noteEl, t(noteKey));
+  }
+  showOnly('op-waiting');
+}
+
 function setGuestLandingMode(on) {
   (on ? hide : show)($('staff-login-wrap'));
   (on ? show : hide)($('guest-landing-head'));
@@ -2348,13 +2367,18 @@ function wire() {
         text($('guest-error'), t('connect.modeInvalid'));
         return;
       }
-      const password = $('guest-pass')?.value || undefined;
+      const password = $('guest-pass')?.value || '';
+      if (!password) {
+        text($('guest-error'), t('connect.passwordRequired'));
+        $('guest-pass')?.focus();
+        return;
+      }
       setBusy(button, true);
       try {
         result = await api('POST', '/guest/claim-id', {
           hostId,
+          password,
           ...(callerName ? { callerName } : {}),
-          ...(password ? { password } : {}),
         });
         if (result.status !== 201) {
           const code = result.body?.error?.code;
@@ -2377,10 +2401,11 @@ function wire() {
     text($('guest-error'), '');
     text($('op-chat-log'), '');
     guestToken = result.body.token;
-    state.connect = { sessionId: result.body.sessionId, claimId: result.body.claimId, guest: true, machineId: null };
+    const autoApproved = result.body.autoApproved === true || result.body.state === 'approved';
+    state.connect = { sessionId: result.body.sessionId, claimId: result.body.claimId, guest: true, machineId: null, ...(autoApproved ? { autoApproved: true } : {}) };
     setSessionTarget(formatHostId(result.body.sessionId));
     hide($('btn-logout'));
-    showOnly('op-waiting');
+    showWaitingScreen(autoApproved);
     openSignal();
   });
   $('login-form')?.addEventListener('submit', async (e) => {
@@ -2454,10 +2479,13 @@ function wire() {
         // контакт из адресной книги (необязателен, как в desktop)
         res = await api('POST', `/sessions/${encodeURIComponent(id)}/claim`, { password, ...(contactId ? { contactId } : {}) });
       } else {
-        // Пустой пароль: сначала one-click /connect (хаб), если не закреплён (404) — ID-only claim (ADR 0041)
+        // Пустой пароль: только one-click /connect (хаб); для обычных ID-сеансов нужен пароль (ADR 0042)
         res = await api('GET', `/sessions/${encodeURIComponent(id)}/connect`);
         if (res.status === 404) {
-          res = await api('POST', `/sessions/${encodeURIComponent(id)}/claim`, { ...(contactId ? { contactId } : {}) });
+          try { popupWin?.close(); } catch { /* уже закрыто */ }
+          text($('conn-error'), t('connect.passwordRequired'));
+          $('conn-password')?.focus();
+          return;
         }
       }
       if (res.status !== 201 && res.status !== 200) {
@@ -2469,18 +2497,19 @@ function wire() {
         if (code === 'password_required') $('conn-password')?.focus();
         return;
       }
-      const nextConnect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null };
+      const autoApproved = res.body.autoApproved === true || res.body.state === 'approved';
+      const nextConnect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null, ...(autoApproved ? { autoApproved: true } : {}) };
       const targetName = contactLabel || res.body.sessionId;
       if (await launchSessionWindow({ connect: nextConnect, joinCard: null, targetName, popupWin })) {
         $('conn-password').value = '';
         text($('conn-error'), '');
         return;
       }
-      state.connect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null };
+      state.connect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null, ...(autoApproved ? { autoApproved: true } : {}) };
       text($('op-chat-log'), ''); // лог чата не переживает сеанс (приёмка C+D, minor UI)
       setSessionTarget(targetName);
       text($('conn-error'), '');
-      showOnly('op-waiting');
+      showWaitingScreen(autoApproved);
       openSignal();
     } catch {
       try { popupWin?.close(); } catch { /* уже закрыто */ }
@@ -2616,7 +2645,7 @@ function wire() {
       setSessionTarget(targetMachine.name);
       // G1: пароль сеанса — коллега подключается join-формой по ID+паролю
       showJoinCard(sessionId, password);
-      showOnly('op-waiting');
+      showWaitingScreen(true);
       openSignal();
     } catch {
       try { popupWin?.close(); } catch { /* уже закрыто */ }
@@ -2835,7 +2864,7 @@ function wire() {
           const closing = ws;
           const sid = state.connect.sessionId;
           const cred = state.connect.guest ? guestToken : token;
-          const approved = graceEligible;
+          const approved = graceEligible || Boolean(state.connect.autoApproved && !state.connect.guest);
           ws = null;
           state.connect = null;
           try { closing?.close(1000, 'end'); } catch { /* уже закрыт */ }
@@ -2850,7 +2879,7 @@ function wire() {
           }
         }
       });
-      showOnly('op-waiting');
+      showWaitingScreen(Boolean(state.connect?.autoApproved || state.connect?.machineId));
       openSignal();
       return;
     }

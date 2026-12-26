@@ -78,6 +78,7 @@ export function cleanupSession() {
   enot.closeSignal().catch(() => {});
   streamPaused = false;
   text($('btn-pause-stream'), t('client.hideScreen'));
+  text($('client-live-note'), '');
   state.session = null;
   state.pendingClaim = null;
   state.inputActiveClaimId = null; // арбитраж сеанса не протекает в следующий (P3-1)

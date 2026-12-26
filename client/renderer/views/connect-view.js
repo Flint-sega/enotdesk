@@ -1,6 +1,6 @@
-// Правая колонка главного окна (ADR 0041): умное подключение к другому ПК
-// (9-значный ID, ссылка-приглашение, вставка ID+пароль), недавние подключения,
-// нативная авторизация корпоративного аккаунта и быстрые списки «Машины» / «Контакты».
+// Экран «Подключиться» (ADR 0042): подключение к другому ПК по ID и паролю
+// (вход сразу) или по ссылке-приглашению (с подтверждением владельца), недавние
+// подключения, авторизация корпоративного аккаунта и быстрые списки «Машины» / «Контакты».
 
 import { $, enot, text, show, hide, setBusy, roleName } from '../dom.js';
 import { t } from '../../lib/i18n.mjs';
@@ -40,33 +40,39 @@ function updateInputPreview() {
   const parsed = parseConnectInput(raw, serverUrl);
   const chip = $('remote-mode-chip');
   const passWrap = $('remote-password-wrap');
+  const callerWrap = $('caller-name-wrap');
   chip.className = 'mode-chip';
   if (parsed.kind === 'empty') {
     text(chip, t('connect.modeEmpty'));
     show(passWrap);
+    hide(callerWrap);
     return parsed;
   }
   if (parsed.kind === 'guest-link') {
     chip.classList.add('mode-chip--ok');
     text(chip, t('connect.modeLink'));
     hide(passWrap);
+    (auth.authenticated ? hide : show)(callerWrap);
     return parsed;
   }
   if (parsed.kind === 'id-password') {
     chip.classList.add('mode-chip--ok');
     text(chip, t('connect.modeIdPass'));
     show(passWrap);
+    hide(callerWrap);
     return parsed;
   }
   if (parsed.kind === 'id') {
     chip.classList.add('mode-chip--ok');
     text(chip, t('connect.modeId'));
     show(passWrap);
+    hide(callerWrap);
     return parsed;
   }
   chip.classList.add('mode-chip--warn');
   text(chip, t('connect.modeInvalid'));
   show(passWrap);
+  hide(callerWrap);
   return parsed;
 }
 
@@ -116,6 +122,16 @@ $('remote-connect-form').addEventListener('submit', async (e) => {
   const callerName = $('caller-name').value.trim();
   if (callerName) enot.setCallerName?.(callerName).catch(() => {});
 
+  if (parsed.kind !== 'guest-link') {
+    const password = parsed.kind === 'id-password' ? parsed.password : $('remote-password').value;
+    if (!password) {
+      text($('remote-error'), t('connect.passwordRequired'));
+      show($('remote-password-wrap'));
+      $('remote-password').focus();
+      return;
+    }
+  }
+
   setBusy(btn, true, t('connect.busy'));
   try {
     let res;
@@ -141,7 +157,10 @@ $('remote-connect-form').addEventListener('submit', async (e) => {
     if (parsed.kind === 'guest-link') $('remote-input').value = '';
     $('remote-password').value = '';
     updateInputPreview();
-    text($('remote-status'), t(res.kind === 'browser' ? 'connect.openedBrowser' : 'connect.opened'));
+    const okKey = res.kind === 'browser'
+      ? 'connect.openedBrowser'
+      : (res.autoApproved ? 'connect.openedDirect' : 'connect.opened');
+    text($('remote-status'), t(okKey));
     await refreshRecents();
   } catch {
     text($('remote-error'), t('common.serverError'));
@@ -206,7 +225,7 @@ function renderRecents() {
       }
       $('remote-input').value = formatHostId(item.id);
       updateInputPreview();
-      $('remote-input').focus();
+      $('remote-password').focus();
     });
     row.append(info, go);
     list.append(row);
@@ -266,7 +285,7 @@ $('btn-qm-submit').addEventListener('click', async () => {
       return;
     }
     closeInlineMachineClaim();
-    text($('remote-status'), t('connect.opened'));
+    text($('remote-status'), t('connect.openedDirect'));
     await refreshRecents();
   } catch {
     text($('qm-error'), t('common.serverError'));
@@ -364,12 +383,11 @@ function renderAuthUi() {
     show($('account-pill'));
     text($('account-name'), auth.user.name || auth.user.login || '');
     text($('account-role'), roleName(auth.user.role));
-    hide($('caller-name-wrap'));
   } else {
     show($('btn-account-login'));
     hide($('account-pill'));
-    show($('caller-name-wrap'));
   }
+  updateInputPreview();
   if (activeSubTab === 'machines') void loadQuickMachines();
   if (activeSubTab === 'contacts') void loadQuickContacts();
 }

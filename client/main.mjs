@@ -2,7 +2,7 @@
 // ворота нативного ввода по реальному WS-состоянию, выбор источника захвата.
 // Рендереру доступен только context-isolated мост window.enot (preload.cjs).
 
-import { app, BrowserWindow, ipcMain, session, desktopCapturer, screen, clipboard, systemPreferences, Menu, dialog, Notification, powerSaveBlocker, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, session, desktopCapturer, screen, clipboard, systemPreferences, Menu, dialog, Notification, powerSaveBlocker, safeStorage, shell, nativeTheme } from 'electron';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -216,11 +216,19 @@ let settings = {
   serverUrl: DEFAULT_SERVER_URL,
   allowInsecureHttp: false,
   locale: null,
+  theme: null,
   hostId: null,
   callerName: '',
-  allowIdOnly: true,
+  allowIdOnly: false,
   recentConnections: [],
 };
+function effectiveTheme() {
+  if (settings.theme === 'dark' || settings.theme === 'light') return settings.theme;
+  try { return nativeTheme?.shouldUseDarkColors === false ? 'light' : 'dark'; } catch { return 'dark'; }
+}
+function themeBg(theme) {
+  return theme === 'light' ? '#F6F7F5' : '#0B1014';
+}
 // Первый запуск: был ли settings.json до старта (заполняется в loadSettings ДО
 // записи файла) и подтвердил ли его рендерер («Продолжить»).
 let settingsFileExistedAtBoot = true;
@@ -424,7 +432,9 @@ const STARTUP_JOIN_LINK = process.argv.slice(1).find((a) => typeof a === 'string
 const STARTUP_INVITE_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseInviteLink(a)) ?? null;
 
 // Токены живут только здесь (main). Рендереру не возвращаются.
-const hostCredentials = () => ({ hostId: settings.hostId, password: helpPassword, allowIdOnly: settings.allowIdOnly !== false });
+// ADR 0042: клиент помощи всегда создаёт сеанс с autoApprovePassword: true
+// (ID + пароль → вход сразу без окна согласия; ссылка → всегда с подтверждением).
+const hostCredentials = () => ({ hostId: settings.hostId, password: helpPassword, allowIdOnly: false, autoApprovePassword: true });
 const makeApi = () => createApi({ baseUrl: settings.serverUrl, hostCredentials });
 let api = makeApi();
 const keepAwake = createKeepAwake();
@@ -491,11 +501,12 @@ function loadSettings() {
     if (typeof raw.serverUrl === 'string' && raw.serverUrl) savedUrl = raw.serverUrl;
     settings.allowInsecureHttp = raw.allowInsecureHttp === true;
     settings.locale = raw.locale === 'ru' || raw.locale === 'en' ? raw.locale : null; // null = по системе
+    settings.theme = raw.theme === 'dark' || raw.theme === 'light' ? raw.theme : null; // null = по теме ОС
     // Закреплённый ID ПК: читаем сохранённый (иначе генерировался бы заново
     // при каждом запуске — ровно то, чего владелец не хочет)
     if (/^\d{9}$/.test(raw.hostId ?? '')) settings.hostId = raw.hostId;
     settings.callerName = sanitizeCallerName(raw.callerName);
-    settings.allowIdOnly = typeof raw.allowIdOnly === 'boolean' ? raw.allowIdOnly : true;
+    settings.allowIdOnly = false;
     if (Array.isArray(raw.recentConnections)) {
       settings.recentConnections = raw.recentConnections
         .filter((r) => r && typeof r === 'object' && typeof r.id === 'string' && r.id.length <= 64 && ['id', 'link', 'machine'].includes(r.kind))
@@ -938,9 +949,24 @@ function wireSignal(client, auth, role) {
       idleWarned = false;
     }
     if (msg.type === 'claim' && msg.claimId) {
-      // Тестовая сборка (ENOT_AUTO_CONSENT): claim подтверждается автоматически —
-      // живая приёмка без человека у клиента. Прод-сборки флаг не содержат.
-      if (TEST_AUTO_CONSENT) {
+      if (msg.autoApproved === true) {
+        // Прямой вход по ID + одноразовому паролю (ADR 0042): информируем владельца ПК
+        // системным уведомлением (в окне одновременно открывается экран «Подключён»).
+        try {
+          if (!SMOKE && Notification.isSupported()) {
+            const op = msg.operator ?? {};
+            const who = op.guest === true
+              ? (op.callerName || (op.name && op.name !== 'Guest' ? op.name : t(msg.mode === 'password' ? 'guest.passwordHelper' : 'guest.name')))
+              : (op.name || t('client.noOperator'));
+            new Notification({
+              title: t('client.autoConnectedNotifTitle'),
+              body: t('client.autoConnectedNotifBody', { name: who }),
+            }).show();
+          }
+        } catch { /* ОС без поддержки уведомлений — не критично */ }
+      } else if (TEST_AUTO_CONSENT) {
+        // Тестовая сборка (ENOT_AUTO_CONSENT): claim подтверждается автоматически —
+        // живая приёмка без человека у клиента. Прод-сборки флаг не содержат.
         api.request('session.decision', { sessionId: auth.sessionId, claimId: msg.claimId, allow: true })
           .catch(() => { /* ретрай придёт реплеем approved при переподключении */ });
       }
@@ -1458,6 +1484,7 @@ function openOperatorSessionWindow(raw, explicitOrigin = null) {
   const claimId = typeof connect?.claimId === 'string' && connect.claimId.length > 0 && connect.claimId.length <= 128 ? connect.claimId : null;
   const machineId = typeof connect?.machineId === 'string' && connect.machineId.length > 0 && connect.machineId.length <= 64 ? connect.machineId : null;
   const isGuest = Boolean(guestToken);
+  const autoApproved = connect?.autoApproved === true;
   const targetName = typeof raw.targetName === 'string' ? raw.targetName.trim().slice(0, 120) : '';
   const user = raw.user && typeof raw.user === 'object'
     ? {
@@ -1509,7 +1536,7 @@ function openOperatorSessionWindow(raw, explicitOrigin = null) {
       token: isGuest ? null : token,
       guestToken: isGuest ? guestToken : null,
       user: isGuest ? null : user,
-      connect: { sessionId, claimId, machineId, guest: isGuest },
+      connect: { sessionId, claimId, machineId, guest: isGuest, ...(autoApproved ? { autoApproved: true } : {}) },
       joinCard,
       targetName: targetName || sessionId,
     },
@@ -1641,23 +1668,30 @@ async function connectDirect(payload = {}) {
   if (kind === 'guest-id') {
     const hostId = normalizeHostId(String(payload.hostId ?? ''));
     if (!hostId) return { ok: false, code: 'bad_host_id' };
+    const password = typeof payload.password === 'string' && payload.password ? payload.password : '';
+    if (!password) return { ok: false, code: 'password_required' };
     const callerName = sanitizeCallerName(payload.callerName ?? settings.callerName) || undefined;
-    const password = typeof payload.password === 'string' && payload.password ? payload.password : undefined;
     const r = await serverJson('POST', '/guest/claim-id', {
-      body: { hostId, ...(callerName ? { callerName } : {}), ...(password ? { password } : {}) },
+      body: { hostId, password, ...(callerName ? { callerName } : {}) },
     });
     if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId || !r.body?.token) {
       return { ok: false, status: r.status, code: r.code ?? 'bad_request', message: r.message };
     }
     const label = formatHostId(hostId);
+    const autoApproved = r.body.autoApproved === true || r.body.state === 'approved';
     const opened = openOperatorSessionWindow({
       guestToken: r.body.token,
-      connect: { sessionId: r.body.sessionId, claimId: r.body.claimId, guest: true },
+      connect: {
+        sessionId: r.body.sessionId,
+        claimId: r.body.claimId,
+        guest: true,
+        ...(autoApproved ? { autoApproved: true } : {}),
+      },
       targetName: label,
     }, urls.origin);
     if (!opened.ok) return { ok: false, code: opened.reason };
     pushRecentConnection({ id: hostId, kind: 'id', label });
-    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId };
+    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId, autoApproved };
   }
 
   if (kind === 'operator-claim') {
@@ -1665,10 +1699,11 @@ async function connectDirect(payload = {}) {
     const hostId = normalizeHostId(String(payload.hostId ?? '')) || String(payload.hostId ?? '').trim();
     if (!hostId || hostId.length > 64) return { ok: false, code: 'bad_host_id' };
     const password = typeof payload.password === 'string' ? payload.password : '';
+    if (!password) return { ok: false, code: 'password_required' };
     const contactId = typeof payload.contactId === 'string' && payload.contactId ? payload.contactId : undefined;
     const r = await serverJson('POST', `/sessions/${encodeURIComponent(hostId)}/claim`, {
       token: desktopAuth.token,
-      body: { ...(password ? { password } : {}), ...(contactId ? { contactId } : {}) },
+      body: { password, ...(contactId ? { contactId } : {}) },
     });
     if (r.status === 401) { setDesktopAuth(null); return { ok: false, status: 401, code: 'unauthorized' }; }
     if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId) {
@@ -1676,15 +1711,21 @@ async function connectDirect(payload = {}) {
     }
     const label = typeof payload.targetName === 'string' && payload.targetName.trim()
       ? payload.targetName.trim().slice(0, 80) : formatHostId(hostId);
+    const autoApproved = r.body.autoApproved === true || r.body.state === 'approved';
     const opened = openOperatorSessionWindow({
       token: desktopAuth.token,
       user: desktopAuth.user,
-      connect: { sessionId: r.body.sessionId, claimId: r.body.claimId, machineId: r.body.machineId ?? null },
+      connect: {
+        sessionId: r.body.sessionId,
+        claimId: r.body.claimId,
+        machineId: r.body.machineId ?? null,
+        ...(autoApproved ? { autoApproved: true } : {}),
+      },
       targetName: label,
     }, urls.origin);
     if (!opened.ok) return { ok: false, code: opened.reason };
     pushRecentConnection({ id: hostId, kind: 'id', label });
-    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId };
+    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId, autoApproved };
   }
 
   if (kind === 'machine-claim') {
@@ -1778,9 +1819,11 @@ function registerIpc() {
       serverUrl: settings.serverUrl,
       allowInsecureHttp: settings.allowInsecureHttp,
       locale: settings.locale,
+      theme: effectiveTheme(),
       hostId: settings.hostId,
       callerName: settings.callerName,
-      allowIdOnly: settings.allowIdOnly !== false,
+      allowIdOnly: false,
+      autoApprovePassword: true,
       recentConnections: settings.recentConnections ?? [],
       firstRun: firstRun(),
       smoke: SMOKE,
@@ -1929,18 +1972,18 @@ function registerIpc() {
   });
   ipcMain.handle('enot:updateSessionPolicy', async (e, payload = {}) => {
     guard(e);
-    const hasAllow = typeof payload?.allowIdOnly === 'boolean';
+    if (payload?.allowIdOnly === true) {
+      return { ok: false, status: 400, code: 'id_only_unsupported', message: 'ID-only access without password is disabled' };
+    }
     const rotatePassword = payload?.rotatePassword === true;
-    const nextAllow = hasAllow ? payload.allowIdOnly : (settings.allowIdOnly !== false);
     const candidatePassword = rotatePassword ? launchPassword() : null;
-    // Сначала подтверждаем смену на сервере (ревью P2-5: без тихого fail-open при сбое)
-    if (api?.hostSessionId && api?.hostToken && (hasAllow || rotatePassword)) {
+    // Сначала подтверждаем ротацию на сервере (ревью P2-5: без тихого расхождения при сбое)
+    if (api?.hostSessionId && api?.hostToken && candidatePassword) {
       let r;
       try {
         r = await api.request('session.policy', {
           sessionId: api.hostSessionId,
-          ...(hasAllow ? { allowIdOnly: nextAllow } : {}),
-          ...(candidatePassword ? { password: candidatePassword } : {}),
+          password: candidatePassword,
         });
       } catch (err) {
         return { ok: false, code: 'server-unreachable', message: String(err?.message ?? err) };
@@ -1949,14 +1992,10 @@ function registerIpc() {
         return { ok: false, status: r.status, code: r.body?.error?.code ?? 'fail', message: r.body?.error?.message };
       }
     }
-    if (hasAllow) {
-      settings.allowIdOnly = nextAllow;
-      saveSettings();
-    }
     if (candidatePassword) helpPassword = candidatePassword;
     return {
       ok: true,
-      allowIdOnly: settings.allowIdOnly !== false,
+      allowIdOnly: false,
       ...(candidatePassword ? { password: candidatePassword } : {}),
     };
   });
@@ -1971,6 +2010,44 @@ function registerIpc() {
     settings.recentConnections = [];
     saveSettings();
     return { ok: true };
+  });
+  ipcMain.handle('enot:setTheme', (e, nextTheme) => {
+    guard(e);
+    if (nextTheme !== 'dark' && nextTheme !== 'light') return { ok: false, reason: 'bad-theme' };
+    settings.theme = nextTheme;
+    saveSettings();
+    if (win && !win.isDestroyed()) {
+      try { win.setBackgroundColor(themeBg(nextTheme)); } catch { /* ignore */ }
+    }
+    return { ok: true, theme: nextTheme };
+  });
+  ipcMain.handle('enot:requestPermission', async (e, kind) => {
+    guard(e);
+    if (kind !== 'screen' && kind !== 'accessibility') return { ok: false, reason: 'bad-kind' };
+    if (process.platform !== 'darwin') {
+      return { ok: false, reason: 'unsupported-platform', permissions: permissionsReport() };
+    }
+    if (kind === 'screen') {
+      // Мягкий вызов getSources регистрирует EnotDesk в TCC-списке macOS и
+      // инициирует нативный системный запрос доступа к записи экрана.
+      try {
+        await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      } catch { /* ожидаемо при denied — далее открываем настройки */ }
+      const st = (() => { try { return systemPreferences.getMediaAccessStatus('screen'); } catch { return 'unknown'; } })();
+      if (st !== 'granted') {
+        const target = macSettingsUrl('screen');
+        if (target) { try { await shell.openExternal(target); } catch { /* ignore */ } }
+      }
+    } else {
+      // isTrustedAccessibilityClient(true) показывает нативный системный диалог macOS
+      // с прямой кнопкой перехода в «Универсальный доступ».
+      const granted = (() => { try { return systemPreferences.isTrustedAccessibilityClient(true) === true; } catch { return false; } })();
+      if (!granted) {
+        const target = macSettingsUrl('accessibility');
+        if (target) { try { await shell.openExternal(target); } catch { /* ignore */ } }
+      }
+    }
+    return { ok: true, permissions: permissionsReport() };
   });
   ipcMain.handle('enot:openSystemSettings', async (e, kind) => {
     guard(e);
@@ -2455,15 +2532,15 @@ function registerIpc() {
 function createWindow() {
   bootLog.write('win', 'создаётся главное окно');
   win = new BrowserWindow({
-    // Единое двухколоночное окно (ADR 0041): «Этот компьютер» слева +
-    // «Подключиться к другому ПК» справа без лишних вкладок и окон
-    width: 980,
-    height: 640,
+    // Компактное разделённое окно A+B (ADR 0042): на старте только «Этот компьютер»,
+    // переключение на «Подключиться» верхним сегментом; Ночной и Дневной режимы.
+    width: 520,
+    height: 660,
     useContentSize: true,
-    minWidth: 840,
-    minHeight: 560,
+    minWidth: 460,
+    minHeight: 580,
     title: 'EnotDesk',
-    backgroundColor: '#020D0B',
+    backgroundColor: themeBg(effectiveTheme()),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(import.meta.dirname, 'preload.cjs'),
