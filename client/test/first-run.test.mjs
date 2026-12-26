@@ -169,7 +169,7 @@ test('первый запуск: «Продолжить» доходит до ma
   assert.match(preload, /firstRunDone: \(\) => ipcRenderer\.invoke\('enot:firstRunDone'\)/);
   assert.match(read('main.mjs'), /ipcMain\.handle\('enot:firstRunDone', \(e\) => \{ guard\(e\); firstRunConfirmed = true; return \{ ok: true \}; \}\);/);
   const html = read('renderer/index.html');
-  assert.match(html, /<button id="btn-firstrun-continue" class="cta" data-i18n="firstRun\.continue">/);
+  assert.match(html, /<button id="btn-firstrun-continue" class="cta"[^>]*data-i18n="firstRun\.continue">/);
   const js = read('renderer/settings.js');
   assert.match(js, /\$\('btn-firstrun-continue'\)\.addEventListener\('click', finishFirstRun\)/);
   assert.match(js, /if \(open\.id === 'firstrun-overlay'\) \{ finishFirstRun\(\); return; \}/, 'Escape на экране первого запуска тоже подтверждает его');

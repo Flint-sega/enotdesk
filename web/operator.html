@@ -365,7 +365,7 @@ video.cursor-hidden{cursor:none}
 </head>
 <body class="aurora-bg" data-locale="__LOCALE__" data-guest-help="__GUEST_HELP__">
 <header class="op-head">
-  <a class="brand" href="/downloads"><img src="/brand/enot-brand-72.png" alt="" width="42" height="42"><span>Enot<span class="grad">Desk</span></span></a>
+  <a id="brand-home" class="brand" href="/downloads"><img src="/brand/enot-brand-72.png" alt="" width="42" height="42"><span>Enot<span class="grad">Desk</span></span></a>
   <div class="op-user">
     <span class="name" id="op-user-name"></span>
     <span class="badge" id="op-user-role"></span>
@@ -375,49 +375,73 @@ video.cursor-hidden{cursor:none}
       <option value="en">English</option>
     </select>
     <button id="btn-nav-account" class="btn ghost hidden" type="button" data-i18n="web.account.open">Аккаунт</button>
-    <button id="btn-logout" class="btn ghost" type="button" data-i18n="web.logout">Выйти</button>
+    <button id="btn-logout" class="btn ghost hidden" type="button" data-i18n="web.logout">Выйти</button>
   </div>
 </header>
 <main>
   <section id="view-login" class="card auth-card hidden">
     <img class="auth-avatar" src="/brand/enot-avatar.webp" alt="" width="96" height="96">
-    <h1 data-i18n="web.login.title">Вход для оператора</h1>
-    <p class="lead" data-i18n="web.login.lead">Тот же аккаунт, что и в desktop-приложении.</p>
-    <form class="form-stack" id="login-form">
-      <div class="field">
-        <label for="login-login" data-i18n="web.login.login">Логин</label>
-        <input id="login-login" name="login" autocomplete="username" required>
+    <div id="staff-login-wrap">
+      <h1 data-i18n="web.login.title">Вход для оператора</h1>
+      <p class="lead" data-i18n="web.login.lead">Тот же аккаунт, что и в desktop-приложении.</p>
+      <form class="form-stack" id="login-form">
+        <div class="field">
+          <label for="login-login" data-i18n="web.login.login">Логин</label>
+          <input id="login-login" name="login" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="login-password" data-i18n="web.login.password">Пароль</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <!-- Второй фактор: поле скрыто, пока сервер не ответит totp_required (как в desktop) -->
+        <div class="field hidden" id="field-login-totp">
+          <label for="login-totp" data-i18n="op.totpCode">Код подтверждения</label>
+          <input id="login-totp" name="totp" inputmode="numeric" autocomplete="one-time-code" data-i18n-placeholder="op.totpPlaceholder" placeholder="6 цифр или резервный код">
+        </div>
+        <!-- «Запомнить меня» — только в окне оператора desktop-приложения (мост
+             window.enotOperator, шифрование ОС); в обычном браузере поле скрыто -->
+        <label class="check hidden" id="field-login-remember"><input type="checkbox" id="login-remember"><span data-i18n="op.remember">Запомнить меня</span></label>
+        <button id="btn-login" class="btn wide" type="submit" data-i18n="web.login.submit">Войти</button>
+      </form>
+      <p class="form-error" id="login-error" aria-live="polite"></p>
+    </div>
+    <div id="guest-landing-head" class="hidden">
+      <h1 data-i18n="web.guest.landingTitle">Подключение по приглашению</h1>
+      <p class="lead" data-i18n="web.guest.landingLead">Вас пригласили помочь с компьютером. Нажмите кнопку ниже — владелец увидит запрос и подтвердит доступ.</p>
+    </div>
+    <form class="form-stack hidden" id="guest-form" autocomplete="off">
+      <h2 id="guest-form-heading" data-i18n="guest.title">Помочь без аккаунта</h2>
+      <div class="row" id="guest-mode-switch">
+        <button id="btn-guest-mode-link" class="btn ghost" type="button" aria-pressed="true" data-i18n="web.guest.modeLink">По ссылке</button>
+        <button id="btn-guest-mode-id" class="btn ghost" type="button" aria-pressed="false" data-i18n="web.guest.modeId">По ID (9 цифр)</button>
       </div>
-      <div class="field">
-        <label for="login-password" data-i18n="web.login.password">Пароль</label>
-        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
-      </div>
-      <!-- Второй фактор: поле скрыто, пока сервер не ответит totp_required (как в desktop) -->
-      <div class="field hidden" id="field-login-totp">
-        <label for="login-totp" data-i18n="op.totpCode">Код подтверждения</label>
-        <input id="login-totp" name="totp" inputmode="numeric" autocomplete="one-time-code" data-i18n-placeholder="op.totpPlaceholder" placeholder="6 цифр или резервный код">
-      </div>
-      <!-- «Запомнить меня» — только в окне оператора desktop-приложения (мост
-           window.enotOperator, шифрование ОС); в обычном браузере поле скрыто -->
-      <label class="check hidden" id="field-login-remember"><input type="checkbox" id="login-remember"><span data-i18n="op.remember">Запомнить меня</span></label>
-      <button id="btn-login" class="btn wide" type="submit" data-i18n="web.login.submit">Войти</button>
-    </form>
-    <p class="form-error" id="login-error" aria-live="polite"></p>
-    <form class="form-stack hidden" id="guest-form">
-      <h2 data-i18n="guest.title">Помочь без аккаунта</h2>
-      <div class="field">
+      <div class="field" id="guest-link-field">
         <label for="guest-link" data-i18n="guest.invitation">Ссылка от человека, которому вы помогаете</label>
-        <input id="guest-link" type="password" autocomplete="off" maxlength="2048" required>
+        <input id="guest-link" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore maxlength="2048">
+      </div>
+      <div class="field hidden" id="guest-id-field">
+        <label for="guest-id" data-i18n="web.guest.idLabel">ID компьютера (9 цифр)</label>
+        <input id="guest-id" type="text" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore maxlength="32" data-i18n-placeholder="web.guest.idPlaceholder" placeholder="123 456 789">
+      </div>
+      <div class="field hidden" id="guest-pass-field">
+        <label for="guest-pass" data-i18n="web.guest.passLabel">Пароль (если требуется)</label>
+        <input id="guest-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore maxlength="128" data-i18n-placeholder="web.guest.passPlaceholder" placeholder="Необязательно, если владелец подтвердит вход">
+      </div>
+      <div class="field" id="guest-name-field">
+        <label for="guest-name" data-i18n="web.guest.nameLabel">Ваше имя (необязательно)</label>
+        <input id="guest-name" type="text" autocomplete="off" maxlength="60" data-i18n-placeholder="web.guest.namePlaceholder" placeholder="Например: Иван">
       </div>
       <button id="btn-guest" class="btn wide" type="submit" data-i18n="guest.request">Запросить подключение</button>
       <p class="form-error" id="guest-error" aria-live="polite"></p>
+      <button id="btn-show-staff-login" class="btn ghost hidden" type="button" data-i18n="web.guest.showStaffLogin">Войти как оператор компании</button>
     </form>
   </section>
 
   <section id="view-denied" class="card center-card hidden">
     <h1 data-i18n="web.denied.title">Недостаточно прав</h1>
     <p class="lead" data-i18n="web.denied.lead"></p>
-    <a class="btn ghost" href="/downloads" data-i18n="web.denied.home">На страницу загрузок</a>
+    <a id="denied-home-link" class="btn ghost" href="/downloads" data-i18n="web.denied.home">На страницу загрузок</a>
+    <button id="btn-denied-relogin" class="btn hidden" type="button" data-i18n="web.denied.relogin">Войти другим аккаунтом</button>
   </section>
 
   <!-- Рабочий стол оператора (20.10, запрос владельца): слева — подключение к клиенту,
@@ -429,12 +453,12 @@ video.cursor-hidden{cursor:none}
       <p class="lead ws-lead" data-i18n="web.connect.lead">Клиент называет ID и пароль из своего окна EnotDesk.</p>
       <form id="connect-form" class="connect-stack">
         <div class="field">
-          <label for="conn-id" data-i18n="web.connect.id">ID клиента</label>
-          <input id="conn-id" name="session-id" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore>
+          <label for="conn-id" data-i18n="web.connect.idOrPassHint">ID клиента (пароль необязателен, если разрешён вход по ID)</label>
+          <input id="conn-id" name="session-id" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="web.connect.smartPlaceholder" placeholder="123 456 789">
         </div>
         <div class="field">
           <label for="conn-password" data-i18n="web.connect.password">Пароль сеанса</label>
-          <input id="conn-password" name="session-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore>
+          <input id="conn-password" name="session-pass" class="secret-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="web.connect.passOptional" placeholder="Необязательно для входа с подтверждением">
         </div>
         <div class="field" id="conn-contact-field">
           <label for="conn-contact" data-i18n="op.contactLabel">Клиент из адресной книги</label>
@@ -532,7 +556,7 @@ video.cursor-hidden{cursor:none}
           <button id="btn-machines-refresh" class="btn ghost" type="button" data-i18n="web.machines.refresh">Обновить</button>
         </div>
         <div class="card machines-claim hidden" id="machines-claim">
-          <h2 data-i18n="web.machines.claimTitle">Открыть терминал</h2>
+          <h2 data-i18n="web.machines.claimTitle">Подключение к машине</h2>
           <p class="note" id="machines-claim-name"></p>
           <form class="form-stack" id="machines-claim-form">
             <div class="field">
@@ -1015,7 +1039,7 @@ video.cursor-hidden{cursor:none}
     </div>
   </section>
 </main>
-<footer class="op-foot">EnotDesk v<span id="op-version">__VERSION__</span> · <span data-i18n="app.codename">Кроха</span></footer>
+<footer class="op-foot"><span>EnotDesk v<span id="op-version">__VERSION__</span> · <span data-i18n="app.codename">Кроха</span></span> <a id="foot-download-link" href="/downloads" data-i18n="web.footer.downloadApp">Скачать приложение EnotDesk</a></footer>
 <script type="module" src="/web/operator.mjs"></script>
 </body>
 </html>

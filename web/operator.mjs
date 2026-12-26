@@ -8,6 +8,7 @@ import { $, text, show, hide, setBusy, applyI18n, roleName } from '../client/ren
 import { state, operatorEndReasonText } from '../client/renderer/state.js';
 import { t, setLocale, getLocale } from '../client/lib/i18n.mjs';
 import { INPUT_KEYS, validateOutgoingSignal, GUEST_INVITE_RE } from '../client/lib/protocol.mjs';
+import { parseConnectInput, normalizeHostId, formatHostId } from '../client/lib/connect-input.mjs';
 import { parseChatMessage, chatMessage } from '../client/lib/chat.mjs';
 import { parseClipMessage, clipMessage } from '../client/lib/clipboard-sync.mjs';
 import {
@@ -95,7 +96,10 @@ function forgetSession() {
   token = null;
   closeMachineAdd(); // одноразовый код машины не остаётся в DOM после выхода
   $('btn-nav-account')?.classList.add('hidden'); // без входа раздел аккаунта недоступен
-  // «Выйти» видна всегда: до входа она уводит на главную (/downloads), владелец 20.10
+  // «Выйти» видна ТОЛЬКО авторизованному пользователю (ADR 0041): без входа не маячит и не уводит на /downloads
+  $('btn-logout')?.classList.add('hidden');
+  text($('op-user-name'), '');
+  text($('op-user-role'), '');
   document.cookie = `${COOKIE}=; path=/operator; Max-Age=0; SameSite=Strict`;
 }
 
@@ -388,7 +392,7 @@ function showConnectForm(message) {
   const wasGuest = state.connect?.guest === true;
   if (wasGuest) {
     guestToken = null;
-    show($('btn-logout'));
+    if (token) show($('btn-logout'));
   }
   stopSignalReconnect(); // страница покидает сеанс — авто-переподключение не нужно
   graceEligible = false; // новый сеанс: право на грейс считается заново
@@ -424,7 +428,10 @@ function leaveSession(reason, message) {
   const guest = state.connect?.guest === true;
   const closingSocket = ws;
   const wasRecording = Boolean(activeRecorder && activeRecorder.state !== 'inactive');
-  const ending = sessionId ? api('POST', `/sessions/${encodeURIComponent(sessionId)}/end`).catch(() => {}) : null;
+  // Отмена до согласия хоста (!graceEligible): закрываем WS без /end,
+  // чтобы сервер вернул хоста в waiting и не сбросил его 9-значный ID (ADR 0041).
+  const shouldEndOnServer = Boolean(sessionId) && !(reason === 'cancel' && !graceEligible);
+  const ending = shouldEndOnServer ? api('POST', `/sessions/${encodeURIComponent(sessionId)}/end`).catch(() => {}) : null;
   ws = null;
   // При активной записи оставляем окно на #op-ended, чтобы асинхронный onstop и
   // диалог сохранения .webm успели отработать без потери файла.
@@ -2151,6 +2158,7 @@ function applyRoleUi(role) {
   currentRole = role;
   const staff = CONNECT_ROLES.includes(role);
   show($('btn-nav-account')); // аккаунт — у любой вошедшей роли
+  show($('btn-logout'));
   const tabs = ROLE_TABS[role] ?? [];
   for (const id of PANEL_TABS) (tabs.includes(id) ? show : hide)($(id));
   (role === 'admin' ? show : hide)($('btn-machines-add'));
@@ -2204,42 +2212,176 @@ function rememberAfterLogin() {
 
 // ---- действия страницы ----
 
+let guestMode = 'link';
+function setGuestMode(mode) {
+  guestMode = mode === 'id' ? 'id' : 'link';
+  const isLink = guestMode === 'link';
+  $('btn-guest-mode-link')?.setAttribute('aria-pressed', String(isLink));
+  $('btn-guest-mode-id')?.setAttribute('aria-pressed', String(!isLink));
+  $('btn-guest-mode-link')?.classList.toggle('active', isLink);
+  $('btn-guest-mode-id')?.classList.toggle('active', !isLink);
+  (isLink ? show : hide)($('guest-link-field'));
+  (isLink ? hide : show)($('guest-id-field'));
+  (isLink ? hide : show)($('guest-pass-field'));
+  text($('guest-error'), '');
+}
+
+function setGuestLandingMode(on) {
+  (on ? hide : show)($('staff-login-wrap'));
+  (on ? show : hide)($('guest-landing-head'));
+  (on ? hide : show)($('guest-form-heading'));
+  (on ? show : hide)($('btn-show-staff-login'));
+}
+
 function wire() {
+  // В нативном Electron-приложении (ADR 0041) ни одна ссылка не ведёт на сайт /downloads
+  if (desk?.isDesktopApp) {
+    const brand = $('brand-home');
+    if (brand) {
+      brand.removeAttribute('href');
+      brand.addEventListener('click', (e) => e.preventDefault());
+    }
+    hide($('foot-download-link'));
+    hide($('denied-home-link'));
+    show($('btn-denied-relogin'));
+  }
+
+  $('btn-denied-relogin')?.addEventListener('click', async () => {
+    forgetSession();
+    if (desk?.notifyLogout) await desk.notifyLogout().catch(() => {});
+    else showOnly('view-login');
+  });
+
+  $('btn-guest-mode-link')?.addEventListener('click', () => setGuestMode('link'));
+  $('btn-guest-mode-id')?.addEventListener('click', () => setGuestMode('id'));
+  $('btn-show-staff-login')?.addEventListener('click', () => {
+    setGuestLandingMode(false);
+    $('login-login')?.focus();
+  });
+
+  // Умная вставка в полях гостя и оператора: и paste (до обрезки \n в <input>), и input
+  const splitGuestPaste = (raw) => {
+    const parsed = parseConnectInput(raw, location.origin);
+    if (parsed.kind === 'id-password') {
+      setGuestMode('id');
+      $('guest-id').value = formatHostId(parsed.hostId);
+      $('guest-pass').value = parsed.password;
+      $('guest-link').value = '';
+      return true;
+    }
+    if (parsed.kind === 'id') {
+      setGuestMode('id');
+      $('guest-id').value = formatHostId(parsed.hostId);
+      $('guest-link').value = '';
+      return true;
+    }
+    if (parsed.kind === 'guest-link') {
+      setGuestMode('link');
+      $('guest-link').value = parsed.invite;
+      $('guest-id').value = '';
+      return true;
+    }
+    return false;
+  };
+  for (const id of ['guest-link', 'guest-id']) {
+    $(id)?.addEventListener('paste', (e) => {
+      const clip = e.clipboardData?.getData('text') ?? '';
+      if (clip && splitGuestPaste(clip)) e.preventDefault();
+    });
+    $(id)?.addEventListener('input', () => {
+      const val = $(id).value;
+      const parsed = parseConnectInput(val, location.origin);
+      if (id === 'guest-link' && (parsed.kind === 'id-password' || parsed.kind === 'id')) splitGuestPaste(val);
+      if (id === 'guest-id' && (parsed.kind === 'id-password' || parsed.kind === 'guest-link')) splitGuestPaste(val);
+    });
+  }
+  $('conn-id')?.addEventListener('paste', (e) => {
+    const clip = e.clipboardData?.getData('text') ?? '';
+    const parsed = parseConnectInput(clip, location.origin);
+    if (parsed.kind === 'id-password') {
+      e.preventDefault();
+      $('conn-id').value = formatHostId(parsed.hostId);
+      $('conn-password').value = parsed.password;
+    }
+  });
+  $('conn-id')?.addEventListener('input', () => {
+    const parsed = parseConnectInput($('conn-id').value, location.origin);
+    if (parsed.kind === 'id-password') {
+      $('conn-id').value = formatHostId(parsed.hostId);
+      $('conn-password').value = parsed.password;
+    }
+  });
+
   $('guest-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const button = $('btn-guest');
     if (!guestHelp || token || state.connect || button.disabled || $('btn-login')?.disabled) return;
-    const input = $('guest-link');
-    const invite = parseGuestInvite(input.value);
-    if (!invite) {
-      text($('guest-error'), t('guest.invalid'));
-      return;
-    }
-    setBusy(button, true);
-    try {
-      const result = await api('POST', '/guest/claim', { invite });
-      if (result.status !== 201) {
-        // текст — из словаря страницы: её язык может отличаться от языка сервера
-        const code = result.body?.error?.code;
-        text($('guest-error'), code === 'guest_help_disabled' ? t('guest.disabled')
-          : result.status === 404 ? t('guest.invalid')
-            : (result.body?.error?.message ?? t('common.serverError')));
+    const callerName = $('guest-name')?.value?.trim() || undefined;
+    let result;
+    if (guestMode === 'link') {
+      const input = $('guest-link');
+      const invite = parseGuestInvite(input.value);
+      if (!invite) {
+        text($('guest-error'), t('guest.invalid'));
         return;
       }
-      input.value = '';
-      text($('guest-error'), '');
-      text($('op-chat-log'), '');
-      guestToken = result.body.token;
-      state.connect = { sessionId: result.body.sessionId, claimId: result.body.claimId, guest: true, machineId: null };
-      hide($('btn-logout'));
-      showOnly('op-waiting');
-      openSignal();
-    } catch {
-      if (state.connect?.guest) showConnectForm(t('common.serverError'));
-      else text($('guest-error'), t('common.serverError'));
-    } finally {
-      setBusy(button, false);
+      setBusy(button, true);
+      try {
+        result = await api('POST', '/guest/claim', { invite, ...(callerName ? { callerName } : {}) });
+        if (result.status !== 201) {
+          const code = result.body?.error?.code;
+          text($('guest-error'), code === 'guest_help_disabled' ? t('guest.disabled')
+            : result.status === 404 ? t('guest.invalid')
+              : (result.body?.error?.message ?? t('common.serverError')));
+          return;
+        }
+        input.value = '';
+      } catch {
+        text($('guest-error'), t('common.serverError'));
+        return;
+      } finally {
+        setBusy(button, false);
+      }
+    } else {
+      const hostId = normalizeHostId($('guest-id')?.value ?? '');
+      if (!hostId) {
+        text($('guest-error'), t('connect.modeInvalid'));
+        return;
+      }
+      const password = $('guest-pass')?.value || undefined;
+      setBusy(button, true);
+      try {
+        result = await api('POST', '/guest/claim-id', {
+          hostId,
+          ...(callerName ? { callerName } : {}),
+          ...(password ? { password } : {}),
+        });
+        if (result.status !== 201) {
+          const code = result.body?.error?.code;
+          text($('guest-error'), code === 'guest_help_disabled' ? t('guest.disabled')
+            : code === 'password_required' ? t('connect.passwordRequired')
+              : code === 'session_unavailable' ? t('connect.errUnavailable')
+                : code === 'rate_limited' ? t('connect.errRateLimited')
+                  : (result.body?.error?.message ?? t('common.serverError')));
+          if (code === 'password_required') $('guest-pass')?.focus();
+          return;
+        }
+        $('guest-pass').value = '';
+      } catch {
+        text($('guest-error'), t('common.serverError'));
+        return;
+      } finally {
+        setBusy(button, false);
+      }
     }
+    text($('guest-error'), '');
+    text($('op-chat-log'), '');
+    guestToken = result.body.token;
+    state.connect = { sessionId: result.body.sessionId, claimId: result.body.claimId, guest: true, machineId: null };
+    setSessionTarget(formatHostId(result.body.sessionId));
+    hide($('btn-logout'));
+    showOnly('op-waiting');
+    openSignal();
   });
   $('login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2294,28 +2436,37 @@ function wire() {
   $('connect-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = $('btn-claim');
+    const rawId = $('conn-id').value.trim();
+    const id = normalizeHostId(rawId) || rawId;
+    if (!id) {
+      text($('conn-error'), t('connect.modeInvalid'));
+      return;
+    }
     setBusy(btn, true, t('web.connect.busy'));
     const popupWin = !desk?.openSessionWindow ? window.open('', '_blank', 'width=1360,height=860') : null;
     try {
-      const id = $('conn-id').value.trim();
       const password = $('conn-password').value;
       const contactSel = $('conn-contact');
       const contactLabel = contactSel?.value ? (contactSel.selectedOptions?.[0]?.textContent?.trim() || '') : '';
-      // Пустой пароль — вход в сеанс, уже закреплённый за этим оператором
-      // (one-click: авто-claim от хаба); свой claimId отдаёт /connect.
-      // Чужой/несуществующий ID — честный отказ сервера.
+      const contactId = $('conn-contact').value || undefined;
       let res;
       if (password) {
         // контакт из адресной книги (необязателен, как в desktop)
-        const contactId = $('conn-contact').value || undefined;
         res = await api('POST', `/sessions/${encodeURIComponent(id)}/claim`, { password, ...(contactId ? { contactId } : {}) });
       } else {
+        // Пустой пароль: сначала one-click /connect (хаб), если не закреплён (404) — ID-only claim (ADR 0041)
         res = await api('GET', `/sessions/${encodeURIComponent(id)}/connect`);
+        if (res.status === 404) {
+          res = await api('POST', `/sessions/${encodeURIComponent(id)}/claim`, { ...(contactId ? { contactId } : {}) });
+        }
       }
       if (res.status !== 201 && res.status !== 200) {
         try { popupWin?.close(); } catch { /* уже закрыто */ }
-        // 403 аудитора, 401 без прав, неверный ID/пароль — тексты сервера, как в desktop
-        text($('conn-error'), res.body?.error?.message ?? t('common.serverError'));
+        const code = res.body?.error?.code;
+        text($('conn-error'), code === 'password_required'
+          ? t('connect.passwordRequired')
+          : (res.body?.error?.message ?? t('common.serverError')));
+        if (code === 'password_required') $('conn-password')?.focus();
         return;
       }
       const nextConnect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null };
@@ -2591,21 +2742,33 @@ function wire() {
   $('btn-toolbar-reveal')?.addEventListener('click', () => setToolbarCollapsed(false));
   $('btn-close-window')?.addEventListener('click', () => closeChildSessionWindow());
 
-  // До входа «Выйти» — уход с панели на главную; после входа — завершение
-  // сессии на сервере и возврат к форме входа.
+  // Выход (ADR 0041): никогда не уводит на /downloads. В desktop-приложении
+  // синхронно сбрасывает сессию в main-процессе и закрывает консоль; в браузере
+  // возвращает на форму входа /operator без редиректа на сайт.
   $('btn-logout')?.addEventListener('click', async () => {
     if (!token) {
-      location.assign('/downloads');
+      if (desk?.closeCurrentWindow) await desk.closeCurrentWindow().catch(() => {});
+      else showOnly('view-login');
       return;
     }
     await api('POST', '/auth/logout').catch(() => {});
     forgetSession();
-    location.replace('/operator');
+    if (desk?.notifyLogout) {
+      await desk.notifyLogout().catch(() => {});
+      return;
+    }
+    showOnly('view-login');
   });
 
+  // Смена языка на месте без location.reload() (ADR 0041): токен в RAM не пропадает!
   $('lang-select')?.addEventListener('change', (e) => {
-    localStorage.setItem('enot-locale', e.target.value);
-    location.reload(); // статичная страница: перезагрузка мгновенна и честна
+    const next = e.target.value === 'en' ? 'en' : 'ru';
+    localStorage.setItem('enot-locale', next);
+    setLocale(next);
+    document.documentElement.lang = getLocale();
+    applyI18n();
+    if (currentRole && token) text($('op-user-role'), roleName(currentRole));
+    restoreStatus();
   });
 }
 
@@ -2625,6 +2788,7 @@ function wire() {
   // забирает одноразовый init-payload из памяти main/opener без URL/storage утечек (SEC-008).
   const hashParams = new URLSearchParams(location.hash.slice(1));
   const winNonce = hashParams.get('session-win');
+  const consoleNonce = hashParams.get('console-win');
   const isPopupMode = hashParams.get('session-popup') === '1';
   if (winNonce || isPopupMode) {
     history.replaceState(null, '', location.pathname + location.search);
@@ -2645,13 +2809,22 @@ function wire() {
         window.opener.postMessage({ type: 'enot-session-ready' }, location.origin);
       });
     }
-    if (init && init.token && init.connect?.sessionId && init.connect?.claimId) {
+    const validOperatorInit = Boolean(init && init.token && init.connect?.sessionId && init.connect?.claimId);
+    const validGuestInit = Boolean(init && init.guestToken && init.connect?.sessionId && init.connect?.claimId);
+    if (validOperatorInit || validGuestInit) {
       isChildSessionWindow = true;
-      token = init.token;
-      currentUserId = init.user?.id ?? null;
-      currentUserName = init.user?.name ?? '';
-      currentRole = init.user?.role ?? 'operator';
-      state.connect = init.connect;
+      if (validGuestInit) {
+        token = null;
+        guestToken = init.guestToken;
+        state.connect = { ...init.connect, guest: true };
+        hide($('btn-logout'));
+      } else {
+        token = init.token;
+        currentUserId = init.user?.id ?? null;
+        currentUserName = init.user?.name ?? '';
+        currentRole = init.user?.role ?? 'operator';
+        state.connect = init.connect;
+      }
       text($('op-chat-log'), '');
       setSessionTarget(init.targetName || init.connect.sessionId);
       if (init.joinCard?.sessionId && init.joinCard?.password) {
@@ -2661,13 +2834,16 @@ function wire() {
         if (state.connect) {
           const closing = ws;
           const sid = state.connect.sessionId;
+          const cred = state.connect.guest ? guestToken : token;
+          const approved = graceEligible;
           ws = null;
           state.connect = null;
           try { closing?.close(1000, 'end'); } catch { /* уже закрыт */ }
-          if (sid) {
+          // До согласия хоста закрываем только WS (хост вернётся в waiting, ADR 0041)
+          if (sid && cred && approved) {
             fetch(`/api/v1/sessions/${encodeURIComponent(sid)}/end`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cred}` },
               body: '{}',
               keepalive: true,
             }).catch(() => {});
@@ -2683,6 +2859,24 @@ function wire() {
     showOnly('op-ended');
     return;
   }
+  // Предавторизованная корпоративная консоль из главного окна Electron (ADR 0041)
+  if (consoleNonce && desk?.takeConsoleInit) {
+    history.replaceState(null, '', location.pathname + location.search);
+    const init = await desk.takeConsoleInit(consoleNonce).catch(() => null);
+    if (init?.token && init?.user && ALLOWED_ROLES.includes(init.user.role)) {
+      token = init.token;
+      saveRoleCookie(init.user.role);
+      text($('op-user-name'), init.user.name);
+      text($('op-user-role'), roleName(init.user.role));
+      account.setUser(init.user);
+      currentUserId = init.user.id;
+      currentUserName = init.user.name;
+      applyRoleUi(init.user.role);
+      if (init.user.totpSetupRequired) requireTotpSetup();
+      else showLanding(init.user.role);
+      return;
+    }
+  }
   // Ссылка помощи (#guest=…) в адресе строки: и при загрузке, и когда её
   // вставляют в уже открытую страницу — окно оператора в приложении повторно
   // открывает ту же страницу, меняется только hash, перезагрузки нет.
@@ -2690,7 +2884,27 @@ function wire() {
   const linkValue = takeGuestHash();
   if (linkValue !== null && !guestHelp) linkDisabled = true; // выключена администратором
   if (guestHelp) show($('guest-form'));
-  window.addEventListener('hashchange', () => {
+  window.addEventListener('hashchange', async () => {
+    // Повторное нажатие «Консоль» в desktop-приложении при уже открытом окне (ревью P2-4)
+    const hp = new URLSearchParams(location.hash.slice(1));
+    const nextConsoleNonce = hp.get('console-win');
+    if (nextConsoleNonce && desk?.takeConsoleInit) {
+      history.replaceState(null, '', location.pathname + location.search);
+      const init = await desk.takeConsoleInit(nextConsoleNonce).catch(() => null);
+      if (init?.token && init?.user && ALLOWED_ROLES.includes(init.user.role) && !token) {
+        token = init.token;
+        saveRoleCookie(init.user.role);
+        text($('op-user-name'), init.user.name);
+        text($('op-user-role'), roleName(init.user.role));
+        account.setUser(init.user);
+        currentUserId = init.user.id;
+        currentUserName = init.user.name;
+        applyRoleUi(init.user.role);
+        if (init.user.totpSetupRequired) requireTotpSetup();
+        else showLanding(init.user.role);
+      }
+      return;
+    }
     const value = takeGuestHash();
     if (value === null) return;
     if (!guestHelp) { text($('login-error'), t('guest.disabled')); return; }
@@ -2702,6 +2916,8 @@ function wire() {
       return;
     }
     const invite = parseGuestInvite(value);
+    setGuestLandingMode(true);
+    setGuestMode('link');
     text($('guest-error'), invite ? '' : t('guest.invalid'));
     if (invite) $('guest-link').value = invite;
     $('btn-guest').focus();
@@ -2739,6 +2955,8 @@ function wire() {
   else {
     if (hadRole) text($('login-error'), t('web.session.expired'));
     if (guestHelp && linkValue !== null) {
+      setGuestLandingMode(true);
+      setGuestMode('link');
       const invite = parseGuestInvite(linkValue);
       if (invite) $('guest-link').value = invite;
       else text($('guest-error'), t('guest.invalid'));

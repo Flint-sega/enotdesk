@@ -15,11 +15,31 @@ contextBridge.exposeInMainWorld('enot', {
   closeSignal: () => ipcRenderer.invoke('enot:closeSignal'),
   sources: () => ipcRenderer.invoke('enot:sources'),
   selectSource: (id) => ipcRenderer.invoke('enot:selectSource', id),
-  selectPrimaryScreen: () => ipcRenderer.invoke('enot:selectPrimaryScreen'),
+  selectPrimaryScreen: (opts) => ipcRenderer.invoke('enot:selectPrimaryScreen', opts),
+  openSystemSettings: (kind) => ipcRenderer.invoke('enot:openSystemSettings', String(kind ?? '')),
   appVersion: () => ipcRenderer.invoke('enot:appVersion'),
   relayUpload: (name, buffer) => ipcRenderer.invoke('enot:relayUpload', { name, buffer }),
+  downloadRelayFile: (url, name) => ipcRenderer.invoke('enot:downloadRelayFile', { url: String(url ?? ''), name: String(name ?? '') }),
   sendFileLink: (link) => ipcRenderer.invoke('enot:sendFileLink', link),
   permissions: () => ipcRenderer.invoke('enot:permissions'),
+  // Единое нативное окно (ADR 0041): авторизация оператора (токен только в RAM main),
+  // прямое подключение в одно окно управления ПК, политика входящего доступа и недавние.
+  authState: (opts) => ipcRenderer.invoke('enot:authState', opts ?? {}),
+  authLogin: (payload) => ipcRenderer.invoke('enot:authLogin', payload ?? {}),
+  authLogout: () => ipcRenderer.invoke('enot:authLogout'),
+  onAuthChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('enot:auth-changed', listener);
+    return () => ipcRenderer.removeListener('enot:auth-changed', listener);
+  },
+  connectDirect: (payload) => ipcRenderer.invoke('enot:connectDirect', payload ?? {}),
+  openManagementConsole: () => ipcRenderer.invoke('enot:openManagementConsole'),
+  listMachines: () => ipcRenderer.invoke('enot:listMachines'),
+  listContacts: () => ipcRenderer.invoke('enot:listContacts'),
+  updateSessionPolicy: (payload) => ipcRenderer.invoke('enot:updateSessionPolicy', payload ?? {}),
+  setCallerName: (name) => ipcRenderer.invoke('enot:setCallerName', String(name ?? '')),
+  clearRecents: () => ipcRenderer.invoke('enot:clearRecents'),
   // Программа оператора (ADR 0033, этап 2): отдельное окно со страницей сервера
   // <сервер>/operator; ответ {ok, reason?, version?}, статус окна — onOperatorWindow.
   openOperatorWindow: () => ipcRenderer.invoke('enot:openOperatorWindow'),

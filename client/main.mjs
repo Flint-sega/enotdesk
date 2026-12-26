@@ -16,7 +16,10 @@ import { createInputGate } from './lib/protocol.mjs';
 import { createNativeInput, loadPlatformAdapter } from './lib/native-input.mjs';
 import { createInputPipeline } from './lib/input-pipeline.mjs';
 import { createInputArbiter } from './lib/input-arbiter.mjs';
-import { INPUT_KEYS, GUEST_INVITE_RE } from './lib/protocol.mjs';
+import { INPUT_KEYS, GUEST_INVITE_RE, GUEST_GRANT_TOKEN_RE } from './lib/protocol.mjs';
+import { normalizeHostId, formatHostId, sanitizeCallerName } from './lib/connect-input.mjs';
+import { macSettingsUrl, resolvePrimaryScreen, resolveDisplayMediaRequest } from './lib/capture-policy.mjs';
+import { sanitizeFileName } from './lib/file-transfer.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
 import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
 import { safeCode, resolveInstallSource, buildInstallScript, installWorkRoot, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
@@ -209,7 +212,15 @@ const BRIDGE_CAPTURE = (process.platform === 'linux' || process.platform === 'da
 
 let win = null;
 let settingsPath = null;
-let settings = { serverUrl: DEFAULT_SERVER_URL, allowInsecureHttp: false, locale: null, hostId: null };
+let settings = {
+  serverUrl: DEFAULT_SERVER_URL,
+  allowInsecureHttp: false,
+  locale: null,
+  hostId: null,
+  callerName: '',
+  allowIdOnly: true,
+  recentConnections: [],
+};
 // Первый запуск: был ли settings.json до старта (заполняется в loadSettings ДО
 // записи файла) и подтвердил ли его рендерер («Продолжить»).
 let settingsFileExistedAtBoot = true;
@@ -334,10 +345,15 @@ function startJoin(parsed) {
   const saved = saveSettings();
   if (!saved.ok) console.error(`[enotdesk] join: не удалось сохранить адрес сервера: ${saved.error}`);
   api = makeApi();
-  // Волна F: смена сервера — как в enot:setServerUrl — окно оператора показывает
-  // страницу прежнего сервера, закрываем (в join-пути чека не было: оператор
-  // оставался залогинен на старый сервер после его подмены)
+  // Волна F + ADR 0041: смена сервера — как в enot:setServerUrl — сбрасываем auth,
+  // закрываем окно оператора и окна сеансов прежнего сервера, останавливаем старый сигнал.
+  finishSignal();
+  const nextOrigin = operatorWindowUrls(settings.serverUrl)?.origin ?? null;
+  if (desktopAuth && desktopAuth.origin !== nextOrigin) setDesktopAuth(null);
   if (operatorOrigin && operatorWindowUrls(settings.serverUrl)?.origin !== operatorOrigin) closeOperatorWindow();
+  for (const entry of [...sessionWindows.values()]) {
+    if (entry.origin !== nextOrigin && entry.win && !entry.win.isDestroyed()) entry.win.destroy();
+  }
   pendingJoin = { server: settings.serverUrl, token: parsed.token };
   if (win && !win.isDestroyed()) {
     // Гвард (приёмка 02.10): во время одобренного сеанса окно — рабочий инструмент
@@ -408,7 +424,7 @@ const STARTUP_JOIN_LINK = process.argv.slice(1).find((a) => typeof a === 'string
 const STARTUP_INVITE_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseInviteLink(a)) ?? null;
 
 // Токены живут только здесь (main). Рендереру не возвращаются.
-const hostCredentials = () => ({ hostId: settings.hostId, password: helpPassword });
+const hostCredentials = () => ({ hostId: settings.hostId, password: helpPassword, allowIdOnly: settings.allowIdOnly !== false });
 const makeApi = () => createApi({ baseUrl: settings.serverUrl, hostCredentials });
 let api = makeApi();
 const keepAwake = createKeepAwake();
@@ -478,6 +494,19 @@ function loadSettings() {
     // Закреплённый ID ПК: читаем сохранённый (иначе генерировался бы заново
     // при каждом запуске — ровно то, чего владелец не хочет)
     if (/^\d{9}$/.test(raw.hostId ?? '')) settings.hostId = raw.hostId;
+    settings.callerName = sanitizeCallerName(raw.callerName);
+    settings.allowIdOnly = typeof raw.allowIdOnly === 'boolean' ? raw.allowIdOnly : true;
+    if (Array.isArray(raw.recentConnections)) {
+      settings.recentConnections = raw.recentConnections
+        .filter((r) => r && typeof r === 'object' && typeof r.id === 'string' && r.id.length <= 64 && ['id', 'link', 'machine'].includes(r.kind))
+        .slice(0, 10)
+        .map((r) => ({
+          id: r.id,
+          kind: r.kind,
+          label: typeof r.label === 'string' ? r.label.slice(0, 80) : r.id,
+          at: typeof r.at === 'string' ? r.at.slice(0, 40) : '',
+        }));
+    }
   } catch {
     // первый запуск — файл настроек ещё не существует
     bootLog.write('config', `settings.json не читается (${settingsPath}) — продолжаем с дефолтами`);
@@ -513,6 +542,19 @@ function saveSettings() {
   } catch (e) {
     return { ok: false, error: `Не удалось сохранить настройки: ${e.message}` };
   }
+}
+
+// История недавних подключений (без паролей и токенов, не более 10 записей, ADR 0041)
+function pushRecentConnection({ id, kind, label }) {
+  if (!id || !['id', 'link', 'machine'].includes(kind)) return;
+  const cleanId = String(id).slice(0, 64);
+  const cleanLabel = String(label || cleanId).slice(0, 80);
+  const next = [
+    { id: cleanId, kind, label: cleanLabel, at: new Date().toISOString() },
+    ...(settings.recentConnections ?? []).filter((r) => !(r.kind === kind && r.id === cleanId)),
+  ].slice(0, 10);
+  settings.recentConnections = next;
+  saveSettings();
 }
 
 function sendToRenderer(channel, payload) {
@@ -792,6 +834,7 @@ function stopSignal() {
   signalRole = null;
   selectedSource = null; // разрешение 'media' привязано к источнику: сеанс кончился — гейт закрыт
   listedSources = new Map();
+  try { configureDisplayMediaHandler(false); } catch { /* до ready или без defaultSession */ }
   nativeInput.resetAdapter(); // koffi мог быть заблокирован SAC в прошлом сеансе — пробуем снова
   inputArbiter.reset(); // операторы сеанса ушли вместе с ним (W-C4)
 }
@@ -979,13 +1022,34 @@ async function listSources() {
 // (ревью v0.4.4, подтверждено замером CGDisplayBounds)
 const coordScale = (display) => (process.platform === 'darwin' ? 1 : display.scaleFactor);
 
+// Настройка display-media хендлера с безопасной обёрткой (ADR 0041):
+// - всегда переиспользуем уже выбранный DesktopCapturerSource (без двойного getSources);
+// - все ветки защищены от reject — callback вызывается гарантированно;
+// - резервный macOS system picker включается только по явному запросу пользователя.
+function configureDisplayMediaHandler(useSystemPicker = false) {
+  const picker = Boolean(useSystemPicker && process.platform === 'darwin');
+  session.defaultSession.setDisplayMediaRequestHandler((_opts, callback) => {
+    resolveDisplayMediaRequest({
+      selectedSource,
+      getSources: () => desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } }),
+    }).then((res) => {
+      if (!res.video) selectedSource = null;
+      callback(res);
+    }).catch(() => {
+      selectedSource = null;
+      callback({});
+    });
+  }, { useSystemPicker: picker });
+}
+
 async function selectSource(id) {
+  configureDisplayMediaHandler(false);
   const listed = listedSources.get(id);
   const sources = listed ? [listed] : await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
   const src = sources.find((s) => s.id === id);
-  if (!src) return { ok: false, error: 'Выбранный источник больше не доступен, выберите заново' };
+  if (!src) return { ok: false, code: 'source-unavailable' };
   const displays = screen.getAllDisplays();
-  if (!displays.length) return { ok: false, error: 'Дисплеи не найдены — координаты ввода определить невозможно' };
+  if (!displays.length) return { ok: false, code: 'no-displays' };
   const display = displays.find((d) => String(d.id) === String(src.display_id)) ?? displays[0];
   // origin: смещение дисплея на виртуальном столе (не-основной монитор) — без него
   // инъекция уезжает в основной монитор (ревью GLM-5.3 v0.3.0)
@@ -1004,34 +1068,46 @@ async function selectSource(id) {
     if (Number.isFinite(hwnd) && hwnd > 0) {
       const wr = nativeInput.windowRect(hwnd);
       if (wr) bounds = { width: wr.w, height: wr.h, originX: wr.x, originY: wr.y };
-      selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, hwnd, source: src };
+      selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, hwnd, source: src, useSystemPicker: false };
       return { ok: true, name: src.name };
     }
   }
-  selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, hwnd: null, source: src };
+  selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, hwnd: null, source: src, useSystemPicker: false };
   return { ok: true, name: src.name };
 }
 
 // One-click UX: согласие клиента = сразу весь основной экран, без выбора источника.
-async function selectPrimaryScreen() {
+// На macOS при пустом списке источников возвращает честный код 'screen-permission-denied'
+// и поддерживает резервный режим системного окна macOS (useSystemPicker: true).
+async function selectPrimaryScreen(opts = {}) {
+  const useSystemPicker = opts?.useSystemPicker === true;
   const displays = screen.getAllDisplays();
-  if (!displays.length) return { ok: false, error: 'Дисплеи не найдены — координаты ввода определить невозможно' };
-  const primary = screen.getPrimaryDisplay();
-  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
-  const src = sources.find((s) => String(s.display_id) === String(primary.id))
-    ?? sources.find((s) => String(s.display_id) === String(displays[0].id))
-    ?? sources[0];
-  if (!src) return { ok: false, error: 'Экраны для захвата не найдены' };
-  const display = displays.find((d) => String(d.id) === String(src.display_id)) ?? primary;
-  const k = coordScale(display);
-  const bounds = {
-    width: Math.round(display.size.width * k),
-    height: Math.round(display.size.height * k),
-    originX: Math.round(display.bounds.x * k),
-    originY: Math.round(display.bounds.y * k),
+  const primary = displays.length ? screen.getPrimaryDisplay() : null;
+  const res = await resolvePrimaryScreen({
+    platform: process.platform,
+    displays,
+    primaryDisplay: primary,
+    useSystemPicker,
+    getSources: () => desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } }),
+    getScreenAccessStatus: () => {
+      try { return systemPreferences.getMediaAccessStatus('screen'); } catch { return 'unknown'; }
+    },
+  });
+  if (!res.ok) {
+    configureDisplayMediaHandler(false);
+    return res;
+  }
+  selectedSource = {
+    id: res.id,
+    displayId: res.displayId,
+    name: res.name,
+    bounds: res.bounds,
+    hwnd: null,
+    source: res.source,
+    useSystemPicker: res.useSystemPicker,
   };
-  selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, source: src };
-  return { ok: true, id: src.id, name: src.name };
+  configureDisplayMediaHandler(res.useSystemPicker);
+  return { ok: true, id: res.id, name: res.name, useSystemPicker: res.useSystemPicker };
 }
 
 function permissionsReport() {
@@ -1039,9 +1115,11 @@ function permissionsReport() {
   const report = {
     platform: process.platform,
     wayland,
+    displaysCount: screen.getAllDisplays().length,
     nativeInput: nativeInput.status(),
     inputKeys: [...INPUT_KEYS], // единый источник истины: рендерер не дублирует allowlist
     screenCapture: 'unknown',
+    accessibility: null,
   };
   if (process.platform === 'darwin') {
     try {
@@ -1049,9 +1127,14 @@ function permissionsReport() {
     } catch {
       report.screenCapture = 'unknown';
     }
+    try {
+      report.accessibility = systemPreferences.isTrustedAccessibilityClient(false);
+    } catch {
+      report.accessibility = null;
+    }
   }
   if (wayland) {
-    report.controlNote = 'Wayland: передача управления вводом не поддерживается. Запустите сеанс X11, чтобы оператор мог управлять мышью и клавиатурой.';
+    report.controlNote = t('client.waylandInputNote');
   }
   return report;
 }
@@ -1155,19 +1238,43 @@ let operatorCredsLoaded = false; // креды отдаются странице
 const OPERATOR_PARTITION = 'enot-operator';
 let operatorSessionReady = false;
 // Отдельные окна управления ПК: каждое подключённое устройство открывается в
-// своём окне, пока основная консоль оператора остаётся свободной.
-const sessionWindows = new Map(); // webContents.id -> { win, origin }
+// своём окне, пока главное окно остаётся свободным.
+const sessionWindows = new Map(); // webContents.id -> { win, origin, guest }
 const pendingSessionPayloads = new Map(); // nonce -> { payload, ownerWebContentsId, timer }
+const pendingConsolePayloads = new Map(); // nonce -> { payload, ownerWebContentsId, timer }
+// Токен оператора для единого главного окна живёт ТОЛЬКО в RAM main-процесса (SEC-008)
+let desktopAuth = null; // { token, user: { id, login, name, role, totpEnabled }, origin }
 const MAX_SESSION_WINDOWS = 12;
 const SESSION_PAYLOAD_TTL_MS = 30_000;
 
-function closeAllSessionWindows() {
-  for (const entry of pendingSessionPayloads.values()) clearTimeout(entry.timer);
-  pendingSessionPayloads.clear();
-  for (const entry of [...sessionWindows.values()]) {
-    if (entry.win && !entry.win.isDestroyed()) entry.win.destroy();
+function setDesktopAuth(next) {
+  desktopAuth = next;
+  sendToRenderer('enot:auth-changed', {
+    authenticated: Boolean(next),
+    user: next?.user ?? null,
+  });
+}
+
+function clearPendingConsoleFor(wcId) {
+  for (const [k, entry] of pendingConsolePayloads) {
+    if (entry.ownerWebContentsId === wcId) {
+      clearTimeout(entry.timer);
+      pendingConsolePayloads.delete(k);
+    }
   }
-  sessionWindows.clear();
+}
+
+function closeAllSessionWindows({ onlyOperator = false } = {}) {
+  for (const [k, entry] of pendingSessionPayloads) {
+    if (onlyOperator && entry.payload?.guestToken) continue;
+    clearTimeout(entry.timer);
+    pendingSessionPayloads.delete(k);
+  }
+  for (const [wcId, entry] of [...sessionWindows]) {
+    if (onlyOperator && entry.guest) continue;
+    if (entry.win && !entry.win.isDestroyed()) entry.win.destroy();
+    sessionWindows.delete(wcId);
+  }
 }
 
 function operatorStatus(payload) { sendToRenderer('enot:operator-window', payload); }
@@ -1198,9 +1305,9 @@ function prepareOperatorSession() {
 }
 
 let operatorKeepError = false;
-function closeOperatorWindow({ keepError = false } = {}) {
+function closeOperatorWindow({ keepError = false, closeSessions = false } = {}) {
   operatorKeepError = keepError;
-  if (!keepError) closeAllSessionWindows();
+  if (closeSessions && !keepError) closeAllSessionWindows();
   if (operatorWin && !operatorWin.isDestroyed()) operatorWin.destroy();
   operatorWin = null;
   operatorOrigin = null;
@@ -1210,24 +1317,48 @@ function closeOperatorWindow({ keepError = false } = {}) {
 // enotdesk://invite#token=…: окно открывает серверную форму принятия.
 // guestInvite — помощь по ссылке без аккаунта (ADR 0039): окно открывает
 // /operator#guest=…, страницу берёт приглашение из адреса сама.
-async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
+async function openOperatorWindow({ inviteToken, guestInvite, consolePayload } = {}) {
   const urls = operatorWindowUrls(settings.serverUrl);
   if (!urls) {
     const res = { ok: false, reason: 'server-unreachable' };
     operatorStatus({ state: 'error', ...res });
     return res;
   }
-  const target = inviteToken ? urls.invite(inviteToken) : (guestInvite ? urls.guest(guestInvite) : urls.operator);
+  const stableUrl = inviteToken ? urls.invite(inviteToken) : (guestInvite ? urls.guest(guestInvite) : urls.operator);
+  const registerConsoleNonce = (wcId) => {
+    if (!consolePayload?.token || !consolePayload?.user?.role) return null;
+    clearPendingConsoleFor(wcId);
+    const nonce = crypto.randomBytes(24).toString('base64url');
+    const timer = setTimeout(() => { pendingConsolePayloads.delete(nonce); }, SESSION_PAYLOAD_TTL_MS);
+    timer.unref?.();
+    pendingConsolePayloads.set(nonce, {
+      ownerWebContentsId: wcId,
+      timer,
+      payload: { token: consolePayload.token, user: consolePayload.user },
+    });
+    return `${urls.operator}#console-win=${nonce}`;
+  };
   if (operatorWin && !operatorWin.isDestroyed() && operatorOrigin === urls.origin) {
-    // та же страница с другим #guest=…: это не перезагрузка, а смена адреса при
-    // живом окне — страницу в сеансе она не прерывает (см. hashchange в web/operator.mjs)
-    if (inviteToken || guestInvite) { operatorUrl = target; operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ }); }
+    const nextTarget = inviteToken
+      ? urls.invite(inviteToken)
+      : (guestInvite ? urls.guest(guestInvite) : registerConsoleNonce(operatorWin.webContents.id));
+    if (nextTarget) {
+      operatorUrl = stableUrl;
+      operatorWin.loadURL(nextTarget).catch(() => { /* did-fail-load уже сообщил */ });
+    }
     if (operatorWin.isMinimized()) operatorWin.restore();
     operatorWin.focus();
     operatorStatus({ state: 'open' });
     return { ok: true };
   }
-  closeOperatorWindow(); // адрес сервера сменился — старое окно не держим
+  // Закрываем только прежнее окно консоли (не живые окна управления ПК, ревью P0-2)
+  const originChanged = Boolean(operatorOrigin && operatorOrigin !== urls.origin);
+  closeOperatorWindow({ closeSessions: false });
+  if (originChanged) {
+    for (const entry of [...sessionWindows.values()]) {
+      if (entry.origin !== urls.origin && entry.win && !entry.win.isDestroyed()) entry.win.destroy();
+    }
+  }
   operatorStatus({ state: 'checking' });
   const probe = await probeOperatorServer(settings.serverUrl);
   bootLog.write('operator', `проба сервера: ${probe.ok ? 'ok' : probe.reason}${probe.version ? ` (версия ${probe.version})` : ''}`);
@@ -1247,7 +1378,7 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
     minWidth: 360,
     minHeight: 480,
     title: 'EnotDesk',
-    backgroundColor: '#0B1020',
+    backgroundColor: '#020D0B',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(import.meta.dirname, 'operator-preload.cjs'),
@@ -1261,6 +1392,9 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
   });
   const thisWin = operatorWin;
   const wc = operatorWin.webContents;
+  const target = inviteToken
+    ? urls.invite(inviteToken)
+    : (guestInvite ? urls.guest(guestInvite) : (registerConsoleNonce(wc.id) ?? urls.operator));
   wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   const guardNav = (e, url) => { if (!isAllowedNavigation(url, operatorOrigin)) e.preventDefault(); };
   wc.on('will-navigate', guardNav);
@@ -1296,29 +1430,34 @@ async function openOperatorWindow({ inviteToken, guestInvite } = {}) {
     ]).popup({ window: operatorWin });
   });
   operatorWin.on('closed', () => {
+    clearPendingConsoleFor(wc.id);
     const keepError = operatorKeepError;
     operatorKeepError = false;
     if (operatorWin === thisWin) { operatorWin = null; operatorOrigin = null; operatorUrl = null; }
     if (!keepError) operatorStatus({ state: 'closed' });
   });
-  operatorUrl = target;
+  // Для краш-перезагрузки храним чистый URL без одноразового #console-win=<nonce> (ревью P2-4)
+  operatorUrl = stableUrl;
   operatorWin.loadURL(target).catch(() => { /* did-fail-load уже сообщил */ });
   operatorStatus({ state: 'open', version: probe.version });
   return { ok: true, version: probe.version };
 }
 
-// Отдельное окно управления удалённым ПК (RuDesktop-модель): запускается из
-// консоли оператора, получает одноразовый init-payload через RAM main-процесса
-// по nonce и живёт независимо от основной консоли.
-function openOperatorSessionWindow(raw) {
-  if (!operatorOrigin) return { ok: false, reason: 'no-origin' };
+// Отдельное окно управления удалённым ПК (RuDesktop-модель): запускается как из
+// главного окна напрямую (по ссылке, ID, ID+паролю или машине), так и из консоли
+// оператора. Получает одноразовый init-payload через RAM main-процесса по nonce.
+function openOperatorSessionWindow(raw, explicitOrigin = null) {
+  const origin = explicitOrigin || operatorOrigin || operatorWindowUrls(settings.serverUrl)?.origin || null;
+  if (!origin) return { ok: false, reason: 'no-origin' };
   if (sessionWindows.size >= MAX_SESSION_WINDOWS) return { ok: false, reason: 'too-many-windows' };
   if (!raw || typeof raw !== 'object') return { ok: false, reason: 'bad-payload' };
   const token = typeof raw.token === 'string' && raw.token.length > 0 && raw.token.length <= 512 ? raw.token : null;
+  const guestToken = typeof raw.guestToken === 'string' && GUEST_GRANT_TOKEN_RE.test(raw.guestToken) ? raw.guestToken : null;
   const connect = raw.connect && typeof raw.connect === 'object' ? raw.connect : null;
   const sessionId = typeof connect?.sessionId === 'string' && connect.sessionId.length > 0 && connect.sessionId.length <= 64 ? connect.sessionId : null;
   const claimId = typeof connect?.claimId === 'string' && connect.claimId.length > 0 && connect.claimId.length <= 128 ? connect.claimId : null;
   const machineId = typeof connect?.machineId === 'string' && connect.machineId.length > 0 && connect.machineId.length <= 64 ? connect.machineId : null;
+  const isGuest = Boolean(guestToken);
   const targetName = typeof raw.targetName === 'string' ? raw.targetName.trim().slice(0, 120) : '';
   const user = raw.user && typeof raw.user === 'object'
     ? {
@@ -1331,10 +1470,12 @@ function openOperatorSessionWindow(raw) {
     && typeof raw.joinCard.sessionId === 'string' && typeof raw.joinCard.password === 'string'
     ? { sessionId: raw.joinCard.sessionId.slice(0, 64), password: raw.joinCard.password.slice(0, 64) }
     : null;
-  if (!token || !sessionId || !claimId || !user?.role) return { ok: false, reason: 'bad-payload' };
+  if (!sessionId || !claimId) return { ok: false, reason: 'bad-payload' };
+  if (!isGuest && (!token || !user?.role)) return { ok: false, reason: 'bad-payload' };
 
-  prepareOperatorSession();
-  const origin = operatorOrigin;
+  const ses = prepareOperatorSession();
+  const lang = settings.locale === 'en' ? 'en-US,en' : (settings.locale === 'ru' ? 'ru-RU,ru' : app.getLocale());
+  ses.setUserAgent(ses.getUserAgent(), lang);
   const nonce = crypto.randomBytes(24).toString('base64url');
   const title = targetName ? `EnotDesk — ${targetName}` : `EnotDesk — ${sessionId}`;
   const sw = new BrowserWindow({
@@ -1357,7 +1498,7 @@ function openOperatorSessionWindow(raw) {
   });
   const wc = sw.webContents;
   const wcId = wc.id;
-  sessionWindows.set(wcId, { win: sw, origin });
+  sessionWindows.set(wcId, { win: sw, origin, guest: isGuest });
 
   const timer = setTimeout(() => { pendingSessionPayloads.delete(nonce); }, SESSION_PAYLOAD_TTL_MS);
   timer.unref?.();
@@ -1365,9 +1506,10 @@ function openOperatorSessionWindow(raw) {
     ownerWebContentsId: wcId,
     timer,
     payload: {
-      token,
-      user,
-      connect: { sessionId, claimId, machineId },
+      token: isGuest ? null : token,
+      guestToken: isGuest ? guestToken : null,
+      user: isGuest ? null : user,
+      connect: { sessionId, claimId, machineId, guest: isGuest },
       joinCard,
       targetName: targetName || sessionId,
     },
@@ -1433,21 +1575,155 @@ async function offerReloadAfterCrash(target, messageKey, detailKey, reload) {
   }
 }
 
-// Помощь по ссылке без аккаунта (ADR 0039): ссылка на сервер из настроек
-// открывается в окне оператора, на чужой сервер — в браузере по умолчанию
-// (окно доверяет только своему серверу). Разбор ссылки и допуск — чистая
-// функция lib/operator-window.mjs; сюда приходит только её вердикт.
-// Ответ: {ok:true, kind:'app'|'browser'} | {ok:false, reason}.
-async function connectGuest(link) {
-  const target = guestInviteTarget(typeof link === 'string' ? link.slice(0, 2048) : '', settings.serverUrl);
-  if (!target.ok) return target;
-  if (target.kind === 'browser') {
-    try { await shell.openExternal(target.url); } catch { return { ok: false, reason: 'fail' }; }
-    return { ok: true, kind: 'browser' };
+// Прямое подключение из главного окна (ADR 0041): запрос уходит сразу с main,
+// промежуточная страница /operator не открывается — открывается ТОЛЬКО ОДНО
+// окно управления ПК (openOperatorSessionWindow).
+async function serverJson(method, apiPath, { token = null, body = undefined } = {}) {
+  const urls = operatorWindowUrls(settings.serverUrl);
+  if (!urls) return { ok: false, status: 0, code: 'server-unreachable', message: t('common.serverUnreachable') };
+  const lang = settings.locale === 'en' ? 'en' : 'ru';
+  let res;
+  try {
+    res = await fetch(`${urls.origin}/api/v1${apiPath}`, {
+      method,
+      headers: {
+        'Accept-Language': lang,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15_000),
+      redirect: 'error',
+    });
+  } catch {
+    return { ok: false, status: 0, code: 'server-unreachable', message: t('common.serverUnreachable') };
   }
-  const opened = await openOperatorWindow({ guestInvite: target.invite });
-  // причина отказа сервера уже показана в карточке окна оператора (событие статуса)
-  return opened.ok ? { ok: true, kind: 'app' } : { ok: false, reason: 'fail' };
+  const json = await res.json().catch(() => null);
+  return {
+    ok: res.ok,
+    status: res.status,
+    body: json,
+    origin: urls.origin,
+    code: json?.error?.code ?? null,
+    message: json?.error?.message ?? null,
+  };
+}
+
+async function connectDirect(payload = {}) {
+  const kind = payload?.kind;
+  const urls = operatorWindowUrls(settings.serverUrl);
+  if (!urls) return { ok: false, code: 'server-unreachable', message: t('common.serverUnreachable') };
+
+  if (kind === 'guest-link') {
+    const raw = typeof payload.link === 'string' ? payload.link : (typeof payload.invite === 'string' ? payload.invite : '');
+    const target = guestInviteTarget(raw.slice(0, 2048), settings.serverUrl);
+    if (!target.ok) return { ok: false, code: target.reason };
+    if (target.kind === 'browser') {
+      try { await shell.openExternal(target.url); } catch { return { ok: false, code: 'fail' }; }
+      return { ok: true, kind: 'browser' };
+    }
+    const callerName = sanitizeCallerName(payload.callerName ?? settings.callerName) || undefined;
+    const r = await serverJson('POST', '/guest/claim', { body: { invite: target.invite, ...(callerName ? { callerName } : {}) } });
+    if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId || !r.body?.token) {
+      return { ok: false, status: r.status, code: r.code ?? 'guest_invite_unavailable', message: r.message };
+    }
+    const label = formatHostId(r.body.sessionId);
+    const opened = openOperatorSessionWindow({
+      guestToken: r.body.token,
+      connect: { sessionId: r.body.sessionId, claimId: r.body.claimId, guest: true },
+      targetName: label,
+    }, urls.origin);
+    if (!opened.ok) return { ok: false, code: opened.reason };
+    pushRecentConnection({ id: r.body.sessionId, kind: 'link', label });
+    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId };
+  }
+
+  if (kind === 'guest-id') {
+    const hostId = normalizeHostId(String(payload.hostId ?? ''));
+    if (!hostId) return { ok: false, code: 'bad_host_id' };
+    const callerName = sanitizeCallerName(payload.callerName ?? settings.callerName) || undefined;
+    const password = typeof payload.password === 'string' && payload.password ? payload.password : undefined;
+    const r = await serverJson('POST', '/guest/claim-id', {
+      body: { hostId, ...(callerName ? { callerName } : {}), ...(password ? { password } : {}) },
+    });
+    if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId || !r.body?.token) {
+      return { ok: false, status: r.status, code: r.code ?? 'bad_request', message: r.message };
+    }
+    const label = formatHostId(hostId);
+    const opened = openOperatorSessionWindow({
+      guestToken: r.body.token,
+      connect: { sessionId: r.body.sessionId, claimId: r.body.claimId, guest: true },
+      targetName: label,
+    }, urls.origin);
+    if (!opened.ok) return { ok: false, code: opened.reason };
+    pushRecentConnection({ id: hostId, kind: 'id', label });
+    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId };
+  }
+
+  if (kind === 'operator-claim') {
+    if (!desktopAuth?.token || desktopAuth.origin !== urls.origin) return { ok: false, code: 'unauthorized' };
+    const hostId = normalizeHostId(String(payload.hostId ?? '')) || String(payload.hostId ?? '').trim();
+    if (!hostId || hostId.length > 64) return { ok: false, code: 'bad_host_id' };
+    const password = typeof payload.password === 'string' ? payload.password : '';
+    const contactId = typeof payload.contactId === 'string' && payload.contactId ? payload.contactId : undefined;
+    const r = await serverJson('POST', `/sessions/${encodeURIComponent(hostId)}/claim`, {
+      token: desktopAuth.token,
+      body: { ...(password ? { password } : {}), ...(contactId ? { contactId } : {}) },
+    });
+    if (r.status === 401) { setDesktopAuth(null); return { ok: false, status: 401, code: 'unauthorized' }; }
+    if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId) {
+      return { ok: false, status: r.status, code: r.code ?? 'bad_request', message: r.message };
+    }
+    const label = typeof payload.targetName === 'string' && payload.targetName.trim()
+      ? payload.targetName.trim().slice(0, 80) : formatHostId(hostId);
+    const opened = openOperatorSessionWindow({
+      token: desktopAuth.token,
+      user: desktopAuth.user,
+      connect: { sessionId: r.body.sessionId, claimId: r.body.claimId, machineId: r.body.machineId ?? null },
+      targetName: label,
+    }, urls.origin);
+    if (!opened.ok) return { ok: false, code: opened.reason };
+    pushRecentConnection({ id: hostId, kind: 'id', label });
+    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId };
+  }
+
+  if (kind === 'machine-claim') {
+    if (!desktopAuth?.token || desktopAuth.origin !== urls.origin) return { ok: false, code: 'unauthorized' };
+    const machineId = typeof payload.machineId === 'string' ? payload.machineId.trim() : '';
+    if (!machineId || machineId.length > 64) return { ok: false, code: 'bad_request' };
+    const reason = typeof payload.reason === 'string' ? payload.reason.trim().slice(0, 200) : '';
+    const pin = typeof payload.pin === 'string' ? payload.pin.trim().slice(0, 64) : '';
+    const r = await serverJson('POST', `/machines/${encodeURIComponent(machineId)}/claim`, {
+      token: desktopAuth.token,
+      body: { ...(reason ? { reason } : {}), ...(pin ? { pin } : {}) },
+    });
+    if (r.status === 401) { setDesktopAuth(null); return { ok: false, status: 401, code: 'unauthorized' }; }
+    if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId) {
+      return { ok: false, status: r.status, code: r.code ?? 'bad_request', message: r.message };
+    }
+    const label = typeof payload.targetName === 'string' && payload.targetName.trim()
+      ? payload.targetName.trim().slice(0, 80) : machineId;
+    const opened = openOperatorSessionWindow({
+      token: desktopAuth.token,
+      user: desktopAuth.user,
+      connect: { sessionId: r.body.sessionId, claimId: r.body.claimId, machineId },
+      joinCard: r.body.password ? { sessionId: r.body.sessionId, password: r.body.password } : null,
+      targetName: label,
+    }, urls.origin);
+    if (!opened.ok) return { ok: false, code: opened.reason };
+    pushRecentConnection({ id: machineId, kind: 'machine', label });
+    return { ok: true, kind: 'session-window', sessionId: r.body.sessionId };
+  }
+
+  return { ok: false, code: 'bad_request' };
+}
+
+// Совместимость со старым вызовом enot:guestConnect: теперь подключается
+// напрямую в одно окно управления ПК без промежуточного окна оператора.
+async function connectGuest(link) {
+  const res = await connectDirect({ kind: 'guest-link', link });
+  if (res.ok) return { ok: true, kind: res.kind === 'browser' ? 'browser' : 'app' };
+  return { ok: false, reason: res.code ?? 'fail', message: res.message };
 }
 
 function registerIpc() {
@@ -1496,7 +1772,21 @@ function registerIpc() {
     destroyChatWidget();
   });
 
-  ipcMain.handle('enot:getSettings', (e) => { guard(e); return { serverUrl: settings.serverUrl, allowInsecureHttp: settings.allowInsecureHttp, locale: settings.locale, firstRun: firstRun(), version: app.isPackaged ? app.getVersion() : pkg.version }; });
+  ipcMain.handle('enot:getSettings', (e) => {
+    guard(e);
+    return {
+      serverUrl: settings.serverUrl,
+      allowInsecureHttp: settings.allowInsecureHttp,
+      locale: settings.locale,
+      hostId: settings.hostId,
+      callerName: settings.callerName,
+      allowIdOnly: settings.allowIdOnly !== false,
+      recentConnections: settings.recentConnections ?? [],
+      firstRun: firstRun(),
+      smoke: SMOKE,
+      version: app.isPackaged ? app.getVersion() : pkg.version,
+    };
+  });
   // «Продолжить» на экране первого запуска: подтверждение живёт в памяти процесса —
   // со следующего старта settings.json уже есть, и экран не возвращается
   ipcMain.handle('enot:firstRunDone', (e) => { guard(e); firstRunConfirmed = true; return { ok: true }; });
@@ -1533,12 +1823,217 @@ function registerIpc() {
     return ok;
   };
 
-  // Окно оператора (ADR 0033, этап 2): главное окно просит открыть программу
-  // оператора с сервера; ответ {ok, reason?, version?}, статус — enot:operator-window.
-  ipcMain.handle('enot:openOperatorWindow', (e) => { guard(e); return openOperatorWindow(); });
+  // Окно оператора (ADR 0033 / ADR 0041): если пользователь уже вошёл в главном
+  // окне, консоль открывается предавторизованной через одноразовый RAM-nonce.
+  ipcMain.handle('enot:openOperatorWindow', (e) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    const consolePayload = desktopAuth && urls && desktopAuth.origin === urls.origin
+      ? { token: desktopAuth.token, user: desktopAuth.user }
+      : null;
+    return openOperatorWindow({ consolePayload });
+  });
+  ipcMain.handle('enot:openManagementConsole', (e) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    const consolePayload = desktopAuth && urls && desktopAuth.origin === urls.origin
+      ? { token: desktopAuth.token, user: desktopAuth.user }
+      : null;
+    return openOperatorWindow({ consolePayload });
+  });
+  ipcMain.handle('enot:connectDirect', (e, payload) => { guard(e); return connectDirect(payload); });
   // Помощь по ссылке (ADR 0039): рендерер передаёт только текст ссылки — адрес
   // для открытия собирает main из проверенного приглашения и адреса сервера.
   ipcMain.handle('enot:guestConnect', (e, link) => { guard(e); return connectGuest(link); });
+
+  // Нативная авторизация оператора в главном окне (ADR 0041):
+  // токен и сохранённый пароль НИКОГДА не покидают main-процесс (SEC-008).
+  // К safeStorage/gnome-keyring обращаемся ТОЛЬКО по includeRemember=true (при
+  // открытии модалки входа), а не при старте окна (регрессия стенда 22.10, ревью P1-3).
+  ipcMain.handle('enot:authState', async (e, opts = {}) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    const origin = urls?.origin ?? null;
+    const active = Boolean(desktopAuth && origin && desktopAuth.origin === origin);
+    let canRemember = false;
+    let savedLogin = null;
+    if (opts?.includeRemember === true && origin && rememberAllowed(origin)) {
+      canRemember = await opCredsAvailable();
+      if (canRemember) {
+        const saved = await opCreds.load({ origin }).catch(() => null);
+        if (saved?.login) savedLogin = saved.login;
+      }
+    }
+    return {
+      authenticated: active,
+      user: active ? desktopAuth.user : null,
+      rememberAvailable: canRemember,
+      savedLogin,
+    };
+  });
+  ipcMain.handle('enot:authLogin', async (e, payload = {}) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    if (!urls) return { ok: false, code: 'server-unreachable', message: t('common.serverUnreachable') };
+    const login = typeof payload.login === 'string' ? payload.login.trim() : '';
+    let password = typeof payload.password === 'string' ? payload.password : '';
+    const totp = typeof payload.totp === 'string' ? payload.totp.trim() : '';
+    const remember = payload.remember === true;
+    const useSaved = payload.useSaved === true;
+    if (!password && useSaved && rememberAllowed(urls.origin) && await opCredsAvailable()) {
+      const saved = await opCreds.load({ origin: urls.origin }).catch(() => null);
+      if (saved && saved.login === login) password = saved.password;
+    }
+    if (!login || !password) return { ok: false, code: 'bad_request', message: t('login.fillBoth') };
+    const r = await serverJson('POST', '/auth/login', {
+      body: { login, password, ...(totp ? { totp } : {}) },
+    });
+    if (r.status !== 200 || !r.body?.token || !r.body?.user) {
+      return { ok: false, status: r.status, code: r.code ?? 'bad_credentials', message: r.message };
+    }
+    setDesktopAuth({ token: r.body.token, user: r.body.user, origin: urls.origin });
+    if (rememberAllowed(urls.origin) && await opCredsAvailable()) {
+      if (remember) await opCreds.save({ login, password, origin: urls.origin }).catch(() => {});
+      else if (payload.clearSaved === true) await opCreds.clear().catch(() => {});
+    }
+    return { ok: true, user: r.body.user };
+  });
+  ipcMain.handle('enot:authLogout', async (e) => {
+    guard(e);
+    const current = desktopAuth;
+    setDesktopAuth(null);
+    closeOperatorWindow();
+    closeAllSessionWindows({ onlyOperator: true });
+    if (current?.token) {
+      await serverJson('POST', '/auth/logout', { token: current.token }).catch(() => {});
+    }
+    return { ok: true };
+  });
+  ipcMain.handle('enot:listMachines', async (e) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    if (!desktopAuth?.token || !urls || desktopAuth.origin !== urls.origin) return { ok: false, code: 'unauthorized', items: [] };
+    const r = await serverJson('GET', '/machines', { token: desktopAuth.token });
+    if (r.status === 401) { setDesktopAuth(null); return { ok: false, code: 'unauthorized', items: [] }; }
+    if (!r.ok) return { ok: false, code: r.code ?? 'fail', message: r.message, items: [] };
+    return { ok: true, items: Array.isArray(r.body?.items) ? r.body.items : [] };
+  });
+  ipcMain.handle('enot:listContacts', async (e) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    if (!desktopAuth?.token || !urls || desktopAuth.origin !== urls.origin) return { ok: false, code: 'unauthorized', items: [] };
+    const r = await serverJson('GET', '/contacts', { token: desktopAuth.token });
+    if (r.status === 401) { setDesktopAuth(null); return { ok: false, code: 'unauthorized', items: [] }; }
+    if (!r.ok) return { ok: false, code: r.code ?? 'fail', message: r.message, items: [] };
+    return { ok: true, items: Array.isArray(r.body?.items) ? r.body.items : [] };
+  });
+  ipcMain.handle('enot:updateSessionPolicy', async (e, payload = {}) => {
+    guard(e);
+    const hasAllow = typeof payload?.allowIdOnly === 'boolean';
+    const rotatePassword = payload?.rotatePassword === true;
+    const nextAllow = hasAllow ? payload.allowIdOnly : (settings.allowIdOnly !== false);
+    const candidatePassword = rotatePassword ? launchPassword() : null;
+    // Сначала подтверждаем смену на сервере (ревью P2-5: без тихого fail-open при сбое)
+    if (api?.hostSessionId && api?.hostToken && (hasAllow || rotatePassword)) {
+      let r;
+      try {
+        r = await api.request('session.policy', {
+          sessionId: api.hostSessionId,
+          ...(hasAllow ? { allowIdOnly: nextAllow } : {}),
+          ...(candidatePassword ? { password: candidatePassword } : {}),
+        });
+      } catch (err) {
+        return { ok: false, code: 'server-unreachable', message: String(err?.message ?? err) };
+      }
+      if (r.status !== 200) {
+        return { ok: false, status: r.status, code: r.body?.error?.code ?? 'fail', message: r.body?.error?.message };
+      }
+    }
+    if (hasAllow) {
+      settings.allowIdOnly = nextAllow;
+      saveSettings();
+    }
+    if (candidatePassword) helpPassword = candidatePassword;
+    return {
+      ok: true,
+      allowIdOnly: settings.allowIdOnly !== false,
+      ...(candidatePassword ? { password: candidatePassword } : {}),
+    };
+  });
+  ipcMain.handle('enot:setCallerName', (e, name) => {
+    guard(e);
+    settings.callerName = sanitizeCallerName(name);
+    saveSettings();
+    return { ok: true, callerName: settings.callerName };
+  });
+  ipcMain.handle('enot:clearRecents', (e) => {
+    guard(e);
+    settings.recentConnections = [];
+    saveSettings();
+    return { ok: true };
+  });
+  ipcMain.handle('enot:openSystemSettings', async (e, kind) => {
+    guard(e);
+    if (process.platform !== 'darwin') return { ok: false, reason: 'unsupported-platform' };
+    const target = macSettingsUrl(kind);
+    if (!target) return { ok: false, reason: 'bad-kind' };
+    try { await shell.openExternal(target); return { ok: true }; }
+    catch { return { ok: false, reason: 'open-failed' }; }
+  });
+  ipcMain.handle('enot:downloadRelayFile', async (e, { url: rawUrl, name } = {}) => {
+    guard(e);
+    const urls = operatorWindowUrls(settings.serverUrl);
+    if (!urls || typeof rawUrl !== 'string') return { ok: false, reason: 'invalid-url' };
+    let target;
+    try { target = new URL(rawUrl, urls.origin); } catch { return { ok: false, reason: 'invalid-url' }; }
+    // Жёсткий allowlist пути релея (ревью P1-5: защита от path traversal / SSRF)
+    if (target.origin !== urls.origin || target.username || target.password || !/^\/api\/v1\/relay\/[A-Za-z0-9_-]+$/.test(target.pathname)) {
+      return { ok: false, reason: 'forbidden-url' };
+    }
+    const cleanName = sanitizeFileName(name || 'file') || 'file';
+    const { canceled, filePath } = await dialog.showSaveDialog(win, { title: cleanName, defaultPath: cleanName });
+    if (canceled || !filePath) return { ok: false, reason: 'canceled' };
+    let out = null;
+    let createdFile = false;
+    try {
+      const res = await fetch(target, { signal: AbortSignal.timeout(120_000), redirect: 'error' });
+      if (!res.ok || !res.body) return { ok: false, reason: `http-${res.status}` };
+      out = fs.createWriteStream(filePath);
+      createdFile = true;
+      let streamErr = null;
+      out.on('error', (err) => { streamErr = err; });
+      let written = 0;
+      const MAX_BYTES = 200 * 1024 * 1024;
+      for await (const chunk of res.body) {
+        if (streamErr) throw streamErr;
+        written += chunk.length;
+        if (written > MAX_BYTES) {
+          out.destroy();
+          try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+          return { ok: false, reason: 'too-large' };
+        }
+        if (!out.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            const onErr = (err) => { out.off('drain', onDrain); reject(err); };
+            const onDrain = () => { out.off('error', onErr); resolve(); };
+            out.once('drain', onDrain);
+            out.once('error', onErr);
+          });
+        }
+      }
+      if (streamErr) throw streamErr;
+      await new Promise((resolve, reject) => {
+        out.once('error', reject);
+        out.once('finish', resolve);
+        out.end();
+      });
+      return { ok: true };
+    } catch {
+      try { out?.destroy(); } catch { /* ignore */ }
+      if (createdFile) { try { fs.unlinkSync(filePath); } catch { /* ignore */ } }
+      return { ok: false, reason: 'download-failed' };
+    }
+  });
   // Мост «запомнить меня» окна оператора: только главный фрейм окна оператора со
   // страницы origin сервера; креды привязаны к этому origin; выдача — один раз за
   // загрузку страницы и не после входа (save/clear вызывает страница после входа).
@@ -1591,6 +2086,27 @@ function registerIpc() {
     });
     if (!ok) throw new Error('Доступ запрещён: недоверенный отправитель');
   };
+  ipcMain.handle('enot-op:take-console-init', (e, nonce) => {
+    operatorGuard(e);
+    if (typeof nonce !== 'string' || !nonce || nonce.length > 128) return null;
+    const entry = pendingConsolePayloads.get(nonce);
+    if (!entry || entry.ownerWebContentsId !== e.sender.id) return null;
+    clearTimeout(entry.timer);
+    pendingConsolePayloads.delete(nonce);
+    return entry.payload;
+  });
+  ipcMain.handle('enot-op:notify-logout', async (e) => {
+    // Только основное окно консоли оператора (не гостевое окно сеанса, ревью P2-1)
+    operatorGuard(e);
+    const current = desktopAuth;
+    setDesktopAuth(null);
+    closeOperatorWindow();
+    closeAllSessionWindows({ onlyOperator: true });
+    if (current?.token) {
+      await serverJson('POST', '/auth/logout', { token: current.token }).catch(() => {});
+    }
+    return { ok: true };
+  });
   ipcMain.handle('enot-op:open-session-window', (e, payload) => {
     operatorGuard(e);
     return openOperatorSessionWindow(payload);
@@ -1613,9 +2129,9 @@ function registerIpc() {
     return { ok: true };
   });
   ipcMain.handle('enot-op:close-session-window', (e) => {
-    sessionWindowGuard(e);
-    const entry = sessionWindows.get(e.sender.id);
-    if (entry?.win && !entry.win.isDestroyed()) entry.win.close();
+    anyOperatorGuard(e);
+    const target = BrowserWindow.fromWebContents(e.sender);
+    if (target && !target.isDestroyed()) target.close();
     return { ok: true };
   });
 
@@ -1646,6 +2162,7 @@ function registerIpc() {
     // окно оператора показывает страницу прежнего сервера — закрываем вместе с окнами сеансов
     if (operatorOrigin && operatorWindowUrls(settings.serverUrl)?.origin !== operatorOrigin) closeOperatorWindow();
     const nextOrigin = operatorWindowUrls(settings.serverUrl)?.origin ?? null;
+    if (desktopAuth && desktopAuth.origin !== nextOrigin) setDesktopAuth(null);
     for (const entry of [...sessionWindows.values()]) {
       if (entry.origin !== nextOrigin && entry.win && !entry.win.isDestroyed()) entry.win.destroy();
     }
@@ -1837,7 +2354,7 @@ function registerIpc() {
     return selectSource(id);
   });
 
-  ipcMain.handle('enot:selectPrimaryScreen', async (e) => { guard(e); return selectPrimaryScreen(); });
+  ipcMain.handle('enot:selectPrimaryScreen', async (e, opts) => { guard(e); return selectPrimaryScreen(opts); });
 
   ipcMain.handle('enot:permissions', (e) => { guard(e); return permissionsReport(); });
 
@@ -1938,13 +2455,13 @@ function registerIpc() {
 function createWindow() {
   bootLog.write('win', 'создаётся главное окно');
   win = new BrowserWindow({
-    // Компактное окно клиента помощи: весь путь (кнопка → ID/пароль → согласие)
-    // помещается без прокрутки; размер — по содержимому, без рамки ОС
-    width: 760,
-    height: 580,
+    // Единое двухколоночное окно (ADR 0041): «Этот компьютер» слева +
+    // «Подключиться к другому ПК» справа без лишних вкладок и окон
+    width: 980,
+    height: 640,
     useContentSize: true,
-    minWidth: 360,
-    minHeight: 480,
+    minWidth: 840,
+    minHeight: 560,
     title: 'EnotDesk',
     backgroundColor: '#020D0B',
     autoHideMenuBar: true,
@@ -1993,37 +2510,15 @@ function createWindow() {
   win.webContents.on('context-menu', (_e, params) => {
     if (!params.isEditable) return;
     Menu.buildFromTemplate([
-      { label: 'Копировать', role: 'copy', enabled: params.editFlags.canCopy },
-      { label: 'Вставить', role: 'paste', enabled: params.editFlags.canPaste },
+      { label: t('menu.copy'), role: 'copy', enabled: params.editFlags.canCopy },
+      { label: t('menu.paste'), role: 'paste', enabled: params.editFlags.canPaste },
       { type: 'separator' },
-      { label: 'Выделить всё', role: 'selectAll' },
+      { label: t('menu.selectAll'), role: 'selectAll' },
     ]).popup({ window: win });
   });
 
   // Захват через задокументированный путь: setDisplayMediaRequestHandler.
-  // Сопоставление источника устойчиво к нестабильности id на Windows:
-  // id → display_id → (для экрана) первый доступный экран.
-  session.defaultSession.setDisplayMediaRequestHandler((_opts, callback) => {
-    if (!selectedSource) {
-      callback({}); // рендерер получит отказ и покажет честную ошибку
-      return;
-    }
-    // Wayland (A-2w, стенд 24.10): экран уже выбран человеком в окне GNOME при
-    // selectPrimaryScreen/selectSource — новый getSources открывал окно второй раз
-    if (isWaylandSession() && selectedSource.source) {
-      callback({ video: selectedSource.source });
-      return;
-    }
-    desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } }).then((sources) => {
-      const byId = sources.find((s) => s.id === selectedSource.id);
-      const byDisplay = selectedSource.displayId
-        ? sources.find((s) => String(s.display_id ?? '') === selectedSource.displayId)
-        : null;
-      const src = byId ?? byDisplay ?? sources[0];
-      if (src) callback({ video: src });
-      else { selectedSource = null; callback({}); }
-    });
-  }, { useSystemPicker: false });
+  configureDisplayMediaHandler(false);
 
   // Принятые файлы: системный диалог «Сохранить как» (решение владельца, v0.4.0) —
   // получатель сам выбирает место; отмена диалога отменяет загрузку.
@@ -2076,7 +2571,7 @@ function createWindow() {
 
   win.on('minimize', () => { svcDiag.write('win', 'minimize'); });
   win.on('restore', () => { svcDiag.write('win', 'restore'); });
-  win.on('closed', () => { clearTimeout(loadWatch); win = null; winLoaded = false; closeOperatorWindow(); });
+  win.on('closed', () => { clearTimeout(loadWatch); win = null; winLoaded = false; desktopAuth = null; closeOperatorWindow({ closeSessions: true }); });
   // A-6: сервер узнаёт о закрытии сразу, не дожидаясь разбора окон (startHostRevoke)
   win.on('close', () => { void startHostRevoke(); });
   // «Окно не молчит» (лаба 05.10): packaged-отказ рендерера раньше был немым —

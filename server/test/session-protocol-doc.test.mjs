@@ -38,9 +38,9 @@ const sigTypes = new Set([
   ...[...sig.matchAll(/msg\.type === '([a-z-]+)'/g)].map((m) => m[1]),
   ...[...sig.matchAll(/msg\.type !== '([a-z-]+)'/g)].map((m) => m[1]),
 ]);
-// эти шлёт endSession/participantLost вне onSocket — тоже часть /signal
-for (const extra of ['ended', 'peer-reconnecting']) assert.ok(app.includes(`type: '${extra}'`), extra);
-sigTypes.add('ended'); sigTypes.add('peer-reconnecting');
+// эти шлёт endSession/participantLost/rejectPendingClaim вне onSocket — тоже часть /signal
+for (const extra of ['ended', 'peer-reconnecting', 'claim-cleared']) assert.ok(app.includes(`type: '${extra}'`), extra);
+sigTypes.add('ended'); sigTypes.add('peer-reconnecting'); sigTypes.add('claim-cleared');
 
 test('SESSION_PROTOCOL: каждый тип сообщения /signal из кода описан', () => {
   assert.ok(sigTypes.size >= 15, `слишком мало типов найдено в коде: ${[...sigTypes]}`);

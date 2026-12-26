@@ -34,10 +34,13 @@ test('все id, которые ищет JS рендерера, есть в inde
   const htmlIds = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
   const referenced = [...allJs.matchAll(/\$\('([^']+)'\)|getElementById\('([^']+)'\)/g)].map((m) => m[1] ?? m[2]);
   const states = ['idle', 'registering', 'waiting', 'consent', 'connected', 'ended', 'error'];
-  const views = ['client', 'operator']; // switchView: $('view-' + role) в тернарнике, regex его не ловит
+  const views = ['client', 'connect']; // единое двухколоночное окно (ADR 0041)
+  const subtabs = ['recents', 'machines', 'contacts'];
   const dynamic = [
     ...states.map((s) => `client-${s}`),
     ...views.map((v) => `view-${v}`),
+    ...subtabs.map((k) => `subtab-${k}`),
+    ...subtabs.map((k) => `panel-${k}`),
     'client-chat-log', // appendChat: $(logId) через переменную
   ];
   for (const id of new Set([...referenced, ...dynamic])) {
@@ -495,9 +498,10 @@ test('C+D (P3-1): при открытии input-канала оператору 
   }
 });
 
-// ADR 0033: вкладка «Оператор» открывает программу оператора с сервера в
-// отдельном окне; встроенного desktop-оператора больше нет (этап 3).
-test('программа оператора: карточка окна, мост openOperatorWindow, встроенного оператора нет', () => {
+// ADR 0041: единое двухколоночное главное окно — умное поле type="text" (НЕ password),
+// прямое подключение через connectDirect в одно окно управления ПК, корпоративная консоль
+// по кнопке «Консоль» (openManagementConsole), токены и пароли не покидают main-процесс.
+test('единое нативное главное окно: умный ввод, connectDirect, консоль и изоляция секретов (ADR 0041)', () => {
   const preload = readFileSync(path.join(dir, '..', 'preload.cjs'), 'utf8');
   for (const gone of ['op-legacy', 'op-login', 'op-work', 'op-remote', 'password-overlay', 'totp-overlay']) {
     assert.ok(!html.includes(`id="${gone}"`), `в главном окне нет ${gone}`);
@@ -505,14 +509,16 @@ test('программа оператора: карточка окна, мост
   for (const gone of ['operator-view.js', 'operator-input.js', 'contacts.js', 'history.js', 'team.js']) {
     assert.ok(!jsFiles.some((f) => f.endsWith(gone)), `модуль ${gone} удалён`);
   }
+  assert.match(html, /id="remote-input"[^>]*type="text"/, 'поле подключения к ПК — type="text", не password');
+  assert.ok(!/id="remote-input"[^>]*type="password"/.test(html), 'ссылка не маскируется как пароль');
   assert.ok(!/opCredentials/.test(preload) && !/'enot:opCredentials/.test(mainJs), 'старого моста кредов в главном окне нет');
-  for (const m of ['openOperatorWindow', 'onOperatorWindow']) assert.ok(preload.includes(m), `preload выставляет ${m}`);
-  assert.match(mainJs, /ipcMain\.handle\('enot:openOperatorWindow', \(e\) => \{ guard\(e\); return openOperatorWindow\(\); \}\);/);
-  const app = readFileSync(path.join(dir, 'app.js'), 'utf8');
-  assert.match(app, /\$\('btn-op-window'\)\.addEventListener\('click'/);
-  assert.match(app, /'opwin\.outdated'/, 'старый сервер — честное «обновите сервер»');
-  assert.match(app, /'opwin\.unreachable'/);
-  // мост main принимает только операции клиента помощи
+  for (const m of ['openOperatorWindow', 'openManagementConsole', 'connectDirect', 'authLogin', 'authLogout', 'openSystemSettings', 'downloadRelayFile']) {
+    assert.ok(preload.includes(m), `preload выставляет ${m}`);
+  }
+  assert.match(mainJs, /ipcMain\.handle\('enot:openOperatorWindow'/);
+  assert.match(mainJs, /ipcMain\.handle\('enot:openManagementConsole'/);
+  assert.match(mainJs, /ipcMain\.handle\('enot:connectDirect'/);
+  // мост api.mjs принимает только операции клиента помощи
   const api = readFileSync(path.join(dir, '..', 'lib', 'api.mjs'), 'utf8');
   const ops = /const OPERATIONS = \{([\s\S]*?)\n\};/.exec(api)?.[1] ?? '';
   for (const gone of ['login', 'session.claim', 'contacts.', 'members.', 'invites.', 'history.list', 'audit.list', 'totp.', 'password.change']) {

@@ -43,24 +43,25 @@ test('клиент помощи: на Wayland подсказка и статус
   const acquire = media.slice(media.indexOf('async function acquirePrimaryStream'), media.indexOf('let portalPending'));
   const hint = acquire.indexOf("t('client.waylandPick')");
   const status = acquire.indexOf("enot.captureStatus('connecting', 'wayland-portal')");
-  const select = acquire.indexOf('enot.selectPrimaryScreen()');
+  const select = acquire.indexOf('enot.selectPrimaryScreen(');
   assert.ok(hint > 0 && status > 0 && select > hint && select > status, 'системное окно GNOME открывает уже список экранов');
   assert.equal((acquire.match(/captureFailedStatus\(\)/g) ?? []).length, 3, 'каждый сбой захвата сообщается оператору');
   assert.match(media, /enot\.captureStatus\('error', 'capture-denied'\)/);
   assert.match(media, /enot\.captureStatus\('running'\)/);
 });
 
-test('клиент помощи: на Wayland окно GNOME «поделиться экраном» — один раз', () => {
-  // стенд 24.10: getSources в selectPrimaryScreen и второй — в обработчике захвата
-  // открывали окно GNOME дважды; источник из первого выбора переиспользуется
+test('клиент помощи: на Wayland окно GNOME «поделиться экраном» — один раз (единый capture-policy)', () => {
+  // стенд 24.10 + ADR 0041: источник из первого выбора переиспользуется через
+  // resolveDisplayMediaRequest на всех платформах (включая Wayland) без второго getSources
   const pick = main.slice(main.indexOf('async function selectPrimaryScreen'), main.indexOf('function permissionsReport'));
-  assert.match(pick, /selectedSource = \{[^}]*bounds, source: src \};/);
+  assert.match(pick, /source: res\.source,/);
   const pickAny = main.slice(main.indexOf('async function selectSource'), main.indexOf('async function selectPrimaryScreen'));
-  assert.equal((pickAny.match(/source: src \};/g) ?? []).length, 2, 'и при смене экрана');
-  const handler = main.slice(main.indexOf('session.defaultSession.setDisplayMediaRequestHandler((_opts'));
-  const reuse = handler.indexOf('if (isWaylandSession() && selectedSource.source) {');
-  assert.ok(reuse > 0 && reuse < handler.indexOf('desktopCapturer.getSources'), 'до повторного getSources');
-  assert.match(handler, /callback\(\{ video: selectedSource\.source \}\);\s*return;/);
+  assert.equal((pickAny.match(/source: src,/g) ?? []).length, 2, 'и при смене экрана');
+  const policy = read('lib', 'capture-policy.mjs');
+  const handler = policy.slice(policy.indexOf('export async function resolveDisplayMediaRequest'));
+  const reuse = handler.indexOf('if (selectedSource.source) return { video: selectedSource.source };');
+  assert.ok(reuse > 0 && reuse < handler.indexOf('await getSources()'), 'до повторного getSources');
+  assert.match(main, /function configureDisplayMediaHandler\([\s\S]{0,600}resolveDisplayMediaRequest\(/);
   assert.match(main, /function permissionsReport\(\) \{\s*const wayland = isWaylandSession\(\);/);
 });
 

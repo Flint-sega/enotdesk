@@ -14,6 +14,7 @@ import { createWebhooks } from './webhooks.mjs';
 import { page, downloadsHtml, inviteHtml, operatorPage, isInsecurePage } from './pages.mjs';
 import { t, pickLocale } from '../client/lib/i18n.mjs';
 import { GUEST_INVITE_RE, GUEST_GRANT_TOKEN_RE } from '../client/lib/protocol.mjs';
+import { normalizeHostId, sanitizeCallerName } from '../client/lib/connect-input.mjs';
 import {
   hashPasswordAsync, verifyPasswordAsync, newToken, sha256,
   sessionPassword, newSessionId, newClaimId,
@@ -175,6 +176,7 @@ const OPERATOR_ASSETS = {
       'chat.mjs': 'text/javascript', 'clipboard-sync.mjs': 'text/javascript', 'file-transfer.mjs': 'text/javascript',
       'media-toggle.mjs': 'text/javascript', 'rtc-stats.mjs': 'text/javascript',
       'csv.mjs': 'text/javascript', // экспорт CSV истории/журнала (web/records.js)
+      'connect-input.mjs': 'text/javascript', 'operator-window.mjs': 'text/javascript',
     },
   },
   'client/renderer': {
@@ -454,6 +456,8 @@ export function createServer(opts = {}) {
     // таймаут согласия (решение владельца 20.12): клейм без ответа хоста
     // закрывается через 5 минут; 0 — без таймаута. Опция — для быстрых тестов
     consentTimeoutMs: opts.consentTimeoutMs ?? 5 * 60_000,
+    // cooldown на пару (callerIp, targetId) после отказа или таймаута согласия (ADR 0041)
+    rejectCooldownMs: opts.rejectCooldownMs ?? 60_000,
     authTimeoutMs: opts.authTimeoutMs ?? 5000,
     bodyLimit: opts.bodyLimit ?? 64 * 1024,
     limits: {
@@ -464,6 +468,9 @@ export function createServer(opts = {}) {
       claim: opts.limits?.claim ?? new RateLimiter(10, 60_000),
       claimId: opts.limits?.claimId ?? new RateLimiter(20, 60_000),
       guestClaim: opts.limits?.guestClaim ?? new RateLimiter(12, 60_000),
+      // ID-only подключение без аккаунта (ADR 0041): жёсткие лимиты по IP и по цели
+      guestClaimIdIp: opts.limits?.guestClaimIdIp ?? new RateLimiter(6, 60_000),
+      guestClaimIdTarget: opts.limits?.guestClaimIdTarget ?? new RateLimiter(10, 60_000),
       // файловый релей (v0.4.0): загрузки и скачивания по ссылкам
       relayUpload: opts.limits?.relayUpload ?? new RateLimiter(10, 60_000),
       relayDownload: opts.limits?.relayDownload ?? new RateLimiter(30, 60_000),
@@ -511,9 +518,38 @@ export function createServer(opts = {}) {
   // Session lifetime owns both entries. Only hashes persist in memory.
   const guestInvites = new Map();
   const guestGrants = new Map();
+  // Метаданные ожидающего claim (callerIp, режим) для антиспам-cooldown при отказе (ADR 0041)
+  const pendingClaimMeta = new Map(); // sessionId -> { claimId, callerIp, mode }
+  const rejectCooldowns = new Map();  // "${ip}:${targetId}" -> untilMs
+  const REJECT_COOLDOWN_MAX = 5000;
+  function setRejectCooldown(callerIp, targetId) {
+    if (!callerIp || !targetId || cfg.rejectCooldownMs <= 0) return;
+    const now = cfg.nowMs();
+    if (rejectCooldowns.size >= REJECT_COOLDOWN_MAX) {
+      for (const [k, until] of rejectCooldowns) if (until <= now) rejectCooldowns.delete(k);
+    }
+    if (rejectCooldowns.size >= REJECT_COOLDOWN_MAX) {
+      const firstKey = rejectCooldowns.keys().next().value;
+      if (firstKey !== undefined) rejectCooldowns.delete(firstKey);
+    }
+    rejectCooldowns.set(`${callerIp}:${targetId}`, now + cfg.rejectCooldownMs);
+  }
+  function isRejectCooledDown(callerIp, targetId) {
+    if (!callerIp || !targetId || cfg.rejectCooldownMs <= 0) return false;
+    const key = `${callerIp}:${targetId}`;
+    const until = rejectCooldowns.get(key);
+    if (!until) return false;
+    if (until <= cfg.nowMs()) { rejectCooldowns.delete(key); return false; }
+    return true;
+  }
   const guestInviteTtlMs = 5 * 60_000;
   const guestAttachWindowMs = 10_000;
-  const guestOperator = (claimId) => ({ id: `guest:${claimId}`, name: 'Guest', guest: true });
+  const guestOperator = (claimId, callerName = null) => ({
+    id: `guest:${claimId}`,
+    name: callerName || 'Guest',
+    guest: true,
+    ...(callerName ? { callerName } : {}),
+  });
   // Включена ли помощь по ссылке прямо сейчас: запрет развёртывания сильнее
   // панели, дальше — настройка security.guestHelp (без записи — включена).
   // Читается на каждом обращении: выключатель панели действует без рестарта.
@@ -662,6 +698,7 @@ export function createServer(opts = {}) {
     if (r.changes === 0) return false;
     guestInvites.delete(sessionId);
     guestGrants.delete(sessionId);
+    pendingClaimMeta.delete(sessionId);
     // доставка события асинхронная: сеанс не ждёт webhook
     webhooks.emit('session.ended', { sessionId, reason });
     const rt = live.get(sessionId);
@@ -681,6 +718,48 @@ export function createServer(opts = {}) {
     return true;
   }
 
+  // Неразрушающий отказ / таймаут согласия (ADR 0041): для attended-сеанса
+  // (machine_id IS NULL) отказ хоста, таймаут ожидания или уход звонящего до
+  // согласия НЕ убивает регистрацию хоста — возвращаем сеанс в 'waiting',
+  // звонящему отправляем честный ended(reason) и ставим 60-с cooldown при
+  // отказе/таймауте, а хосту шлём claim-cleared (тот же 9-значный ID остаётся онлайн).
+  function rejectPendingClaim(sessionId, reason) {
+    const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId);
+    if (!s || s.state !== 'pending-consent' || s.machine_id) return false;
+    const claimId = s.claim_id;
+    const meta = pendingClaimMeta.get(sessionId);
+    const grant = guestGrants.get(sessionId);
+    const callerIp = meta?.callerIp ?? grant?.callerIp ?? null;
+    if (callerIp && (reason === 'denied' || reason === 'consent-timeout')) {
+      setRejectCooldown(callerIp, s.id);
+      if (s.host_id) setRejectCooldown(callerIp, s.host_id);
+    }
+    const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
+    const r = db.prepare(
+      "UPDATE sessions SET state='waiting', claim_id=NULL, operator_id=NULL, contact_id=NULL, started_at=NULL, lease_expires_at=? WHERE id=? AND state='pending-consent'",
+    ).run(lease, sessionId);
+    if (r.changes === 0) return false;
+    // Снимаем присоединённых в окно pending-consent операторов, чтобы отклонённый
+    // или старый join не пережил отказ и ротацию пароля (ревью P1-2)
+    db.prepare('DELETE FROM session_operators WHERE session_id = ?').run(sessionId);
+    guestGrants.delete(sessionId);
+    pendingClaimMeta.delete(sessionId);
+    const rt = live.get(sessionId);
+    if (rt) {
+      rt.operatorUserId = null;
+      rt.opLostAt = null;
+      rt.opLostUser = null;
+      const ops = [...rt.opSockets.keys()];
+      rt.opSockets.clear();
+      for (const opWs of ops) {
+        send(opWs, { type: 'ended', reason });
+        try { opWs.close(1000, reason); } catch { /* уже закрыт */ }
+      }
+      send(rt.hostWs, { type: 'claim-cleared', claimId, reason });
+    }
+    return true;
+  }
+
   // Выключение помощи по ссылке (админ-панель) действует сразу и fail-closed:
   // ожидающие ссылки мёртвы; помощник, который ещё не подключился к сигналингу,
   // снимается молча (хост продолжает ждать оператора по ID и паролю), а сеанс
@@ -693,6 +772,7 @@ export function createServer(opts = {}) {
         db.prepare("UPDATE sessions SET state='waiting', claim_id=NULL, started_at=NULL WHERE id=? AND state='pending-consent' AND claim_id=?")
           .run(id, grant.claimId);
         guestGrants.delete(id);
+        pendingClaimMeta.delete(id);
         continue;
       }
       if (endSession(id, 'guest-disabled')) ended += 1;
@@ -709,9 +789,14 @@ export function createServer(opts = {}) {
 
   // Обрыв участника: до согласия и при graceMs=0 — fail-closed; в approved даём
   // грейс на переподключение теми же токенами (ADR 0013).
+  // При уходе звонящего до согласия (attended, graceMs > 0) хост остаётся онлайн (ADR 0041).
   function participantLost(sessionId, rt, who) {
-    const s = db.prepare('SELECT state FROM sessions WHERE id = ?').get(sessionId);
+    const s = db.prepare('SELECT state, machine_id FROM sessions WHERE id = ?').get(sessionId);
     if (!s || s.state === 'ended') return;
+    if (who === 'operator' && s.state === 'pending-consent' && !s.machine_id && cfg.graceMs > 0) {
+      rejectPendingClaim(sessionId, 'operator-lost');
+      return;
+    }
     if (cfg.graceMs <= 0 || s.state !== 'approved') {
       endSession(sessionId, who === 'host' ? 'host-lost' : 'operator-lost');
       return;
@@ -761,7 +846,12 @@ export function createServer(opts = {}) {
           "UPDATE sessions SET state='waiting', claim_id=NULL, started_at=NULL WHERE id=? AND state='pending-consent' AND claim_id=?",
         ).run(id, grant.claimId);
         guestGrants.delete(id);
+        pendingClaimMeta.delete(id);
       }
+    }
+    if (rejectCooldowns.size) {
+      const cdNow = cfg.nowMs();
+      for (const [k, until] of rejectCooldowns) if (until <= cdNow) rejectCooldowns.delete(k);
     }
     if (nowMs - opAuthCheckedAt >= cfg.opAuthCheckMs) {
       opAuthCheckedAt = nowMs;
@@ -780,9 +870,10 @@ export function createServer(opts = {}) {
     if (cfg.consentTimeoutMs > 0) {
       const consentCutoff = new Date(nowMs - cfg.consentTimeoutMs).toISOString();
       for (const row of db.prepare(
-        "SELECT id FROM sessions WHERE state='pending-consent' AND started_at IS NOT NULL AND started_at < ?"
+        "SELECT id, machine_id FROM sessions WHERE state='pending-consent' AND started_at IS NOT NULL AND started_at < ?"
       ).all(consentCutoff)) {
-        endSession(row.id, 'consent-timeout');
+        if (row.machine_id) endSession(row.id, 'consent-timeout');
+        else rejectPendingClaim(row.id, 'consent-timeout');
       }
     }
     const cutoff = new Date(nowMs - cfg.heartbeatMs).toISOString();
@@ -991,8 +1082,8 @@ export function createServer(opts = {}) {
         // оператора с сервера, только если уровень не ниже своего; 1 — паритет
         // с desktop (контакты, история, журнал, CSV, аудитор «только журнал»)
         operatorUi: 1,
-        // помощь по ссылке без аккаунта включена (приложение и страница опираются на это поле)
-        ...(guestHelpOn() ? { guestHelp: true } : {}),
+        // помощь по ссылке и по ID без аккаунта включена (приложение и страница опираются на эти поля)
+        ...(guestHelpOn() ? { guestHelp: true, idOnlyHelp: true } : {}),
         ...(cfg.minClientVersion ? { minClientVersion: cfg.minClientVersion } : {}),
         activeSessions: live.size,
         uptimeSec: Math.round(process.uptime()),
@@ -1592,6 +1683,7 @@ export function createServer(opts = {}) {
         return err(res, 400, 'bad_password', 'Пароль должен быть от 8 до 128 символов');
       }
       const password = clientPassword || sessionPassword(8);
+      const allowIdOnly = typeof body?.allowIdOnly === 'boolean' ? body.allowIdOnly : true;
       // Живой сеанс этого же ПК (прошлый запуск без корректного завершения):
       // честно завершаем с причиной superseded — закреплённый ID один, сеанс один.
       const stale = db.prepare("SELECT id FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC").all(hostId ?? '\u0000');
@@ -1600,15 +1692,40 @@ export function createServer(opts = {}) {
       const hostToken = newToken();
       const now = new Date().toISOString();
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
-      db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id)
-                  VALUES (?,?,?,'waiting',?,?,?,?)`)
-        .run(id, await hashPasswordAsync(password), sha256(hostToken), now, lease, clientIp, hostId);
+      db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id, allow_id_only)
+                  VALUES (?,?,?,'waiting',?,?,?,?,?)`)
+        .run(id, await hashPasswordAsync(password), sha256(hostToken), now, lease, clientIp, hostId, allowIdOnly ? 1 : 0);
       auditLog(db, null, 'session.create', id, hostId ? { hostId } : {});
       return ok(res, 201, {
-        sessionId: id, password, hostToken, expiresAt: lease,
+        sessionId: id, password, hostToken, expiresAt: lease, allowIdOnly,
         ...(hostId ? { hostId } : {}),
         ...(guestHelpOn() ? { guestHelp: true } : {}),
       });
+    }
+    // Политика входящего доступа и ротация пароля без пересоздания сеанса (ADR 0041)
+    m = p.match(/^\/sessions\/(\d{9})\/policy$/);
+    if (m && req.method === 'PATCH') {
+      const s = hostTokenSession(req);
+      if (!s || s.id !== m[1] || s.machine_id) return err(res, 403, 'forbidden', 'Менять политику может только владелец сеанса');
+      const hasAllow = body?.allowIdOnly !== undefined;
+      const hasPassword = body?.password !== undefined;
+      if (!hasAllow && !hasPassword) return err(res, 400, 'bad_request', 'Не переданы поля для обновления');
+      if (hasAllow && typeof body.allowIdOnly !== 'boolean') return err(res, 400, 'bad_request', 'Некорректное значение allowIdOnly');
+      let nextPassword = null;
+      if (hasPassword) {
+        if (typeof body.password !== 'string' || body.password.length < 8 || body.password.length > 128) {
+          return err(res, 400, 'bad_password', 'Пароль должен быть от 8 до 128 символов');
+        }
+        nextPassword = body.password;
+      }
+      const nextAllow = hasAllow ? (body.allowIdOnly ? 1 : 0) : (s.allow_id_only ?? 1);
+      if (nextPassword) {
+        db.prepare('UPDATE sessions SET allow_id_only = ?, password_hash = ? WHERE id = ?')
+          .run(nextAllow, await hashPasswordAsync(nextPassword), s.id);
+      } else {
+        db.prepare('UPDATE sessions SET allow_id_only = ? WHERE id = ?').run(nextAllow, s.id);
+      }
+      return ok(res, 200, { ok: true, allowIdOnly: nextAllow === 1, passwordChanged: Boolean(nextPassword) });
     }
     m = p.match(/^\/sessions\/(\d{9})\/guest-invite$/);
     if (m && req.method === 'POST') {
@@ -1625,9 +1742,11 @@ export function createServer(opts = {}) {
       // выключенная помощь по ссылке отвечает тем же кодом до лимитера: это
       // публичная настройка сервера, а не факт о проверяемом приглашении
       if (!guestHelpOn()) return guestHelpOff(req, res);
-      if (!cfg.limits.guestClaim.take(ip(req))) return err(res, 429, 'rate_limited', 'Слишком много попыток подключения');
+      const clientIp = ip(req);
+      if (!cfg.limits.guestClaim.take(clientIp)) return err(res, 429, 'rate_limited', 'Слишком много попыток подключения');
       const invalid = () => err(res, 404, 'guest_invite_unavailable', 'Приглашение недействительно или истекло');
       const invite = body?.invite;
+      const callerName = sanitizeCallerName(body?.callerName) || null;
       const match = typeof invite === 'string' ? GUEST_INVITE_RE.exec(invite) : null;
       if (!match) return invalid();
       const id = match[1];
@@ -1642,8 +1761,71 @@ export function createServer(opts = {}) {
       guestInvites.delete(id);
       if (changed.changes !== 1) return invalid();
       const token = `g.${id}.${newToken()}`;
-      guestGrants.set(id, { claimId, hash: sha256(token), attachBy: cfg.nowMs() + guestAttachWindowMs });
-      return ok(res, 201, { sessionId: id, claimId, token, operator: guestOperator(claimId), state: 'pending-consent' });
+      guestGrants.set(id, {
+        claimId, hash: sha256(token), attachBy: cfg.nowMs() + guestAttachWindowMs,
+        callerName, callerIp: clientIp, mode: 'link',
+      });
+      pendingClaimMeta.set(id, { claimId, callerIp: clientIp, mode: 'link' });
+      return ok(res, 201, { sessionId: id, claimId, token, operator: guestOperator(claimId, callerName), state: 'pending-consent' });
+    }
+    // Помощь по 9-значному ID без аккаунта (ADR 0041, режим AnyDesk):
+    // ID (+ опционально пароль и имя звонящего) → согласие хоста обязательно.
+    if (p === '/guest/claim-id' && req.method === 'POST') {
+      if (!guestHelpOn()) return guestHelpOff(req, res);
+      const clientIp = ip(req);
+      if (!cfg.limits.guestClaimIdIp.take(`ip:${clientIp}`)) {
+        return err(res, 429, 'rate_limited', 'Слишком много попыток подключения, повторите позже');
+      }
+      const hostId = normalizeHostId(String(body?.hostId ?? ''));
+      if (!hostId) return err(res, 400, 'bad_host_id', 'Идентификатор должен содержать 9 цифр');
+      if (!cfg.limits.guestClaimIdTarget.take(`id:${hostId}`) || isRejectCooledDown(clientIp, hostId)) {
+        return err(res, 429, 'rate_limited', 'Слишком много попыток к этому компьютеру, повторите позже');
+      }
+      const callerName = sanitizeCallerName(body?.callerName) || null;
+      const password = typeof body?.password === 'string' ? body.password : '';
+      const now = new Date().toISOString();
+      const s = db.prepare("SELECT * FROM sessions WHERE id = ? AND state = 'waiting' AND machine_id IS NULL").get(hostId)
+        ?? db.prepare("SELECT * FROM sessions WHERE host_id = ? AND state = 'waiting' AND machine_id IS NULL ORDER BY created_at DESC LIMIT 1").get(hostId);
+      if (s && (isRejectCooledDown(clientIp, s.id) || (s.host_id && isRejectCooledDown(clientIp, s.host_id)))) {
+        return err(res, 429, 'rate_limited', 'Запрос был отклонён, повторите позже');
+      }
+      if (!s || s.lease_expires_at <= now || guestGrants.has(s.id)) {
+        if (password) {
+          dummyHash ??= await hashPasswordAsync('dummy-check-value');
+          await verifyPasswordAsync(password, dummyHash);
+          return err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
+        }
+        return err(res, 404, 'session_unavailable', 'Компьютер с таким ID не в сети или уже занят');
+      }
+      const allowIdOnly = (s.allow_id_only ?? 1) === 1;
+      let mode = 'id-only';
+      if (password) {
+        if (!(await verifyPasswordAsync(password, s.password_hash))) {
+          return err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
+        }
+        mode = 'password';
+      } else if (!allowIdOnly) {
+        return err(res, 403, 'password_required', 'Владелец компьютера требует пароль для подключения');
+      }
+      const claimId = newClaimId();
+      const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
+      const changed = db.prepare(
+        "UPDATE sessions SET claim_id=?, state='pending-consent', started_at=?, lease_expires_at=? WHERE id=? AND state='waiting' AND machine_id IS NULL AND lease_expires_at > ?",
+      ).run(claimId, now, lease, s.id, now);
+      if (changed.changes !== 1) {
+        return err(res, 404, 'session_unavailable', 'Компьютер с таким ID не в сети или уже занят');
+      }
+      const token = `g.${s.id}.${newToken()}`;
+      guestGrants.set(s.id, {
+        claimId, hash: sha256(token), attachBy: cfg.nowMs() + guestAttachWindowMs,
+        callerName, callerIp: clientIp, mode,
+      });
+      pendingClaimMeta.set(s.id, { claimId, callerIp: clientIp, mode });
+      return ok(res, 201, {
+        sessionId: s.id, claimId, token,
+        operator: guestOperator(claimId, callerName),
+        state: 'pending-consent', mode,
+      });
     }
     m = p.match(/^\/sessions\/([^/]+)\/claim$/);
     if (m && req.method === 'POST') {
@@ -1651,19 +1833,37 @@ export function createServer(opts = {}) {
       // операторов, ни порог известного sessionId
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (!['admin', 'operator'].includes(user.role)) return err(res, 403, 'forbidden', 'Недостаточно прав');
-      if (!cfg.limits.claim.take(`ip:${ip(req)}`) || !cfg.limits.claimId.take(`id:${m[1]}`)) {
+      const clientIp = ip(req);
+      const rawId = normalizeHostId(m[1]) || m[1];
+      if (!cfg.limits.claim.take(`ip:${clientIp}`) || !cfg.limits.claimId.take(`id:${rawId}`)) {
         return err(res, 429, 'rate_limited', 'Слишком много попыток подключения');
       }
       const generic = () => err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
       // ID оператора — либо sessionId, либо закреплённый hostId ПК (v8): живой
       // сеанс по host_id, свежий первым (superseded-хвосты не выбираем).
-      const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(m[1])
+      const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(rawId)
         ?? db.prepare("SELECT * FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC LIMIT 1")
-          .get(/^\d{9}$/.test(m[1]) ? m[1] : '\u0000');
-      if (!s || !(await verifyPasswordAsync(String(body?.password ?? ''), s.password_hash))) return generic();
+          .get(/^\d{9}$/.test(rawId) ? rawId : '\u0000');
+      const passwordRaw = typeof body?.password === 'string' ? body.password : '';
       // A guest session has exactly one approved viewer. Regular account
       // claims can still compete for an unclaimed session.
-      if (guestGrants.has(s.id)) return generic();
+      if (!s || guestGrants.has(s.id)) return generic();
+      // Операторский ID-only (ADR 0041): если пароль не передан и хост ждёт
+      // подключения с разрешённым ID-only, разрешаем claim с обязательным согласием.
+      // Присоединение к уже занятому сеансу (multi-operator) ВСЕГДА требует пароль!
+      let claimMode = 'password';
+      if (!passwordRaw) {
+        if (s.state !== 'waiting' || s.machine_id) return generic();
+        if ((s.allow_id_only ?? 1) !== 1) {
+          return err(res, 403, 'password_required', 'Владелец компьютера требует пароль для подключения');
+        }
+        if (isRejectCooledDown(clientIp, s.id) || (s.host_id && isRejectCooledDown(clientIp, s.host_id))) {
+          return err(res, 429, 'rate_limited', 'Запрос был отклонён, повторите позже');
+        }
+        claimMode = 'id-only';
+      } else if (!(await verifyPasswordAsync(passwordRaw, s.password_hash))) {
+        return generic();
+      }
       const op = { id: user.id, login: user.login, name: user.name };
       // multi-operator (v0.4.0): сеанс уже занят другим оператором → ПРИСОЕДИНЕНИЕ
       // с тем же доступом (ID+пароль = авторизация); новый claimId на оператора
@@ -1687,13 +1887,15 @@ export function createServer(opts = {}) {
         UPDATE sessions SET claim_id=?, operator_id=?, contact_id=?, state='pending-consent', started_at=?, lease_expires_at=?
         WHERE id=? AND state='waiting'`).run(claimId, user.id, contactId, now, lease, s.id);
       if (r.changes !== 1) return generic();
-      auditLog(db, user.id, 'session.claim', s.id, {});
+      pendingClaimMeta.set(s.id, { claimId, callerIp: clientIp, mode: claimMode });
+      auditLog(db, user.id, 'session.claim', s.id, claimMode === 'id-only' ? { mode: 'id-only' } : {});
       const rt = live.get(s.id);
-      if (rt?.hostWs) send(rt.hostWs, { type: 'claim', claimId, operator: { id: user.id, login: user.login, name: user.name } });
+      if (rt?.hostWs) send(rt.hostWs, { type: 'claim', claimId, operator: op, mode: claimMode });
       return ok(res, 201, {
         sessionId: s.id, claimId,
-        operator: { id: user.id, login: user.login, name: user.name },
+        operator: op,
         state: 'pending-consent',
+        mode: claimMode,
       });
     }
     // One-click (ADR 0024): сеанс уже авто-claim'нут хабом от имени оператора —
@@ -1703,7 +1905,10 @@ export function createServer(opts = {}) {
     if (m && req.method === 'GET') {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (!['admin', 'operator'].includes(user.role)) return err(res, 403, 'forbidden', 'Недостаточно прав');
-      const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(m[1]);
+      const rawId = normalizeHostId(m[1]) || m[1];
+      const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(rawId)
+        ?? db.prepare("SELECT * FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC LIMIT 1")
+          .get(/^\d{9}$/.test(rawId) ? rawId : '\u0000');
       const joinedRow = user
         ? db.prepare('SELECT claim_id FROM session_operators WHERE session_id = ? AND user_id = ?').get(s?.id ?? '', user.id)
         : null;
@@ -1745,6 +1950,7 @@ export function createServer(opts = {}) {
         // его разыгрывает WS-аутентификация (replay)
         const r = db.prepare("UPDATE sessions SET state='approved' WHERE id = ? AND state != 'approved'").run(s.id);
         if (r.changes === 1) {
+          pendingClaimMeta.delete(s.id);
           auditLog(db, null, 'session.approve', s.id, { host: true, claimId });
           webhooks.emit('session.started', {
             sessionId: s.id, operatorId: s.operator_id, machineId: s.machine_id, contactId: s.contact_id,
@@ -1756,7 +1962,8 @@ export function createServer(opts = {}) {
         return ok(res, 200, { ok: true });
       }
       auditLog(db, null, 'session.reject', s.id, { host: true, claimId });
-      endSession(s.id, 'denied');
+      if (s.machine_id) endSession(s.id, 'denied');
+      else rejectPendingClaim(s.id, 'denied');
       return ok(res, 200, { ok: true });
     }
     m = p.match(/^\/sessions\/([^/]+)\/end$/);
@@ -1791,6 +1998,12 @@ export function createServer(opts = {}) {
         }
         if (leftSocket && rt?.hostWs) send(rt.hostWs, { type: 'operator-left', claimId: joinedRow.claim_id ?? null });
         return ok(res, 200, { ok: true, left: true });
+      }
+      // Неаутентифицированный гость в pending-consent не может убить регистрацию хоста
+      // через /end (DoS-защита P1-1): его отмена возвращает хоста в waiting.
+      if (isGuest && !isHost && s.state === 'pending-consent' && !s.machine_id) {
+        rejectPendingClaim(s.id, 'operator-lost');
+        return ok(res, 200, { ok: true });
       }
       // reason idle — только хосту (таймаут бездействия v0.4.0); остальным 'ended'
       const reason = isHost && body?.reason === 'idle' ? 'idle' : 'ended';
@@ -2647,14 +2860,18 @@ export function createServer(opts = {}) {
         rt.opSockets.set(ws, { userId, claimId: msg.claimId, tokenHash: sha256(String(msg.token)), guest });
         if (guest && grant.attachBy !== null) {
           grant.attachBy = null;
-          auditLog(db, null, 'session.claim', s.id, { guest: true });
-          send(rt.hostWs, { type: 'claim', claimId: s.claim_id, operator: guestOperator(s.claim_id) });
+          auditLog(db, null, 'session.claim', s.id, { guest: true, ...(grant.mode ? { mode: grant.mode } : {}) });
+          send(rt.hostWs, {
+            type: 'claim', claimId: s.claim_id,
+            operator: guestOperator(s.claim_id, grant.callerName),
+            ...(grant.mode ? { mode: grant.mode } : {}),
+          });
         }
         // Мультиоператор: хост поднимает ПЕРСОНАЛЬНЫЙ pc на каждое присоединение
         // (offer адресуется по claimId). Сообщаем и при WS-(пере)подключении, не
         // только при claim-approve: reconnect оператора = новый attach.
         if (rt.hostWs) {
-          const op = guest ? guestOperator(msg.claimId) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(userId);
+          const op = guest ? guestOperator(msg.claimId, grant?.callerName) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(userId);
           if (op) send(rt.hostWs, { type: 'operator-joined', claimId: msg.claimId, operator: op });
         }
       }
@@ -2667,7 +2884,7 @@ export function createServer(opts = {}) {
       send(ws, { type: 'ready', sessionId: s.id, role, state: fresh.state, graceMs: cfg.graceMs });
       const pendingGuest = guestGrants.get(s.id);
       if (role === 'host' && fresh.state === 'pending-consent' && s.claim_id && (!pendingGuest || pendingGuest.attachBy === null)) {
-        const op = pendingGuest ? guestOperator(s.claim_id) : db.prepare('SELECT id, name FROM users WHERE id = ?').get(s.operator_id);
+        const op = pendingGuest ? guestOperator(s.claim_id, pendingGuest.callerName) : db.prepare('SELECT id, name FROM users WHERE id = ?').get(s.operator_id);
         // ADR 0037 (Р5): машине — причина подключения для сообщения человеку за
         // компьютером. Берётся из записи machine.claim (пишется всегда, ADR 0034).
         let reason;
@@ -2675,7 +2892,12 @@ export function createServer(opts = {}) {
           const row = db.prepare("SELECT detail FROM audit WHERE action = 'machine.claim' AND target_id = ? ORDER BY id DESC LIMIT 1").get(s.id);
           try { reason = typeof JSON.parse(row?.detail ?? '{}').reason === 'string' ? JSON.parse(row.detail).reason.slice(0, 200) : undefined; } catch { reason = undefined; }
         }
-        send(ws, { type: 'claim', claimId: s.claim_id, operator: op, ...(reason ? { reason } : {}) });
+        const pendingMeta = pendingClaimMeta.get(s.id);
+        send(ws, {
+          type: 'claim', claimId: s.claim_id, operator: op,
+          ...(reason ? { reason } : {}),
+          ...(pendingGuest?.mode ? { mode: pendingGuest.mode } : pendingMeta?.mode ? { mode: pendingMeta.mode } : {}),
+        });
       }
       if (role === 'host' && fresh.state === 'approved') {
         // replay после переподключения: ворота ввода открывает только реальный approved
@@ -2691,7 +2913,7 @@ export function createServer(opts = {}) {
         // (offer адресуется). Без этого оператор, зацепившийся в окно обрыва,
         // оставался бы без видео навсегда.
         for (const ent of rt.opSockets.values()) {
-          const op = ent.guest ? guestOperator(ent.claimId) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(ent.userId);
+          const op = ent.guest ? guestOperator(ent.claimId, pendingGuest?.callerName) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(ent.userId);
           if (op) send(ws, { type: 'operator-joined', claimId: ent.claimId, operator: op });
         }
       }

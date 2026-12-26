@@ -1,95 +1,168 @@
-// Представление «Помощь» (клиент): регистрация сеанса, согласие, завершение.
+// Левая колонка «Этот компьютер» (ADR 0041): авто-готовность при запуске,
+// 9-значный ID (123 456 789), ротация и скрытие пароля, политика входящего
+// доступа, баннер прав ОС (macOS/Wayland) и неразрушающий отказ на согласии.
 
 import { $, enot, text, show, hide, setBusy, errorText } from '../dom.js';
 import { state } from '../state.js';
 import { t } from '../../lib/i18n.mjs';
+import { formatHostId } from '../../lib/connect-input.mjs';
 import { cleanupSession } from '../session-media.js';
+
+let passVisible = true;
+let permanentHostId = '';
+
+function updateStatusBadge(section) {
+  const badge = $('host-status-badge');
+  badge.className = 'status-pill';
+  if (section === 'waiting') {
+    badge.classList.add('status-pill--ready');
+    text(badge, t('client.acceptOn'));
+  } else if (section === 'consent') {
+    badge.classList.add('status-pill--consent');
+    text(badge, t('client.consentTitle'));
+  } else if (section === 'connected') {
+    badge.classList.add('status-pill--ready');
+    text(badge, t('client.connectedTitle'));
+  } else if (section === 'registering') {
+    text(badge, t('client.registering'));
+  } else {
+    text(badge, t('client.acceptOff'));
+  }
+}
+
+function renderPasswordValue() {
+  const pwd = state.session?.password ?? '';
+  if (!pwd) { text($('client-password'), '—'); return; }
+  text($('client-password'), passVisible ? pwd : '••••••••');
+  const tip = t(passVisible ? 'client.hidePass' : 'client.showPass');
+  $('btn-toggle-pass').setAttribute('title', tip);
+  $('btn-toggle-pass').setAttribute('aria-label', tip);
+}
 
 export function clientShow(section) {
   for (const id of ['client-idle', 'client-registering', 'client-waiting', 'client-consent', 'client-connected', 'client-ended', 'client-error']) {
     hide($(id));
   }
   show($('client-' + section));
-  // Компактный экран: шаги 1–3 подсвечиваются по состоянию (CSS по data-state)
   $('view-client').dataset.state = section;
-  // Запрос оператора: фокус — на заголовок запроса (проход доступности 23.10), чтобы
-  // следующий Tab вёл к кнопкам, а диктор читал запрос. Не на «Разрешить»: случайный
-  // Enter не должен выдавать доступ к компьютеру.
+  // При активном входящем сеансе показываем #client-connected на всю ширину окна
+  (section === 'connected' ? hide : show)($('desktop-grid'));
+  updateStatusBadge(section);
+  $('toggle-accept').checked = section === 'waiting' || section === 'registering' || section === 'consent' || section === 'connected' || (section === 'error' && Boolean(state.session));
   if (section === 'consent') $('client-consent')?.querySelector('h2')?.focus();
-  // До нажатия ID и пароль — прочерки: старый пароль после отмены уже недействителен
   if (section === 'idle') {
-    text($('client-id'), '—');
+    text($('client-id'), permanentHostId ? formatHostId(permanentHostId) : '—');
     text($('client-password'), '—');
     text($('copy-status'), '');
     text($('join-status'), '');
   }
 }
 
-$('btn-start').addEventListener('click', startHelp);
-$('btn-retry').addEventListener('click', startHelp);
+// ---- Проверка прав ОС прямо на главном экране (macOS TCC + Wayland) ----
 
-// Возвращает {sessionId, password} при успехе, null при отказе/ошибке
-// (статус уже показан). Один-клик (R04) переиспользует тот же путь.
+export async function refreshPermissionsBanner() {
+  const banner = $('perm-banner');
+  const perms = await enot.permissions().catch(() => null);
+  if (!perms) { hide(banner); return; }
+  hide($('btn-perm-screen'));
+  hide($('btn-perm-accessibility'));
+  if (perms.platform === 'darwin') {
+    const missingScreen = perms.screenCapture !== 'granted';
+    const missingAcc = perms.accessibility === false;
+    if (missingScreen || missingAcc) {
+      const notes = [];
+      if (missingScreen) { notes.push(t('client.permBannerScreen')); show($('btn-perm-screen')); }
+      if (missingAcc) { notes.push(t('client.permBannerInput')); show($('btn-perm-accessibility')); }
+      text($('perm-banner-text'), notes.join(' '));
+      show(banner);
+      return;
+    }
+  } else if (perms.wayland) {
+    text($('perm-banner-text'), perms.controlNote || t('client.waylandInputNote'));
+    show(banner);
+    return;
+  }
+  hide(banner);
+}
+
+$('btn-perm-screen').addEventListener('click', () => { enot.openSystemSettings?.('screen').catch(() => {}); });
+$('btn-perm-accessibility').addEventListener('click', () => { enot.openSystemSettings?.('accessibility').catch(() => {}); });
+$('btn-perm-refresh').addEventListener('click', () => { void refreshPermissionsBanner(); });
+
+// ---- Старт / пауза входящего хоста ----
+
+$('btn-start').addEventListener('click', () => { void startHelp(); });
+$('btn-retry').addEventListener('click', () => { void startHelp(); });
+
+$('toggle-accept').addEventListener('change', async (e) => {
+  if (e.target.checked) {
+    await startHelp();
+  } else {
+    if (state.session) {
+      await enot.request('session.end', { sessionId: state.session.sessionId, asHost: true }).catch(() => {});
+      cleanupSession();
+    }
+    text($('host-notice'), '');
+    clientShow('idle');
+  }
+});
+
 // Флаг «create в полёте»: гвард по state.session бессилен против двух
-// параллельных вызовов (join-ссылка + TEST_AUTO_SESSION уходят в один тик,
-// оба видят state.session=null и создают два сеанса — ревью v0.4.6)
+// параллельных вызовов (join-ссылка + автостарт уходят в один тик — ревью v0.4.6)
 let joinInFlight = false;
-async function startHelp() {
-  if (state.session || joinInFlight) return null; // двойное начало не создаёт второй сеанс
+let startHelpPromise = null;
+export async function startHelp() {
+  if (state.session || joinInFlight) return null;
   joinInFlight = true;
+  text($('host-notice'), '');
   setBusy($('btn-start'), true, t('client.startBusy'));
   clientShow('registering');
-  try {
-    const res = await enot.request('session.create', {});
-    if (res.status !== 201) throw new Error(res.body?.error?.message ?? t('client.serverAnswered', { status: res.status }));
-    state.session = { sessionId: res.body.sessionId, password: res.body.password };
-    // ID ПК (hostId) закреплён за машиной и не меняется между сеансами —
-    // оператор подключается по нему; sessionId внутренний, в интерфейс не идёт.
-    state.session.hostId = res.body.hostId ?? res.body.sessionId;
-    text($('client-id'), state.session.hostId);
-    text($('client-password'), res.body.password);
-    await enot.openSignal({ role: 'host', sessionId: res.body.sessionId });
-    // Ссылка для помощника есть, только пока сервер разрешает помощь по ссылке
-    // (security.guestHelp): шаг 2 говорит правду — со ссылкой или только с ID и паролем
-    setStep2Text(res.body.guestHelp !== true);
-    (res.body.guestHelp === true ? show : hide)($('btn-copy-guest'));
-    clientShow('waiting');
-    return state.session;
-  } catch (e) {
-    state.session = null;
-    text($('client-error-text'), errorText(e));
-    clientShow('error');
-    return null;
-  } finally {
-    joinInFlight = false;
-    setBusy($('btn-start'), false);
-  }
+  const run = (async () => {
+    try {
+      const res = await enot.request('session.create', {});
+      if (res.status !== 201) throw new Error(res.body?.error?.message ?? t('client.serverAnswered', { status: res.status }));
+      state.session = {
+        sessionId: res.body.sessionId,
+        password: res.body.password,
+        hostId: res.body.hostId ?? res.body.sessionId,
+        guestHelp: res.body.guestHelp === true,
+      };
+      permanentHostId = state.session.hostId;
+      text($('client-id'), formatHostId(state.session.hostId));
+      renderPasswordValue();
+      await enot.openSignal({ role: 'host', sessionId: res.body.sessionId });
+      (res.body.guestHelp === true ? show : hide)($('btn-copy-guest'));
+      clientShow('waiting');
+      return state.session;
+    } catch (e) {
+      state.session = null;
+      text($('client-error-text'), errorText(e));
+      clientShow('error');
+      return null;
+    } finally {
+      joinInFlight = false;
+      startHelpPromise = null;
+      setBusy($('btn-start'), false);
+    }
+  })();
+  startHelpPromise = run;
+  return run;
 }
 
-// Подменяем сами ключи data-i18n (а не только текст): applyI18n при смене языка
-// перечитывает атрибуты и не вернул бы прежнюю формулировку.
-function setStep2Text(accountOnly) {
-  for (const [id, key] of [
-    ['client-step2-title', accountOnly ? 'client.step2TitleAccount' : 'client.step2Title'],
-    ['client-step2-sub', accountOnly ? 'client.step2SubAccount' : 'client.step2Sub'],
-  ]) {
-    $(id).setAttribute('data-i18n', key);
-    text($(id), t(key));
-  }
-}
-
-// One-click (R04): ссылка enotdesk://join — main уже подставил сервер из ссылки,
-// здесь автостарт сеанса и репорт {sessionId,password} на hub по одноразовому
-// токену (сеть — в main через enot.joinReport: CSP рендерера не пускает fetch
-// на hub). Сбой репорта не роняет сеанс — честный статус рядом с ID/паролем.
+// One-click (R04): ссылка enotdesk://join — если параллельно идёт автостарт или
+// сервер сменился (main уже погасил прежний сеанс), честно пересоздаём сеанс.
 enot.onJoinStart(({ server, token }) => {
   void handleJoinStart(server, token);
 });
 
 async function handleJoinStart(server, token) {
-  const session = await startHelp();
-  if (!session) return; // сеанс уже идёт или старт не удался — статус уже показан
-  if (!server || !token) return; // автостарт тестовой сборки: репорта на hub нет
+  if (startHelpPromise) await startHelpPromise;
+  if (server && state.session) {
+    cleanupSession();
+  }
+  const session = state.session ?? await startHelp();
+  if (!session) return;
+  if (!server || !token) return;
   const status = $('join-status');
   try {
     const r = await enot.joinReport(server, token, { sessionId: session.sessionId, password: session.password });
@@ -103,6 +176,7 @@ async function handleJoinStart(server, token) {
 $('btn-cancel-wait').addEventListener('click', async () => {
   await enot.request('session.end', { sessionId: state.session?.sessionId, asHost: true }).catch(() => {});
   cleanupSession();
+  text($('host-notice'), '');
   clientShow('idle');
 });
 
@@ -114,7 +188,41 @@ async function copyText(btn, value, okMsg) {
 }
 $('btn-copy-id').addEventListener('click', (e) => copyText(e.currentTarget, state.session?.hostId ?? state.session?.sessionId ?? '', t('client.idCopied')));
 $('btn-copy-password').addEventListener('click', (e) => copyText(e.currentTarget, state.session?.password ?? '', t('client.passCopied')));
-$('btn-copy-both').addEventListener('click', (e) => copyText(e.currentTarget, `ID: ${state.session?.hostId ?? state.session?.sessionId}\n${t('client.passLabel')}: ${state.session?.password}`, t('client.bothCopied')));
+$('btn-copy-both').addEventListener('click', (e) => copyText(e.currentTarget, `ID: ${formatHostId(state.session?.hostId ?? state.session?.sessionId)}\n${t('client.passLabel')}: ${state.session?.password}`, t('client.bothCopied')));
+
+$('btn-toggle-pass').addEventListener('click', () => {
+  passVisible = !passVisible;
+  renderPasswordValue();
+});
+
+$('btn-rotate-pass').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  setBusy(btn, true);
+  try {
+    const res = await enot.updateSessionPolicy?.({ rotatePassword: true });
+    if (res?.ok && res.password && state.session) {
+      state.session.password = res.password;
+      renderPasswordValue();
+      text($('copy-status'), t('client.passRotated'));
+    }
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+$('host-policy').addEventListener('change', async (e) => {
+  const allowIdOnly = e.target.value !== 'password-only';
+  const prevValue = allowIdOnly ? 'password-only' : 'id-and-link';
+  const res = await enot.updateSessionPolicy?.({ allowIdOnly }).catch(() => null);
+  if (res?.ok) {
+    text($('host-notice'), t('client.policySaved'));
+  } else {
+    // Откатываем выбор, если сервер не принял смену политики (ревью P2-5)
+    $('host-policy').value = prevValue;
+    text($('host-notice'), res?.message || t('common.serverError'));
+  }
+});
+
 $('btn-copy-guest').addEventListener('click', async (e) => {
   const button = e.currentTarget;
   const sessionId = state.session?.sessionId;
@@ -138,10 +246,16 @@ $('btn-deny').addEventListener('click', () => decide(false));
 async function decide(allow) {
   const { sessionId, claimId } = state.pendingClaim ?? {};
   setBusy($('btn-allow'), true);
+  setBusy($('btn-deny'), true);
   try {
     const res = await enot.request('session.decision', { sessionId, claimId, allow });
     if (res.status !== 200) throw new Error(res.body?.error?.message ?? t('client.decideFail'));
-    if (!allow) { cleanupSession(); clientShow('idle'); }
+    if (!allow) {
+      // Неразрушающий отказ (ADR 0041): хост остаётся онлайн в waiting с тем же 9-значным ID!
+      state.pendingClaim = null;
+      text($('host-notice'), t('client.claimRejectedNote'));
+      clientShow('waiting');
+    }
     // при allow ждём approved из сигналинга
   } catch (e) {
     text($('ended-reason'), errorText(e));
@@ -149,6 +263,7 @@ async function decide(allow) {
     clientShow('ended');
   } finally {
     setBusy($('btn-allow'), false);
+    setBusy($('btn-deny'), false);
   }
 }
 
@@ -160,4 +275,23 @@ async function endByHost() {
   text($('ended-reason'), t('client.endedByYou'));
   clientShow('ended');
 }
-$('btn-again').addEventListener('click', () => { cleanupSession(); clientShow('idle'); });
+$('btn-again').addEventListener('click', () => {
+  cleanupSession();
+  void startHelp();
+});
+
+export function initClientView(initialSettings) {
+  if (initialSettings?.hostId) {
+    permanentHostId = initialSettings.hostId;
+    text($('client-id'), formatHostId(permanentHostId));
+  }
+  $('host-policy').value = initialSettings?.allowIdOnly === false ? 'password-only' : 'id-and-link';
+  void refreshPermissionsBanner();
+}
+
+export function refreshClientTexts() {
+  const current = $('view-client')?.dataset.state || 'idle';
+  updateStatusBadge(current);
+  renderPasswordValue();
+  void refreshPermissionsBanner();
+}

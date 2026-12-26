@@ -32,9 +32,9 @@ test('окно оператора: краш отрисовщика ведёт к
   assert.match(handler, /if \(details\.reason === 'cleaned' \|\| operatorWin !== thisWin\) return;/, 'штатная выгрузка и закрывающееся окно — не краш');
   assert.match(handler, /offerReloadAfterCrash\(thisWin, 'crash\.operator\.message', 'crash\.operator\.detail',/);
   assert.match(handler, /thisWin\.loadURL\(operatorUrl\)\.catch\(/);
-  // перезагрузить можно только то, что окно действительно показывало
-  assert.equal((main.match(/operatorUrl = target;\n\s+operatorWin\.loadURL\(target\)/g) ?? []).length, 1, 'адрес запоминается при создании окна');
-  assert.match(main, /if \(inviteToken \|\| guestInvite\) \{ operatorUrl = target; operatorWin\.loadURL\(target\)/);
+  // перезагрузить можно только то, что окно действительно показывало (без одноразового #console-win)
+  assert.equal((main.match(/operatorUrl = stableUrl;\n\s+operatorWin\.loadURL\(target\)/g) ?? []).length, 1, 'адрес запоминается при создании окна');
+  assert.match(main, /if \(nextTarget\) \{\n\s+operatorUrl = stableUrl;\n\s+operatorWin\.loadURL\(nextTarget\)/);
   assert.match(main, /if \(operatorWin === thisWin\) \{ operatorWin = null; operatorOrigin = null; operatorUrl = null; \}/, 'закрытое окно не оставляет адреса для перезагрузки');
 });
 

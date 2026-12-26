@@ -72,6 +72,8 @@ test('статика страницы оператора: модули и сло
   // B6 этап 1: модуль записей и CSV-хелпер — в allowlist статики
   assert.equal((await fetch(`${base}/web/records.js`)).status, 200, 'web/records.js отдаётся');
   assert.equal((await fetch(`${base}/client/lib/csv.mjs`)).status, 200, 'client/lib/csv.mjs отдаётся');
+  assert.equal((await fetch(`${base}/client/lib/connect-input.mjs`)).status, 200, 'client/lib/connect-input.mjs отдаётся');
+  assert.equal((await fetch(`${base}/client/lib/operator-window.mjs`)).status, 200, 'client/lib/operator-window.mjs отдаётся');
   assert.match(mod.headers.get('content-type') ?? '', /text\/javascript/);
   assert.match(await mod.text(), /wireBrowserInput/);
   assert.equal((await fetch(`${base}/web/input-source.mjs`)).status, 200);

@@ -74,6 +74,7 @@ export function cleanupSession() {
   stopMedia();
   enot.chatWidgetEnd?.(); // чат-виджет сессионный — закрываем вместе с сеансом
   removeCaptureCard(); // карточка ретрая не переживает сеанс (ревью GLM-5.3 v0.3.0)
+  removeSourcePicker();
   enot.closeSignal().catch(() => {});
   streamPaused = false;
   text($('btn-pause-stream'), t('client.hideScreen'));
@@ -111,7 +112,7 @@ export function removeCaptureCard() {
   captureCard?.remove();
   captureCard = null;
 }
-function captureFailureUi() {
+function captureFailureUi(opts = {}) {
   removeCaptureCard();
   const card = document.createElement('div');
   card.className = 'card capture-card';
@@ -127,63 +128,105 @@ function captureFailureUi() {
       await startHostRtc();
     } catch { /* ошибка уже показана в статусах сеанса */ }
   });
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.append(btn);
+  // macOS: прямая кнопка в Системные настройки Записи экрана + резервный системный picker
+  if (opts.platform === 'darwin' && typeof enot.openSystemSettings === 'function') {
+    const macBtn = document.createElement('button');
+    macBtn.className = 'btn';
+    macBtn.textContent = t('client.openScreenSettings');
+    macBtn.addEventListener('click', () => { enot.openSystemSettings('screen').catch(() => {}); });
+    row.append(macBtn);
+  }
+  if (opts.platform === 'darwin' && opts.canUseSystemPicker) {
+    const pickBtn = document.createElement('button');
+    pickBtn.className = 'btn';
+    pickBtn.textContent = t('client.useSystemPicker');
+    pickBtn.addEventListener('click', async () => {
+      if (!state.session || state.localStream) { removeCaptureCard(); return; }
+      pickBtn.disabled = true;
+      try {
+        removeCaptureCard();
+        await startHostRtc({ useSystemPicker: true });
+      } catch { /* ошибка уже показана */ }
+    });
+    row.append(pickBtn);
+  }
   // Сеанс жив (согласие дано), поэтому «Повторить» экрана ошибки здесь не к месту
   // (CSS прячет его при карточке) — выход из сеанса даёт своя кнопка
   const stop = document.createElement('button');
   stop.className = 'btn danger-ghost';
   stop.textContent = t('client.endSession');
   stop.addEventListener('click', () => { removeCaptureCard(); $('btn-stop').click(); });
-  const row = document.createElement('div');
-  row.className = 'row';
-  row.append(btn, stop);
+  row.append(stop);
   card.appendChild(row);
-  $('client-error').after(card); // правая колонка компактного окна, под текстом причины
+  $('client-error').after(card);
   captureCard = card;
   clientShow('error');
 }
 
 // Отказ ОС в захвате: честный текст про разрешение «Запись экрана» + версия и
 // техническая деталь (без префикса IPC-обёртки Electron)
-async function showCaptureDenied(err) {
-  const perms = await enot.permissions();
+async function showCaptureDenied(err, sel = null) {
+  const perms = await enot.permissions().catch(() => ({}));
+  const platform = sel?.platform ?? perms.platform ?? '';
   const v = await clientVersion();
-  const detail = err && err.name ? ` (${err.name}: ${errorText(err)})` : '';
-  text($('client-error-text'), (perms.platform === 'darwin' ? t('client.permMac') : t('client.permOther')) + ` [${t('client.captureVersionTag', { v })}]` + detail);
+  const detail = err && err.name
+    ? ` (${err.name}: ${errorText(err)})`
+    : (sel?.screenCapture ? ` (${sel.screenCapture})` : '');
+  text($('client-error-text'), (platform === 'darwin' ? t('client.permMac') : t('client.permOther')) + ` [${t('client.captureVersionTag', { v })}]` + detail);
   clientShow('error');
-  return { stream: null, reason: 'os' };
+  return {
+    stream: null,
+    reason: 'os',
+    platform,
+    canUseSystemPicker: Boolean(sel?.canUseSystemPicker || platform === 'darwin'),
+  };
+}
+
+function captureErrorText(sel) {
+  switch (sel?.code) {
+    case 'no-displays': return t('client.noDisplays');
+    case 'no-capture-sources': return t('client.noCaptureSources');
+    case 'source-unavailable': return t('client.sourceUnavailable');
+    default: return sel?.error ?? t('client.sourceUnavailable');
+  }
 }
 
 // Захват основного экрана без вопросов: согласие клиента уже дано — трансляция
 // стартует сразу. reason: 'sel' — нет дисплеев/источника (честный текст уже
 // показан), 'os' — ОС/Chromium отказал в самом захвате (perm-текст + версия).
-async function acquirePrimaryStream() {
+async function acquirePrimaryStream(opts = {}) {
   let sel;
   // Wayland (GNOME): список экранов открывает системное окно «поделиться экраном»
   // и ждёт выбора человека — подсказываем ему и честно говорим оператору, что
-  // изображения пока нет (стенд 22.10: клиент писал «оператор видит ваш экран»,
-  // оператор бесконечно ждал без объяснения)
+  // изображения пока нет (стенд 22.10). При ретрае из #client-error обновляем
+  // и видимый текст ошибки, чтобы подсказка не оставалась скрытой (ADR 0041).
   const perms = await enot.permissions().catch(() => ({}));
   if (typeof perms.wayland === 'boolean') cachedWayland = perms.wayland;
   if (perms.wayland) {
     portalPending = true;
     text($('client-live-note'), t('client.waylandPick'));
+    if (!$('client-error')?.classList.contains('hidden')) {
+      text($('client-error-text'), t('client.waylandPick'));
+    }
     enot.captureStatus('connecting', 'wayland-portal').catch(() => {});
   }
-  // macOS без «Записи экрана» отказывает уже на списке экранов (desktopCapturer
-  // бросает «Failed to get sources») — это тот же отказ ОС, а не сбой сеанса
-  try { sel = await enot.selectPrimaryScreen(); } catch (err) { captureFailedStatus(); return showCaptureDenied(err); }
-  if (!sel.ok) {
+  try { sel = await enot.selectPrimaryScreen(opts); } catch (err) { captureFailedStatus(); return showCaptureDenied(err); }
+  if (!sel?.ok) {
     captureFailedStatus();
-    text($('client-error-text'), sel.error ?? t('client.sourceUnavailable'));
+    if (sel?.code === 'screen-permission-denied') return showCaptureDenied(null, sel);
+    text($('client-error-text'), captureErrorText(sel));
     clientShow('error');
-    return { stream: null, reason: 'sel' };
+    return { stream: null, reason: 'sel', platform: sel?.platform ?? perms.platform ?? '', canUseSystemPicker: Boolean(sel?.canUseSystemPicker) };
   }
   if (sel.id) activeSourceId = sel.id;
   try {
     return { stream: await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }), reason: null };
   } catch (err) {
     captureFailedStatus();
-    return showCaptureDenied(err);
+    return showCaptureDenied(err, sel);
   }
 }
 
@@ -225,16 +268,16 @@ export function invalidateHostRtc() {
   hostRtcStarting = false; // новый старт разрешён немедленно; старый выйдет по эпохе
 }
 
-export async function startHostRtc() {
+export async function startHostRtc(opts = {}) {
   if (hostRtcStarting) return;
   hostRtcStarting = true;
   const epoch = hostRtcEpoch;
   try {
-    const got = await acquirePrimaryStream();
+    const got = await acquirePrimaryStream(opts);
     if (epoch !== hostRtcEpoch) { got.stream?.getTracks().forEach((track) => track.stop()); return; }
     if (!got.stream) {
       // perm-текст для 'os' уже показан в acquirePrimaryStream; для 'sel' — свой текст
-      captureFailureUi();
+      captureFailureUi(got);
       return;
     }
     const stream = got.stream;
@@ -434,6 +477,11 @@ function makePcOperator(claimId, iceServers, iceTransportPolicy = 'all') {
 }
 
 export function dropOperator(claimId) {
+  // Сначала снимаем отложенные очереди (ревью P0-1): иначе отклонённый/ушедший
+  // до захвата оператор оставался в pendingAttaches и перехватывал ввод у следующего
+  pendingAttaches.delete(claimId);
+  const timer = reattachTimers.get(claimId);
+  if (timer) { clearTimeout(timer); reattachTimers.delete(claimId); }
   const op = state.operators.get(claimId);
   if (!op) return;
   enot.inputDrop(claimId).catch(() => {}); // арбитраж (W-C4): ввод ушедшего освобождается
@@ -443,6 +491,12 @@ export function dropOperator(claimId) {
   updateSeenStatus();
   resetFileReceivers(claimId); // недокачанный файл этого оператора — вместе с каналом
   if (!state.operators.size) stopAdaptive(); // подписчиков нет — захват не крутится вхолостую (аналог has_subscribes у RustDesk)
+}
+
+export function clearPendingOperators() {
+  for (const timer of reattachTimers.values()) clearTimeout(timer);
+  reattachTimers.clear();
+  pendingAttaches.clear();
 }
 
 // Живые операторы с видео (для cap'а W-C5): деградированные (noVideo) слот не занимают.
@@ -479,9 +533,16 @@ function stopAllOperators() {
   pendingAttaches.clear();
 }
 
+let activeSourcePicker = null;
+function removeSourcePicker() {
+  activeSourcePicker?.remove();
+  activeSourcePicker = null;
+}
+
 // Выбор источника: экраны отдельно, окна — по одному; onChoose решает, стартовать
 // трансляцию или заменить трек на ходу (replaceTrack, без ренегоциации).
 async function showSourcePicker(onChoose) {
+  removeSourcePicker();
   const srcs = await enot.sources();
   if (!srcs.items?.length) throw new Error(t('client.noSources'));
   // Wayland: человек уже выбрал экран или окно в окне GNOME — второй список
@@ -496,6 +557,7 @@ async function showSourcePicker(onChoose) {
   list.className = 'list';
   for (const s of srcs.items) {
     const item = document.createElement('button');
+    item.type = 'button';
     item.className = 'btn wide';
     item.textContent = s.name || t('common.untitled');
     item.addEventListener('click', async () => {
@@ -505,8 +567,15 @@ async function showSourcePicker(onChoose) {
     });
     list.appendChild(item);
   }
-  pick.appendChild(list);
-  $('view-client').appendChild(pick);
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'btn ghost-btn';
+  cancelBtn.textContent = t('common.cancel');
+  cancelBtn.addEventListener('click', () => removeSourcePicker());
+  pick.append(list, cancelBtn);
+  activeSourcePicker = pick;
+  // Вставляем в видимый #client-connected (в активном сеансе #desktop-grid скрыт, ревью P1-4)
+  ($('client-connected')?.classList.contains('hidden') ? $('view-client') : $('client-connected')).appendChild(pick);
 }
 
 async function acquireStream(id, pickEl) {
@@ -514,18 +583,21 @@ async function acquireStream(id, pickEl) {
   // в фатальный error-экран — сеанс и старый поток продолжаются (ревью GLM-5.3 v0.3.0)
   const sel = await enot.selectSource(id);
   if (!sel.ok) {
-    text($('client-live-note'), sel.error ?? t('client.sourceUnavailable'));
+    text($('client-live-note'), captureErrorText(sel));
     pickEl.remove();
+    if (activeSourcePicker === pickEl) activeSourcePicker = null;
     return null;
   }
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
     pickEl.remove();
+    if (activeSourcePicker === pickEl) activeSourcePicker = null;
     return stream;
   } catch {
     const perms = await enot.permissions();
     text($('client-live-note'), perms.platform === 'darwin' ? t('client.permMac') : t('client.permOther'));
     pickEl.remove();
+    if (activeSourcePicker === pickEl) activeSourcePicker = null;
     return null;
   }
 }

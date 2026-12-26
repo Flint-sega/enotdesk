@@ -6,10 +6,12 @@ import { readFileSync } from 'node:fs';
 
 const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
 
-test('клиент помощи: кнопки «Помощь» и «Оператор» с именем и тогда, когда подпись скрыта (узкое окно)', () => {
+test('клиент помощи: элементы шапки и вкладок быстрого доступа имеют доступные имена (ADR 0041)', () => {
   const html = read('client/renderer/index.html');
-  assert.match(html, /<button id="tab-client"[^>]*data-i18n-aria-label="app\.tabHelp"/);
-  assert.match(html, /<button id="tab-operator"[^>]*data-i18n-aria-label="app\.tabOperator"/);
+  assert.match(html, /<nav class="topbar-actions"[^>]*data-i18n-aria-label="app\.aria\.account"/);
+  assert.match(html, /<button id="btn-settings"[^>]*data-i18n-aria-label="app\.aria\.settings"/);
+  assert.match(html, /<section id="view-client"[^>]*data-i18n-aria-label="app\.aria\.getHelp"/);
+  assert.match(html, /<section id="view-connect"[^>]*data-i18n-aria-label="app\.aria\.operatorMode"/);
 });
 
 test('клиент помощи: будущие шаги не приглушают текст прозрачностью (контраст ≥4.5)', () => {

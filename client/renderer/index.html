@@ -18,25 +18,21 @@
     <div class="brand">
       <img class="brand-icon" src="../../assets/mascot-mini.webp" alt="">
       <span class="brand-name">Enot<span class="grad">Desk</span></span>
-      <span class="brand-sub" data-i18n="app.subtitle">Удалённая поддержка</span>
+      <span id="server-chip" class="server-chip server-chip--checking" role="status" data-i18n="server.checking">Проверяем сервер…</span>
     </div>
-    <nav class="role-switch" data-i18n-aria-label="app.aria.workMode" aria-label="Режим работы">
-      <button id="tab-client" class="tab active" aria-pressed="true" data-i18n-aria-label="app.tabHelp" aria-label="Помощь">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-          <circle cx="12" cy="12" r="9"/>
-          <path d="M9.7 9.3a2.5 2.5 0 1 1 3.4 2.3c-.9.4-1.1 1-1.1 1.8v.2"/>
-          <path d="M12 16.6h.01"/>
-        </svg>
-        <span data-i18n="app.tabHelp">Помощь</span>
-      </button>
-      <button id="tab-operator" class="tab" aria-pressed="false" data-i18n-aria-label="app.tabOperator" aria-label="Я помогаю">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-          <circle cx="12" cy="7.8" r="3.6"/>
-          <path d="M5.2 19.6a6.8 6.8 0 0 1 13.6 0"/>
-        </svg>
-        <span data-i18n="app.tabOperator">Я помогаю</span>
-      </button>
-      <button id="btn-settings" class="icon-btn" data-i18n-aria-label="app.aria.settings" data-i18n-title="app.aria.settings" aria-label="Настройки" title="Настройки">
+    <nav class="topbar-actions" data-i18n-aria-label="app.aria.account" aria-label="Аккаунт и настройки">
+      <button id="btn-account-login" class="btn btn-sm" type="button" data-i18n="auth.signIn">Войти</button>
+      <div id="account-pill" class="account-pill hidden">
+        <span id="account-name" class="account-name"></span>
+        <span id="account-role" class="account-role"></span>
+        <button id="btn-open-console" class="btn btn-sm" type="button" data-i18n="auth.console">Консоль</button>
+        <button id="btn-account-logout" class="btn btn-sm ghost-btn" type="button" data-i18n="auth.signOut">Выйти</button>
+      </div>
+      <select id="topbar-lang" class="lang-pill" data-i18n-aria-label="app.aria.lang" aria-label="Язык интерфейса">
+        <option value="ru">RU</option>
+        <option value="en">EN</option>
+      </select>
+      <button id="btn-settings" class="icon-btn" type="button" data-i18n-aria-label="app.aria.settings" data-i18n-title="app.aria.settings" aria-label="Настройки" title="Настройки">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <circle cx="12" cy="12" r="3"/>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -47,171 +43,271 @@
 
   <main id="main">
     <p id="update-banner" class="update-banner hidden" role="status"></p>
-    <!-- ======================= КЛИЕНТ ======================= -->
-    <section id="view-client" class="view" data-state="idle" data-i18n-aria-label="app.aria.getHelp" aria-label="Получить помощь">
-      <!-- Компактный путь клиента (вариант C): слева арт и «что это», справа три шага.
-           Действия живут внутри шагов; какой шаг текущий — решает data-state (clientShow). -->
-      <div class="help">
-        <aside class="help-side">
-          <img class="help-art" src="../../assets/mascot-app.webp" alt="Енот-специалист EnotDesk" data-i18n-alt="app.alt.mascotHero">
-          <p class="help-what" data-i18n="client.what">Специалист подключится к вашему экрану и поможет разобраться. Только с вашего согласия; закрыли окно — доступ закончился.</p>
-          <span id="server-chip" class="server-chip server-chip--checking" role="status" data-i18n="server.checking">Проверяем сервер…</span>
-        </aside>
 
-        <div class="help-main">
-          <div id="client-flow" class="card flow">
-            <h1 id="client-title" class="flow-title" data-i18n="client.flowTitle">Как получить помощь</h1>
-            <ol class="steps">
-              <li class="step step-1">
-                <span class="step-n" aria-hidden="true">1</span>
-                <div class="step-body">
-                  <b data-i18n="client.step1Title">Нажмите «Получить помощь»</b>
-                  <span class="step-sub" data-i18n="client.step1Sub">Программа выдаст временные ID и пароль</span>
-                  <div id="client-idle" class="step-act">
-                    <button id="btn-start" class="cta cta-get" data-i18n="client.start">Получить помощь</button>
-                  </div>
-                  <div id="client-registering" class="step-act wait-line hidden" role="status">
-                    <span class="spinner spinner-sm" aria-hidden="true"></span>
-                    <span data-i18n="client.registering">Соединяемся с сервером…</span>
-                  </div>
-                </div>
-              </li>
-              <li class="step step-2">
-                <span class="step-n" aria-hidden="true">2</span>
-                <div class="step-body">
-                  <b id="client-step2-title" data-i18n="client.step2Title">Передайте ссылку или ID и пароль тому, кто поможет</b>
-                  <span id="client-step2-sub" class="step-sub" data-i18n="client.step2Sub">Ссылка — для помощи без аккаунта, ID и пароль — для оператора. В чате, письме или по телефону</span>
-                  <div class="step-act creds-act">
-                    <div class="cred-grid">
-                      <div class="cred">
-                        <span class="cred-label" data-i18n="client.idLabel">Идентификатор</span>
-                        <div class="cred-line">
-                          <span id="client-id" class="cred-value">—</span>
-                          <button id="btn-copy-id" class="copy-btn" data-i18n-aria-label="client.copyId" data-i18n-title="client.copyId" aria-label="Копировать ID" title="Копировать ID">
-                            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                          </button>
-                        </div>
-                      </div>
-                      <div class="cred">
-                        <span class="cred-label" data-i18n="client.passLabel">Пароль</span>
-                        <div class="cred-line">
-                          <span id="client-password" class="cred-value">—</span>
-                          <button id="btn-copy-password" class="copy-btn" data-i18n-aria-label="client.copyPass" data-i18n-title="client.copyPass" aria-label="Копировать пароль" title="Копировать пароль">
-                            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                    <div class="copy-row">
-                      <button id="btn-copy-both" class="btn btn-sm" data-i18n="client.copyBoth">Копировать ID и пароль</button>
-                      <button id="btn-copy-guest" class="btn btn-sm hidden" data-i18n="guest.copy">Скопировать ссылку для помощника</button>
-                      <p id="copy-status" class="note" role="status"></p>
-                    </div>
-                    <p id="join-status" class="note" role="status"></p>
-                  </div>
-                </div>
-              </li>
-              <li class="step step-3">
-                <span class="step-n" aria-hidden="true">3</span>
-                <div class="step-body">
-                  <b data-i18n="client.step3Title">Дождитесь подключения и подтвердите</b>
-                  <span class="step-sub" data-i18n="client.step3Sub">Появится запрос — нажмите «Разрешить»</span>
-                  <div id="client-waiting" class="step-act hidden" aria-live="polite">
-                    <p class="wait-line"><span class="wait-dot" aria-hidden="true"></span><span data-i18n="client.waitNote">Ждите подключения — запрос появится здесь. Пароль действует один раз и до завершения сеанса.</span></p>
-                    <button id="btn-cancel-wait" class="btn btn-sm danger-ghost" data-i18n="common.cancel">Отменить</button>
-                  </div>
-                  <div id="client-consent" class="step-act consent hidden" aria-live="assertive">
-                    <h2 tabindex="-1" data-i18n="client.consentTitle">Запрос на подключение</h2>
-                    <p data-i18n-html="client.consentIntroHtml">Оператор <strong id="consent-operator">—</strong> просит доступ к вашему экрану.</p>
-                    <p class="muted" data-i18n="client.consentNote">Разрешайте только тем, кого ждёте. Доступ можно прекратить кнопкой «Завершить» в любой момент.</p>
-                    <div class="row">
-                      <button id="btn-allow" class="cta" data-i18n="client.allow">Разрешить</button>
-                      <button id="btn-deny" class="btn danger-ghost" data-i18n="client.deny">Отклонить</button>
-                    </div>
-                  </div>
-                </div>
-              </li>
-            </ol>
-            <p class="lock-line">
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/>
-                <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>
-              </svg>
-              <span data-i18n="client.idleNote">Соединение устанавливается только с вашего согласия</span>
-            </p>
+    <!-- Единое двухколоночное рабочее пространство (ADR 0041):
+         слева «Этот компьютер» (авто-готов к подключениям), справа «Подключиться к другому ПК» -->
+    <div id="desktop-grid" class="desktop-grid">
+      <!-- ======================= ЛЕВАЯ КОЛОНКА: ЭТОТ КОМПЬЮТЕР ======================= -->
+      <section id="view-client" class="card panel-card" data-state="idle" data-i18n-aria-label="app.aria.getHelp" aria-label="Получить помощь">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h1 id="client-title" class="panel-title" data-i18n="client.thisPcTitle">Этот компьютер</h1>
+            <span id="host-status-badge" class="status-pill" role="status" data-i18n="client.acceptOff">Пауза — входящие отключены</span>
           </div>
+          <label class="switch-label" for="toggle-accept">
+            <input type="checkbox" id="toggle-accept" checked>
+            <span data-i18n="client.acceptToggle">Принимать подключения</span>
+          </label>
+        </div>
 
-          <div id="client-ended" class="card hidden" aria-live="polite">
-            <h2 data-i18n="client.endedTitle">Сеанс завершён</h2>
-            <p id="ended-reason" class="muted">—</p>
-            <button id="btn-again" class="cta" data-i18n="client.restart">Начать заново</button>
-          </div>
-
-          <div id="client-error" class="card hidden" role="alert">
-            <h2 class="err-text" data-i18n="client.failTitle">Не удалось начать</h2>
-            <p id="client-error-text" class="err-text"></p>
-            <button id="btn-retry" class="btn" data-i18n="client.retry">Повторить</button>
+        <!-- Плашка прав ОС (macOS Screen Recording / Accessibility, Linux Wayland) -->
+        <div id="perm-banner" class="perm-banner hidden" role="status">
+          <p id="perm-banner-text" class="perm-banner-text"></p>
+          <div class="row perm-actions">
+            <button id="btn-perm-screen" class="btn btn-sm hidden" type="button" data-i18n="client.openScreenSettings">Открыть «Запись экрана»</button>
+            <button id="btn-perm-accessibility" class="btn btn-sm hidden" type="button" data-i18n="client.openAccessibilitySettings">Открыть «Универсальный доступ»</button>
+            <button id="btn-perm-refresh" class="btn btn-sm ghost-btn" type="button" data-i18n="client.permBannerRefresh">Проверить снова</button>
           </div>
         </div>
-      </div>
 
-      <div id="client-connected" class="card session hidden" aria-live="polite">
-        <div class="session-info">
-          <h2 class="ok-text" data-i18n="client.connectedTitle">Оператор подключён</h2>
-          <p id="connected-intro" class="hidden" data-i18n-html="client.connectedIntroHtml">Сейчас оператор видит ваш экран: <strong id="connected-operator">—</strong>.</p>
-          <p id="connecting-intro" class="note hidden" data-i18n="client.operatorConnecting">Оператор подключается…</p>
-          <p id="client-live-note" class="note" role="status"></p>
-          <p id="client-input-status" class="note" role="status"></p>
-          <p id="client-operators" class="note" role="status"></p>
-          <p id="client-control-note" class="note" role="status"></p>
-          <p id="client-access-note" class="note" role="status"></p>
-          <div class="row gap wrap-btns">
-            <button id="btn-switch-source" class="btn" data-i18n="client.switchScreen">Сменить экран</button>
-            <button id="btn-pause-stream" class="btn" data-i18n="client.hideScreen">Скрыть экран</button>
-            <button id="btn-client-file" class="btn" data-i18n="client.sendFile">Отправить файл</button>
-            <input id="client-file-input" type="file" class="hidden">
+        <div id="client-flow" class="host-body">
+          <div id="client-idle" class="host-paused">
+            <p class="muted" data-i18n="client.acceptOffHint">Включите переключатель выше, чтобы разрешить подключение к этому компьютеру.</p>
+            <button id="btn-start" class="cta cta-get" type="button" data-i18n="client.start">Получить помощь</button>
           </div>
-          <label class="check-line" for="clip-client-toggle"><input type="checkbox" id="clip-client-toggle" checked> <span data-i18n="client.syncClip">Синхронизировать буфер обмена</span></label>
-          <div id="client-file-prompt" class="note"></div>
-          <button id="btn-stop" class="btn danger" data-i18n="client.endSession">Завершить сеанс</button>
-        </div>
-        <div class="chat">
-          <div id="client-chat-log" class="chat-log" aria-live="polite"></div>
-          <div class="row gap">
-            <input id="client-chat-input" maxlength="2000" data-i18n-placeholder="client.chatPlaceholder" placeholder="Сообщение оператору…">
-            <button id="client-chat-send" class="btn" data-i18n="common.send">Отправить</button>
-          </div>
-        </div>
-      </div>
-    </section>
 
-    <!-- ======================= Я ПОМОГАЮ ======================= -->
-    <section id="view-operator" class="view hidden" data-i18n-aria-label="app.aria.operatorMode" aria-label="Я помогаю">
-      <!-- Помощь по ссылке без аккаунта (ADR 0039): ссылку разбирает main — на сервер из
-           настроек она открывается в окне оператора, на чужой сервер — в браузере -->
-      <div id="op-guest" class="card narrow center">
-        <h2 data-i18n="opwin.guestTitle">По ссылке — без аккаунта</h2>
-        <p class="muted" data-i18n="opwin.guestIntro">Вставьте ссылку, которую прислал человек, которому нужна помощь. Аккаунт не нужен: он увидит запрос и сам решит, разрешать ли подключение.</p>
-        <form id="op-guest-form" autocomplete="off">
+          <div id="client-registering" class="wait-line hidden" role="status">
+            <span class="spinner spinner-sm" aria-hidden="true"></span>
+            <span data-i18n="client.registering">Соединяемся с сервером…</span>
+          </div>
+
+          <div class="cred-stack">
+            <div class="cred cred-id-card">
+              <span class="cred-label" data-i18n="client.idLabel">Идентификатор</span>
+              <div class="cred-line">
+                <span id="client-id" class="cred-value cred-id-big">—</span>
+                <button id="btn-copy-id" class="copy-btn" type="button" data-i18n-aria-label="client.copyId" data-i18n-title="client.copyId" aria-label="Копировать ID" title="Копировать ID">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="cred">
+              <span class="cred-label" data-i18n="client.passLabel">Пароль</span>
+              <div class="cred-line">
+                <span id="client-password" class="cred-value">—</span>
+                <div class="cred-btns">
+                  <button id="btn-toggle-pass" class="copy-btn" type="button" data-i18n-aria-label="client.hidePass" data-i18n-title="client.hidePass" aria-label="Скрыть пароль" title="Скрыть пароль">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                  <button id="btn-copy-password" class="copy-btn" type="button" data-i18n-aria-label="client.copyPass" data-i18n-title="client.copyPass" aria-label="Копировать пароль" title="Копировать пароль">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                  <button id="btn-rotate-pass" class="copy-btn" type="button" data-i18n-aria-label="client.rotatePass" data-i18n-title="client.rotatePass" aria-label="Обновить пароль" title="Обновить пароль">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="copy-row">
+            <button id="btn-copy-guest" class="btn btn-sm hidden" type="button" data-i18n="guest.copy">Скопировать ссылку для помощника</button>
+            <button id="btn-copy-both" class="btn btn-sm" type="button" data-i18n="client.copyBoth">Копировать ID и пароль</button>
+          </div>
+          <p id="copy-status" class="note" role="status"></p>
+          <p id="join-status" class="note" role="status"></p>
+
+          <div class="policy-row">
+            <label for="host-policy" class="policy-label" data-i18n="client.policyLabel">Входящий доступ</label>
+            <select id="host-policy" class="policy-select">
+              <option value="id-and-link" data-i18n="client.policyIdAndLink">По ID и ссылке (с подтверждением)</option>
+              <option value="password-only" data-i18n="client.policyPasswordOnly">Только по ID и паролю</option>
+            </select>
+          </div>
+
+          <div id="client-waiting" class="waiting-strip hidden" aria-live="polite">
+            <p class="wait-line"><span class="wait-dot" aria-hidden="true"></span><span id="client-wait-text" data-i18n="client.waitNote">Ждите подключения — запрос появится здесь. Пароль действует один раз и до завершения сеанса.</span></p>
+            <button id="btn-cancel-wait" class="btn btn-sm danger-ghost" type="button" data-i18n="common.cancel">Отменить</button>
+          </div>
+
+          <div id="client-consent" class="consent hidden" aria-live="assertive">
+            <h2 tabindex="-1" data-i18n="client.consentTitle">Запрос на подключение</h2>
+            <p data-i18n-html="client.consentIntroHtml">Оператор <strong id="consent-operator">—</strong> просит доступ к вашему экрану.</p>
+            <p id="consent-mode-note" class="note"></p>
+            <p class="muted" data-i18n="client.consentNote">Разрешайте только тем, кого ждёте. Доступ можно прекратить кнопкой «Завершить» в любой момент.</p>
+            <div class="row">
+              <button id="btn-allow" class="cta" type="button" data-i18n="client.allow">Разрешить</button>
+              <button id="btn-deny" class="btn danger-ghost" type="button" data-i18n="client.deny">Отклонить</button>
+            </div>
+          </div>
+
+          <p id="host-notice" class="note" role="status"></p>
+
+          <p class="lock-line">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/>
+              <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>
+            </svg>
+            <span data-i18n="client.idleNote">Соединение устанавливается только с вашего согласия</span>
+          </p>
+        </div>
+
+        <div id="client-ended" class="subcard hidden" aria-live="polite">
+          <h2 data-i18n="client.endedTitle">Сеанс завершён</h2>
+          <p id="ended-reason" class="muted">—</p>
+          <button id="btn-again" class="cta" type="button" data-i18n="client.restart">Начать заново</button>
+        </div>
+
+        <div id="client-error" class="subcard err-card hidden" role="alert">
+          <h2 class="err-text" data-i18n="client.failTitle">Не удалось начать</h2>
+          <p id="client-error-text" class="err-text"></p>
+          <button id="btn-retry" class="btn" type="button" data-i18n="client.retry">Повторить</button>
+        </div>
+      </section>
+
+      <!-- ======================= ПРАВАЯ КОЛОНКА: ПОДКЛЮЧИТЬСЯ К ДРУГОМУ ПК ======================= -->
+      <section id="view-connect" class="card panel-card" data-i18n-aria-label="app.aria.operatorMode" aria-label="Я помогаю">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title" data-i18n="connect.title">Подключиться к другому ПК</h2>
+            <p class="panel-sub" data-i18n="connect.subtitle">Введите 9-значный ID, вставьте ссылку-приглашение или блок «ID и пароль».</p>
+          </div>
+        </div>
+
+        <form id="remote-connect-form" class="connect-form" autocomplete="off">
           <div class="field">
-            <label for="op-guest-link" data-i18n="opwin.guestLabel">Ссылка от человека, которому вы помогаете</label>
-            <input id="op-guest-link" type="password" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+            <label for="remote-input" data-i18n="connect.inputLabel">ID компьютера или ссылка-приглашение</label>
+            <input id="remote-input" type="text" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="connect.inputPlaceholder" placeholder="123 456 789 или https://…/operator#guest=…">
+            <span id="remote-mode-chip" class="mode-chip" data-i18n="connect.modeEmpty">Поддерживаются ID, ссылка и вставка ID+пароль</span>
           </div>
-          <button id="btn-op-guest" class="cta wide" type="submit" data-i18n="opwin.guestGo">Подключиться</button>
+
+          <div class="connect-extras">
+            <div id="remote-password-wrap" class="field">
+              <label for="remote-password" data-i18n="connect.passwordLabel">Пароль (необязательно)</label>
+              <input id="remote-password" type="text" class="secret-text" maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="connect.passwordPlaceholder" placeholder="Оставьте пустым для запроса подтверждения">
+            </div>
+            <div id="caller-name-wrap" class="field">
+              <label for="caller-name" data-i18n="connect.callerNameLabel">Ваше имя (увидит владелец ПК)</label>
+              <input id="caller-name" type="text" maxlength="60" autocomplete="off" data-i18n-placeholder="connect.callerNamePlaceholder" placeholder="Например: Иван">
+            </div>
+          </div>
+
+          <button id="btn-remote-connect" class="cta wide" type="submit" data-i18n="connect.submit">Подключиться</button>
+          <p id="remote-status" class="note" role="status"></p>
+          <p id="remote-error" class="err-text note" role="alert"></p>
         </form>
-        <p id="op-guest-status" class="note" role="status"></p>
-        <p id="op-guest-error" class="err-text" role="alert"></p>
+
+        <!-- Быстрые вкладки: Недавние | Машины | Контакты -->
+        <div class="quick-box">
+          <nav class="sub-tabs" data-i18n-aria-label="app.aria.connectTabs" aria-label="Быстрый доступ">
+            <button id="subtab-recents" class="sub-tab active" type="button" aria-pressed="true" data-i18n="connect.tabRecents">Недавние</button>
+            <button id="subtab-machines" class="sub-tab" type="button" aria-pressed="false" data-i18n="connect.tabMachines">Машины</button>
+            <button id="subtab-contacts" class="sub-tab" type="button" aria-pressed="false" data-i18n="connect.tabContacts">Контакты</button>
+          </nav>
+
+          <div id="panel-recents" class="sub-panel">
+            <div id="recents-list" class="quick-list"></div>
+            <p id="recents-empty" class="muted small-note" data-i18n="connect.recentsEmpty">Здесь появятся компьютеры, к которым вы подключались.</p>
+            <button id="btn-recents-clear" class="btn btn-sm ghost-btn hidden" type="button" data-i18n="connect.recentsClear">Очистить</button>
+          </div>
+
+          <div id="panel-machines" class="sub-panel hidden">
+            <div id="machines-auth-box" class="auth-prompt">
+              <p class="muted small-note" data-i18n="connect.machinesSignIn">Войдите в корпоративный аккаунт, чтобы видеть список машин.</p>
+              <button id="btn-machines-signin" class="btn btn-sm" type="button" data-i18n="auth.signIn">Войти</button>
+            </div>
+            <div id="quick-machine-claim" class="inline-claim hidden">
+              <p id="qm-name" class="inline-claim-title"></p>
+              <div class="field">
+                <input id="qm-reason" type="text" maxlength="200" autocomplete="off" data-i18n-placeholder="connect.machineReasonPrompt" placeholder="Причина подключения">
+              </div>
+              <div id="qm-pin-wrap" class="field hidden">
+                <input id="qm-pin" type="password" maxlength="64" autocomplete="one-time-code" data-lpignore="true" data-1p-ignore data-bwignore data-i18n-placeholder="connect.machinePinPrompt" placeholder="PIN машины">
+              </div>
+              <p id="qm-error" class="err-text small-note" role="alert"></p>
+              <div class="row">
+                <button id="btn-qm-submit" class="cta btn-sm" type="button" data-i18n="connect.machineConnect">Подключиться</button>
+                <button id="btn-qm-cancel" class="btn btn-sm ghost-btn" type="button" data-i18n="common.cancel">Отмена</button>
+              </div>
+            </div>
+            <div id="quick-machines-list" class="quick-list hidden"></div>
+            <p id="quick-machines-empty" class="muted small-note hidden" data-i18n="connect.machinesEmpty">Машин пока нет. Добавьте их в консоли управления.</p>
+          </div>
+
+          <div id="panel-contacts" class="sub-panel hidden">
+            <div id="contacts-auth-box" class="auth-prompt">
+              <p class="muted small-note" data-i18n="connect.contactsSignIn">Войдите в корпоративный аккаунт, чтобы видеть контакты.</p>
+              <button id="btn-contacts-signin" class="btn btn-sm" type="button" data-i18n="auth.signIn">Войти</button>
+            </div>
+            <div id="quick-contacts-list" class="quick-list hidden"></div>
+            <p id="quick-contacts-empty" class="muted small-note hidden" data-i18n="connect.contactsEmpty">Адресная книга пуста.</p>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Активный входящий сеанс на этом компьютере (полная ширина) -->
+    <div id="client-connected" class="card session hidden" aria-live="polite">
+      <div class="session-info">
+        <h2 class="ok-text" data-i18n="client.connectedTitle">Оператор подключён</h2>
+        <p id="connected-intro" class="hidden" data-i18n-html="client.connectedIntroHtml">Сейчас оператор видит ваш экран: <strong id="connected-operator">—</strong>.</p>
+        <p id="connecting-intro" class="note hidden" data-i18n="client.operatorConnecting">Оператор подключается…</p>
+        <p id="client-live-note" class="note" role="status"></p>
+        <p id="client-input-status" class="note" role="status"></p>
+        <p id="client-operators" class="note" role="status"></p>
+        <p id="client-control-note" class="note" role="status"></p>
+        <p id="client-access-note" class="note" role="status"></p>
+        <div class="row gap wrap-btns">
+          <button id="btn-switch-source" class="btn" type="button" data-i18n="client.switchScreen">Сменить экран</button>
+          <button id="btn-pause-stream" class="btn" type="button" data-i18n="client.hideScreen">Скрыть экран</button>
+          <button id="btn-client-file" class="btn" type="button" data-i18n="client.sendFile">Отправить файл</button>
+          <input id="client-file-input" type="file" class="hidden">
+        </div>
+        <label class="check-line" for="clip-client-toggle"><input type="checkbox" id="clip-client-toggle" checked> <span data-i18n="client.syncClip">Синхронизировать буфер обмена</span></label>
+        <div id="client-file-prompt" class="note"></div>
+        <button id="btn-stop" class="btn danger" type="button" data-i18n="client.endSession">Завершить сеанс</button>
       </div>
-      <!-- Программа оператора (ADR 0033, этап 2): отдельное окно со страницей сервера -->
-      <div id="op-window" class="card narrow center">
-        <img class="mascot-mini" src="../../assets/mascot-mini.webp" alt="" aria-hidden="true">
-        <h2 data-i18n="opwin.title">Оператор компании</h2>
-        <p class="muted" data-i18n="opwin.intro">Для операторов и администраторов: войдите в аккаунт, чтобы подключаться по ID и паролю, работать с машинами, командой и журналом. Программа открывается в отдельном окне прямо с вашего сервера.</p>
-        <button type="button" id="btn-op-window" class="cta wide" data-i18n="opwin.open">Открыть программу оператора</button>
-        <p id="op-window-status" class="note" role="status"></p>
-        <p id="op-window-error" class="err-text" role="alert"></p>
+      <div class="chat">
+        <div id="client-chat-log" class="chat-log" aria-live="polite"></div>
+        <div class="row gap">
+          <input id="client-chat-input" maxlength="2000" data-i18n-placeholder="client.chatPlaceholder" placeholder="Сообщение оператору…">
+          <button id="client-chat-send" class="btn" type="button" data-i18n="common.send">Отправить</button>
+        </div>
       </div>
-    </section>
+    </div>
+
+    <!-- ======================= КОРПОРАТИВНЫЙ ВХОД ======================= -->
+    <div id="account-login-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="acct-modal-title">
+      <div class="card narrow">
+        <h2 id="acct-modal-title" data-i18n="auth.modalTitle">Корпоративный аккаунт</h2>
+        <p class="muted" data-i18n="auth.modalLead">Для доступа к машинам, адресной книге, истории и управлению командой.</p>
+        <form id="acct-login-form" autocomplete="off">
+          <div class="field">
+            <label for="acct-login" data-i18n="web.login.login">Логин</label>
+            <input id="acct-login" type="text" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="acct-password" data-i18n="web.login.password">Пароль</label>
+            <input id="acct-password" type="password" autocomplete="current-password">
+          </div>
+          <p id="acct-saved-hint" class="note hidden"></p>
+          <div id="acct-totp-wrap" class="field hidden">
+            <label for="acct-totp" data-i18n="op.totpCode">Код подтверждения</label>
+            <input id="acct-totp" type="text" inputmode="numeric" autocomplete="one-time-code" data-i18n-placeholder="op.totpPlaceholder" placeholder="6 цифр или резервный код">
+          </div>
+          <label id="acct-remember-wrap" class="check-line hidden" for="acct-remember">
+            <input type="checkbox" id="acct-remember" checked>
+            <span data-i18n="op.remember">Запомнить меня</span>
+          </label>
+          <p id="acct-error" class="err-text note" role="alert"></p>
+          <div class="row gap">
+            <button id="btn-acct-submit" class="cta" type="submit" data-i18n="web.login.submit">Войти</button>
+            <button id="btn-acct-cancel" class="btn" type="button" data-i18n="auth.close">Отмена</button>
+          </div>
+        </form>
+      </div>
+    </div>
 
     <!-- ======================= ПЕРВЫЙ ЗАПУСК ======================= -->
     <div id="firstrun-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="firstrun-title">
@@ -222,9 +318,9 @@
         <p id="firstrun-url" class="firstrun-url"></p>
         <p id="firstrun-status" class="note" role="status"></p>
         <div class="row gap">
-          <button id="btn-firstrun-continue" class="cta" data-i18n="firstRun.continue">Продолжить</button>
-          <button id="btn-firstrun-check" class="btn" data-i18n="firstRun.check">Проверить</button>
-          <button id="btn-firstrun-settings" class="btn" data-i18n="firstRun.openSettings">Настроить адрес вручную</button>
+          <button id="btn-firstrun-continue" class="cta" type="button" data-i18n="firstRun.continue">Продолжить</button>
+          <button id="btn-firstrun-check" class="btn" type="button" data-i18n="firstRun.check">Проверить</button>
+          <button id="btn-firstrun-settings" class="btn" type="button" data-i18n="firstRun.openSettings">Настроить адрес вручную</button>
         </div>
       </div>
     </div>
@@ -253,15 +349,15 @@
           <p class="note" data-i18n="settings.agent.hint">Установить службу агента, чтобы подключаться к этому компьютеру без участия человека. Нужны права администратора и одноразовый код машины от администратора сервера.</p>
           <input id="agent-code" type="password" placeholder="Одноразовый код машины" data-i18n-placeholder="settings.agent.codePlaceholder">
           <div class="row gap">
-            <button id="btn-agent-install" class="btn" data-i18n="settings.agent.install">Установить службу</button>
+            <button id="btn-agent-install" class="btn" type="button" data-i18n="settings.agent.install">Установить службу</button>
           </div>
           <p id="agent-install-status" class="note" role="status"></p>
         </div>
         <p id="settings-status" class="note" role="status"></p>
         <p id="settings-error" class="err-text" role="alert"></p>
         <div class="row gap">
-          <button id="btn-settings-save" class="cta" data-i18n="settings.save">Сохранить и проверить</button>
-          <button id="btn-settings-close" class="btn" data-i18n="settings.close">Закрыть</button>
+          <button id="btn-settings-save" class="cta" type="button" data-i18n="settings.save">Сохранить и проверить</button>
+          <button id="btn-settings-close" class="btn" type="button" data-i18n="settings.close">Закрыть</button>
         </div>
         <p id="perm-report" class="note"></p>
       </div>

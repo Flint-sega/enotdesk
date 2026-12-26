@@ -24,15 +24,18 @@ test('operator-window: адреса окна строятся от origin сер
   assert.equal(operatorWindowUrls('не адрес'), null);
 });
 
-test('operator-window: навигация только внутри origin сервера', () => {
+test('operator-window: навигация только на /operator и /invite внутри origin сервера (ADR 0041)', () => {
   const o = 'https://support.example.com';
+  assert.equal(isAllowedNavigation('https://support.example.com/operator', o), true);
+  assert.equal(isAllowedNavigation('https://support.example.com/operator#session-win=abc', o), true);
   assert.equal(isAllowedNavigation('https://support.example.com/invite#token=1', o), true);
-  assert.equal(isAllowedNavigation('https://support.example.com/downloads', o), true);
+  assert.equal(isAllowedNavigation('https://support.example.com/downloads', o), false, 'сайт /downloads внутрь Electron не пускаем');
+  assert.equal(isAllowedNavigation('https://support.example.com/', o), false, 'главная сайта внутрь Electron не пускается');
   assert.equal(isAllowedNavigation('https://evil.example.com/operator', o), false);
   assert.equal(isAllowedNavigation('http://support.example.com/operator', o), false, 'смена схемы — другой origin');
-  assert.equal(isAllowedNavigation('https://support.example.com:8443/', o), false, 'другой порт — другой origin');
+  assert.equal(isAllowedNavigation('https://support.example.com:8443/operator', o), false, 'другой порт — другой origin');
   assert.equal(isAllowedNavigation('javascript:alert(1)', o), false);
-  assert.equal(isAllowedNavigation('https://support.example.com/', null), false, 'без origin окна — нельзя ничего');
+  assert.equal(isAllowedNavigation('https://support.example.com/operator', null), false, 'без origin окна — нельзя ничего');
 });
 
 // ADR 0039: помощь по ссылке без аккаунта — куда вести вставленную ссылку
@@ -85,14 +88,14 @@ test('operator-window: мусор вместо ссылки — invalid; без 
     { ok: true, kind: 'browser', invite: INVITE, url: `${OWN}/operator#guest=${INVITE}` }, 'сервер не задан — https-ссылка уходит в браузер');
 });
 
-test('operator-window: помощь по ссылке — main открывает только адрес из guestInviteTarget, мост один канал', () => {
+test('operator-window: помощь по ссылке — main открывает только адрес из guestInviteTarget, мост ограничен', () => {
   const main = readFileSync(path.join(dir, '..', 'main.mjs'), 'utf8');
   assert.match(main, /ipcMain\.handle\('enot:guestConnect', \(e, link\) => \{ guard\(e\); return connectGuest\(link\); \}\);/);
-  const fn = main.slice(main.indexOf('async function connectGuest('), main.indexOf('\nfunction registerIpc()'));
+  const fn = main.slice(main.indexOf('async function connectDirect('), main.indexOf('\nfunction registerIpc()'));
   assert.match(fn, /guestInviteTarget\(/, 'ссылку разбирает чистая функция');
   assert.match(fn, /shell\.openExternal\(target\.url\)/, 'в браузер уходит только адрес, собранный из приглашения');
   assert.doesNotMatch(fn, /shell\.openExternal\(link\)/, 'сырая вставка пользователя не уходит в ОС');
-  assert.match(fn, /link\.slice\(0, 2048\)/, 'лимит длины вставки');
+  assert.match(fn, /raw\.slice\(0, 2048\)/, 'лимит длины вставки');
   const preload = readFileSync(path.join(dir, '..', 'preload.cjs'), 'utf8');
   assert.match(preload, /guestConnect: \(link\) => ipcRenderer\.invoke\('enot:guestConnect', String\(link \?\? ''\)\)/);
   assert.ok(!preload.includes('openExternal'), 'у рендерера нет способа открыть произвольный адрес');
@@ -185,16 +188,21 @@ test('operator-window: контракт закалки окна в main.mjs и �
     'enot-op:credentials-clear',
     'enot-op:credentials-load',
     'enot-op:credentials-save',
+    'enot-op:notify-logout',
     'enot-op:open-session-window',
     'enot-op:set-title',
+    'enot-op:take-console-init',
     'enot-op:take-session-init',
   ]);
+  assert.ok(preload.includes('isDesktopApp: true'), 'мост помечает окно как нативное Electron-приложение');
   assert.ok(!/ipcRenderer\.(send|on)\(/.test(preload), 'мост окна оператора — только invoke разрешённых каналов');
   // отдельные окна управления ПК: та же закалка и одноразовая выдача payload по nonce с проверкой отправителя
   assert.match(main, /ipcMain\.handle\('enot-op:open-session-window', \(e, payload\) => \{\s*operatorGuard\(e\);/);
   assert.match(main, /ipcMain\.handle\('enot-op:take-session-init', \(e, nonce\) => \{\s*sessionWindowGuard\(e\);/);
+  assert.match(main, /ipcMain\.handle\('enot-op:take-console-init', \(e, nonce\) => \{\s*operatorGuard\(e\);/);
+  assert.match(main, /ipcMain\.handle\('enot-op:notify-logout', async \(e\) => \{\s*(?:\/\/[^\n]*\n\s*)?operatorGuard\(e\);/);
   assert.match(main, /ipcMain\.handle\('enot-op:set-title', \(e, title\) => \{\s*anyOperatorGuard\(e\);/);
-  assert.match(main, /ipcMain\.handle\('enot-op:close-session-window', \(e\) => \{\s*sessionWindowGuard\(e\);/);
+  assert.match(main, /ipcMain\.handle\('enot-op:close-session-window', \(e\) => \{\s*anyOperatorGuard\(e\);/);
   const sessWinFn = main.slice(main.indexOf('function openOperatorSessionWindow('), main.indexOf('\nasync function offerReloadAfterCrash('));
   for (const must of [
     'partition: OPERATOR_PARTITION', 'contextIsolation: true', 'nodeIntegration: false', 'sandbox: true', 'webviewTag: false',

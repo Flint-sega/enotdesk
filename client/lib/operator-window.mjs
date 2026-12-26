@@ -43,11 +43,17 @@ export function operatorWindowUrls(serverUrl) {
   };
 }
 
-// Навигация окна — только внутри origin сервера (переходы между /operator,
-// /invite, /downloads). Всё остальное окно не открывает.
+// Навигация окна — только рабочие маршруты программы оператора (/operator и
+// /invite) внутри origin сервера. Страницы сайта (/downloads, /) внутрь
+// Electron не пускаем (ADR 0041): программа не должна превращаться в сайт.
+const ALLOWED_OPERATOR_PATHS = new Set(['/operator', '/invite']);
+
 export function isAllowedNavigation(url, origin) {
   if (typeof url !== 'string' || !origin) return false;
-  try { return new URL(url).origin === origin; } catch { return false; }
+  try {
+    const u = new URL(url);
+    return u.origin === origin && ALLOWED_OPERATOR_PATHS.has(u.pathname);
+  } catch { return false; }
 }
 
 // Куда вести вставленную ссылку помощи. Ввод — ссылка вида

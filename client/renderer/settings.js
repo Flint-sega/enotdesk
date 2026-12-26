@@ -15,12 +15,12 @@ $('btn-settings-close').addEventListener('click', () => closeOverlay($('settings
 // окна лежат внутри <main> — закрываем не его, а всё, кроме самих окон
 const OVERLAY_BACKGROUND = ['.topbar', '#main > :not(.overlay)', '#app-footer'];
 let overlayReturnFocus = null;
-function openOverlay(el) {
+export function openOverlay(el) {
   if (!document.querySelector('.overlay:not(.hidden)')) overlayReturnFocus = document.activeElement;
   for (const sel of OVERLAY_BACKGROUND) document.querySelectorAll(sel).forEach((n) => n.setAttribute('inert', ''));
   show(el);
 }
-function closeOverlay(el) {
+export function closeOverlay(el) {
   hide(el);
   if (document.querySelector('.overlay:not(.hidden)')) return; // открыто другое окно — фон остаётся закрытым
   for (const sel of OVERLAY_BACKGROUND) document.querySelectorAll(sel).forEach((n) => n.removeAttribute('inert'));
@@ -78,7 +78,9 @@ $('btn-agent-install').addEventListener('click', async () => {
   }
 });
 
+let lastChip = { cls: 'server-chip--checking', key: 'server.checking', vars: undefined };
 function setChip(cls, key, vars) {
+  lastChip = { cls, key, vars };
   const chip = $('server-chip');
   chip.className = `server-chip ${cls}`;
   text(chip, t(key, vars));
@@ -110,7 +112,7 @@ async function checkHealth() {
 
 // Фоновое обновление чипа при старте приложения.
 export async function updateServerChip() {
-  await checkHealth();
+  return checkHealth();
 }
 
 export async function openSettings() {
@@ -125,15 +127,29 @@ export async function openSettings() {
   $('settings-url').focus();
 }
 
-// Переключатель языка (R08.2): выбор сохраняется в settings.json, разметка
-// переводится сразу; динамические тексты обновляются при следующей отрисовке.
-$('settings-locale').addEventListener('change', async (e) => {
-  const next = e.target.value;
+// Переключатель языка (R08.2 + ADR 0041): синхронизирует шапку и настройки
+// без перезагрузки окна — живой сеанс и токен не теряются.
+const localeListeners = new Set();
+export function onLocaleChanged(cb) { localeListeners.add(cb); }
+const serverListeners = new Set();
+export function onServerChanged(cb) { serverListeners.add(cb); }
+
+export async function switchLocale(next) {
+  if (next !== 'ru' && next !== 'en') return;
   const saved = await enot.setLocale(next).catch(() => null);
-  setLocale(saved?.ok ? saved.locale : next);
+  const actual = saved?.ok ? saved.locale : next;
+  setLocale(actual);
   document.documentElement.lang = getLocale();
+  if ($('settings-locale')) $('settings-locale').value = getLocale();
+  if ($('topbar-lang')) $('topbar-lang').value = getLocale();
   applyI18n();
-});
+  // Перерисовываем чип статуса сервера, чтобы applyI18n не вернул «Проверяем сервер…» (ревью P3-2)
+  setChip(lastChip.cls, lastChip.key, lastChip.vars);
+  for (const cb of localeListeners) cb();
+}
+
+$('settings-locale').addEventListener('change', (e) => { void switchLocale(e.target.value); });
+$('topbar-lang')?.addEventListener('change', (e) => { void switchLocale(e.target.value); });
 
 $('btn-settings-save').addEventListener('click', async () => {
   const btn = $('btn-settings-save');
@@ -142,6 +158,7 @@ $('btn-settings-save').addEventListener('click', async () => {
   try {
     const r = await enot.setServerUrl($('settings-url').value.trim(), { allowInsecureHttp: $('settings-insecure').checked });
     if (!r.ok) throw new Error(r.error ?? t('settings.saveFail'));
+    for (const cb of serverListeners) cb(r.serverUrl);
     const health = await checkHealth();
     if (!health.ok) throw new Error(health.error ?? t('settings.serverBad'));
     text($('settings-status'), t('settings.serverOk', { version: health.version }));
@@ -208,11 +225,15 @@ export async function openFirstRun() {
 
 // «Продолжить» (и Escape): экран закрывается и подтверждается в main — за этот
 // запуск он больше не вернётся, со следующего старта settings.json уже есть.
+let onFirstRunClosed = null;
+export function setOnFirstRunClosed(cb) { onFirstRunClosed = cb; }
+
 async function finishFirstRun() {
   try {
     await enot.firstRunDone();
   } catch { /* окно закрываем и без подтверждения — экран просто покажется ещё раз */ }
   closeOverlay($('firstrun-overlay'));
+  onFirstRunClosed?.();
 }
 $('btn-firstrun-continue').addEventListener('click', finishFirstRun);
 $('btn-firstrun-check').addEventListener('click', runFirstRunCheck);

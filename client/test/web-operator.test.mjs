@@ -442,14 +442,24 @@ test('B6 этап 3: раздел «Аккаунт» — смена пароля
   assert.match(operatorJs, /account\.setUser\(user\)/, 'и из /auth/me после перезагрузки');
 });
 
-// ---- Владелец 20.10 (iPad): «Выйти» на экране входа ничего не делала ----
-test('«Выйти» видна всегда: до входа уводит на /downloads, после входа — logout и форма входа', () => {
-  assert.match(html, /<button id="btn-logout" class="btn ghost" type="button"/, 'кнопка не скрыта до входа');
+// ---- ADR 0041: «Выйти» скрыта до входа и никогда не уводит на /downloads;
+// поле ссылки — type="text"; смена языка не делает location.reload() ----
+test('ADR 0041: «Выйти» скрыта до входа и не уводит на /downloads; ссылка — type=text; язык без reload', () => {
+  assert.match(html, /<button id="btn-logout" class="btn ghost hidden" type="button"/, 'кнопка «Выйти» скрыта до входа');
+  assert.match(html, /<input id="guest-link" type="text"/, 'поле ссылки — type="text", не password');
+  assert.ok(!/<input id="guest-link"[^>]*type="password"/.test(html), 'ссылка не маскируется точками');
   const code = operatorJs.replace(/\/\/[^\n]*/g, '');
-  const handler = code.slice(code.indexOf("$('btn-logout')?.addEventListener"), code.indexOf("$('lang-select')"));
-  assert.match(handler, /if \(!token\) \{\s*location\.assign\('\/downloads'\);\s*return;\s*\}/, 'без токена — на главную');
-  assert.match(handler, /api\('POST', '\/auth\/logout'\)[\s\S]*forgetSession\(\);[\s\S]*location\.replace\('\/operator'\)/, 'с токеном — logout и форма входа');
-  assert.ok(!/btn-logout'\)\?\.classList\.add\('hidden'\)/.test(code), 'forgetSession больше не прячет «Выйти»');
+  const logoutHandler = code.slice(code.indexOf("$('btn-logout')?.addEventListener"), code.indexOf("$('lang-select')"));
+  assert.ok(!logoutHandler.includes("'/downloads'"), 'кнопка «Выйти» никогда не уводит на сайт /downloads');
+  assert.match(logoutHandler, /desk\?\.notifyLogout/, 'в desktop-приложении выход уведомляет main-процесс');
+  assert.match(code, /btn-logout'\)\?\.classList\.add\('hidden'\)/, 'forgetSession прячет «Выйти»');
+  const langHandler = code.slice(code.indexOf("$('lang-select')?.addEventListener"), code.indexOf('async function boot('));
+  assert.ok(!langHandler.includes('location.reload'), 'смена языка не перезагружает страницу и не стирает RAM-токен');
+  assert.match(code, /desk\?\.isDesktopApp/, 'desktop-режим отключает внешние ссылки на /downloads');
+  assert.match(code, /desk\?\.takeConsoleInit/, 'предавторизация консоли по одноразовому RAM-nonce');
+  assert.match(code, /init\.guestToken/, 'окно управления ПК поддерживает гостевой/ID-only сеанс');
+  assert.equal(ru['web.machines.action.terminal'], 'Подключиться');
+  assert.equal(en['web.machines.action.terminal'], 'Connect');
 });
 
 // ---- ADR 0039: выключение помощи по ссылке в панели действовало на открытой ----

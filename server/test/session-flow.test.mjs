@@ -156,15 +156,20 @@ test('негативы: отказ в согласии, дубликат сок�
   host.send(JSON.stringify({ type: 'signal', data: { evil: 'cross-session-injection' } }));
   assert.equal((await host.wait((m) => m.type === 'error')).code, 'bad_signal');
 
-  // отказ клиента: ended у оператора с reason denied
+  // отказ клиента (ADR 0041): ended у оператора с reason denied, хост получает claim-cleared и остаётся в waiting
   const reg3 = await api(base, 'POST', '/sessions');
+  const host3 = wsConnect(port);
+  await wsAuth(host3, { type: 'auth', role: 'host', sessionId: reg3.json.sessionId, token: reg3.json.hostToken });
   const claim3 = await api(base, 'POST', `/sessions/${reg3.json.sessionId}/claim`, { token: admin.token, body: { password: reg3.json.password } });
   const op3 = wsConnect(port);
   await wsAuth(op3, { type: 'auth', role: 'operator', sessionId: reg3.json.sessionId, token: admin.token, claimId: claim3.json.claimId });
   const deniedP = op3.wait((m) => m.type === 'ended');
+  const clearedP = host3.wait((m) => m.type === 'claim-cleared');
   await api(base, 'POST', `/sessions/${reg3.json.sessionId}/decision`, { token: reg3.json.hostToken, body: { claimId: claim3.json.claimId, allow: false } });
   assert.equal((await deniedP).reason, 'denied');
-  // повторный claim завершённого сеанса невозможен
+  assert.equal((await clearedP).reason, 'denied');
+  // после явного завершения хостом повторный claim завершённого сеанса невозможен
+  await api(base, 'POST', `/sessions/${reg3.json.sessionId}/end`, { token: reg3.json.hostToken, body: {} });
   const recl = await api(base, 'POST', `/sessions/${reg3.json.sessionId}/claim`, { token: admin.token, body: { password: reg3.json.password } });
   assert.equal(recl.status, 400);
 });
@@ -177,11 +182,11 @@ test('WS: первый пакет должен быть auth в течение �
   assert.equal(await ws.closeCode(), 4002);
 });
 
-// Таймаут согласия (решение владельца 20.12): клейм без ответа хоста закрывается
-// через consentTimeoutMs с честной причиной — подключённый клиент иначе держал
-// бы сеанс открытым бесконечно (heartbeat продлевает лизинг)
-test('consent-timeout: клейм без решения хоста закрывается по таймауту; ответ в окне — работает', async (t) => {
-  const { base, port, admin } = await setup(t, { consentTimeoutMs: 400 });
+// Таймаут согласия (решение владельца 20.12 + ADR 0041): клейм без ответа хоста
+// снимается по таймауту (оператор получает ended consent-timeout, attended-хост
+// получает claim-cleared и остаётся в waiting с тем же ID).
+test('consent-timeout: клейм без решения хоста снимается по таймауту; ответ в окне — работает', async (t) => {
+  const { base, port, admin } = await setup(t, { consentTimeoutMs: 400, rejectCooldownMs: 0 });
   const reg = await api(base, 'POST', '/sessions');
   const { sessionId, password, hostToken } = reg.json;
   const host = wsConnect(port);
@@ -191,19 +196,16 @@ test('consent-timeout: клейм без решения хоста закрыв�
   const op = wsConnect(port);
   await wsAuth(op, { type: 'auth', role: 'operator', sessionId, token: admin.token, claimId: claim.json.claimId });
 
-  // хост молчит дольше таймаута: оба участника получают ended с consent-timeout
-  const endedHostP = host.wait((m) => m.type === 'ended');
+  // хост молчит дольше таймаута: оператор получает ended(consent-timeout), хост — claim-cleared и остаётся онлайн
+  const clearedHostP = host.wait((m) => m.type === 'claim-cleared');
   const endedOpP = op.wait((m) => m.type === 'ended');
-  assert.equal((await endedHostP).reason, 'consent-timeout');
+  assert.equal((await clearedHostP).reason, 'consent-timeout');
   assert.equal((await endedOpP).reason, 'consent-timeout');
-  // и вторая попытка после таймаута: тот же цикл с ответом в окне — проходит
-  // (сокет первого хоста закрыт сервером вместе с сеансом — открываем новый)
-  const reg2 = await api(base, 'POST', '/sessions');
-  const host2 = wsConnect(port);
-  await wsAuth(host2, { type: 'auth', role: 'host', sessionId: reg2.json.sessionId, token: reg2.json.hostToken });
-  const claim2 = await api(base, 'POST', `/sessions/${reg2.json.sessionId}/claim`, { token: admin.token, body: { password: reg2.json.password } });
-  const approvedP = host2.wait((m) => m.type === 'approved');
-  const decision = await api(base, 'POST', `/sessions/${reg2.json.sessionId}/decision`, { token: reg2.json.hostToken, body: { claimId: claim2.json.claimId, allow: true } });
+  // вторая попытка после таймаута прямо к тому же сеансу хоста — проходит с ответом в окне
+  const claim2 = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal(claim2.status, 201);
+  const approvedP = host.wait((m) => m.type === 'approved');
+  const decision = await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: hostToken, body: { claimId: claim2.json.claimId, allow: true } });
   assert.equal(decision.status, 200);
   await approvedP;
 });
