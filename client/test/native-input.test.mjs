@@ -413,7 +413,7 @@ function x11Mock(state) {
             if (/XOpenDisplay/.test(sig)) return () => 0x1000;
             if (/XCloseDisplay/.test(sig)) return () => 1;
             if (/XFlush/.test(sig)) return () => { state.flushes += 1; return 1; };
-            if (/XStringToKeysym/.test(sig)) return () => 0xffe1;
+            if (/XStringToKeysym/.test(sig)) return (sym) => { state.syms?.push(sym); return 0xffe1; };
             if (/XKeysymToKeycode/.test(sig)) return () => 50;
             if (/XDefaultScreen/.test(sig)) return () => 0;
             if (/XDisplayWidth/.test(sig)) return () => 1920;
@@ -470,4 +470,19 @@ test('bounds: у адаптера без size() — честный null', () => 
   const adapter = { available: true, platform: 'test', move() {}, button() {}, key() {}, scroll() {} };
   const ni = createNativeInput({ adapter });
   assert.equal(ni.bounds(), null);
+});
+
+test('x11Adapter: пунктуация, F1–F12 и системные клавиши маппятся в валидные X11 keysym-имена', () => {
+  const state = { motions: [], buttons: [], keys: [], flushes: 0, syms: [] };
+  const ad = buildX11Adapter(x11Mock(state));
+  assert.equal(ad.key('-', true), true);
+  assert.equal(ad.key('.', true), true);
+  assert.equal(ad.key('/', true), true);
+  assert.equal(ad.key('f1', true), true);
+  assert.equal(ad.key('f12', true), true);
+  assert.equal(ad.key('printscreen', true), true);
+  assert.equal(ad.key('insert', true), true);
+  assert.equal(ad.key('capslock', true), true);
+  assert.equal(ad.key('numlock', true), true);
+  assert.deepEqual(state.syms, ['minus', 'period', 'slash', 'F1', 'F12', 'Print', 'Insert', 'Caps_Lock', 'Num_Lock']);
 });

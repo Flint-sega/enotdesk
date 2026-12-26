@@ -30,9 +30,14 @@ test('именованные клавиши: модификаторы с обе�
   assert.equal(keyFromCode('Slash', ','), '/'); // знак на клавише не важен — важен код
 });
 
-test('неизвестные коды → null: F-клавиши и прочее честно не поддерживаются', () => {
-  assert.equal(keyFromCode('F12', 'F12'), null);
-  assert.equal(keyFromCode('CapsLock', 'CapsLock'), null);
+test('неизвестные коды → null; F1–F12 и системные клавиши поддерживаются', () => {
+  assert.equal(keyFromCode('F1', 'F1'), 'f1');
+  assert.equal(keyFromCode('F12', 'F12'), 'f12');
+  assert.equal(keyFromCode('Insert', 'Insert'), 'insert');
+  assert.equal(keyFromCode('CapsLock', 'CapsLock'), 'capslock');
+  assert.equal(keyFromCode('NumLock', 'NumLock'), 'numlock');
+  assert.equal(keyFromCode('PrintScreen', 'PrintScreen'), 'printscreen');
+  assert.equal(keyFromCode('F13', 'F13'), null);
   assert.equal(keyFromCode('MediaPlay', ''), null);
   assert.equal(keyFromCode(undefined, ''), null);
 });
@@ -47,7 +52,9 @@ test('запасной путь без e.code: латиница и именов�
 
 test('каждый результат keyFromCode проходит allowlist протокола', () => {
   const codes = ['KeyA', 'KeyZ', 'Digit5', 'Space', 'Enter', 'Tab', 'Escape', 'Backspace',
-    'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp',
+    'Delete', 'Insert', 'CapsLock', 'NumLock', 'PrintScreen',
+    'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp',
     'PageDown', 'ShiftLeft', 'ControlLeft', 'AltLeft', 'MetaLeft', 'Minus', 'Equal', 'Period',
     'Comma', 'Slash', 'Semicolon', 'Quote', 'BracketLeft', 'BracketRight', 'Backslash', 'Backquote'];
   for (const code of codes) {

@@ -179,6 +179,26 @@ test('operator-window: контракт закалки окна в main.mjs и �
 
   const preload = readFileSync(path.join(dir, '..', 'operator-preload.cjs'), 'utf8');
   const channels = [...preload.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map((m) => m[1]).sort();
-  assert.deepEqual(channels, ['enot-op:credentials-available', 'enot-op:credentials-clear', 'enot-op:credentials-load', 'enot-op:credentials-save']);
-  assert.ok(!/ipcRenderer\.(send|on)\(/.test(preload), 'мост окна оператора — только invoke четырёх каналов');
+  assert.deepEqual(channels, [
+    'enot-op:close-session-window',
+    'enot-op:credentials-available',
+    'enot-op:credentials-clear',
+    'enot-op:credentials-load',
+    'enot-op:credentials-save',
+    'enot-op:open-session-window',
+    'enot-op:set-title',
+    'enot-op:take-session-init',
+  ]);
+  assert.ok(!/ipcRenderer\.(send|on)\(/.test(preload), 'мост окна оператора — только invoke разрешённых каналов');
+  // отдельные окна управления ПК: та же закалка и одноразовая выдача payload по nonce с проверкой отправителя
+  assert.match(main, /ipcMain\.handle\('enot-op:open-session-window', \(e, payload\) => \{\s*operatorGuard\(e\);/);
+  assert.match(main, /ipcMain\.handle\('enot-op:take-session-init', \(e, nonce\) => \{\s*sessionWindowGuard\(e\);/);
+  assert.match(main, /ipcMain\.handle\('enot-op:set-title', \(e, title\) => \{\s*anyOperatorGuard\(e\);/);
+  assert.match(main, /ipcMain\.handle\('enot-op:close-session-window', \(e\) => \{\s*sessionWindowGuard\(e\);/);
+  const sessWinFn = main.slice(main.indexOf('function openOperatorSessionWindow('), main.indexOf('\nasync function offerReloadAfterCrash('));
+  for (const must of [
+    'partition: OPERATOR_PARTITION', 'contextIsolation: true', 'nodeIntegration: false', 'sandbox: true', 'webviewTag: false',
+    "setWindowOpenHandler(() => ({ action: 'deny' }))", "'will-navigate'", "'will-redirect'", "'will-attach-webview'",
+    "'will-frame-navigate'", 'pendingSessionPayloads.delete(nonce)',
+  ]) assert.ok(sessWinFn.includes(must) || main.includes(must), `окно управления ПК: ${must}`);
 });

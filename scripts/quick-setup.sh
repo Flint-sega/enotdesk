@@ -869,14 +869,14 @@ tarball_url() {
   if [ "$VERSION" = "latest" ]; then
     printf 'https://github.com/%s/releases/latest/download/enotdesk-server.tar.gz' "$REPO"
   else
-    printf 'https://github.com/%s/releases/%s/download/enotdesk-server.tar.gz' "$REPO" "$VERSION"
+    printf 'https://github.com/%s/releases/download/%s/enotdesk-server.tar.gz' "$REPO" "$VERSION"
   fi
 }
 checksums_url() {
   if [ "$VERSION" = "latest" ]; then
     printf 'https://github.com/%s/releases/latest/download/checksums-sha256.txt' "$REPO"
   else
-    printf 'https://github.com/%s/releases/%s/download/checksums-sha256.txt' "$REPO" "$VERSION"
+    printf 'https://github.com/%s/releases/download/%s/checksums-sha256.txt' "$REPO" "$VERSION"
   fi
 }
 raw_base() {

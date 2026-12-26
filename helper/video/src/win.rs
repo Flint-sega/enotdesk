@@ -71,7 +71,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    mouse_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    BlockInput, mouse_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
@@ -351,6 +351,9 @@ pub struct Capture {
     ctx: ID3D11DeviceContext,
     output: IDXGIOutput,
     pub wic: Wic,
+    pub monitor_count: u32,
+    pub monitor_index: u32,
+    pub monitor_rect: (i32, i32, i32, i32),
 }
 
 pub struct Dup {
@@ -384,6 +387,10 @@ pub enum Grab {
 
 impl Capture {
     pub fn new() -> Result<Capture, String> {
+        Self::new_for_monitor(0)
+    }
+
+    pub fn new_for_monitor(monitor_index: u32) -> Result<Capture, String> {
         unsafe {
             // 0.58 returns the raw HRESULT here (S_FALSE / already-initialized
             // is a success code and passes through).
@@ -394,11 +401,10 @@ impl Capture {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
 
-            // Primary output = the attached output whose desktop coordinates
-            // contain (0,0); fall back to the first attached output (covers
-            // machines where no output claims the origin).
-            let mut primary: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
-            let mut fallback: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
+            // Collect every attached output; put the primary (0,0) at index 0
+            // so monitor 0 always matches the previous single-monitor behavior.
+            let mut outputs: Vec<(IDXGIAdapter1, IDXGIOutput, (i32, i32, i32, i32))> = Vec::new();
+            let mut primary_pos: Option<usize> = None;
             let mut ai = 0u32;
             loop {
                 let ad = match factory.EnumAdapters1(ai) {
@@ -413,12 +419,11 @@ impl Capture {
                             if let Ok(d) = o.GetDesc() {
                                 if d.AttachedToDesktop.as_bool() {
                                     let r = d.DesktopCoordinates;
-                                    if r.left == 0 && r.top == 0 && primary.is_none() {
-                                        primary = Some((ad.clone(), o.clone()));
+                                    let rect = (r.left, r.top, r.right, r.bottom);
+                                    if r.left == 0 && r.top == 0 && primary_pos.is_none() {
+                                        primary_pos = Some(outputs.len());
                                     }
-                                    if fallback.is_none() {
-                                        fallback = Some((ad.clone(), o));
-                                    }
+                                    outputs.push((ad.clone(), o, rect));
                                 }
                             }
                         }
@@ -429,9 +434,18 @@ impl Capture {
                 }
                 ai += 1;
             }
-            let (adapter, output) = primary
-                .or(fallback)
-                .ok_or("no attached display output found")?;
+            if outputs.is_empty() {
+                return Err("no attached display output found".into());
+            }
+            if let Some(pos) = primary_pos {
+                if pos > 0 {
+                    let pri = outputs.remove(pos);
+                    outputs.insert(0, pri);
+                }
+            }
+            let monitor_count = outputs.len() as u32;
+            let idx = (monitor_index as usize).min(outputs.len() - 1);
+            let (adapter, output, monitor_rect) = outputs.swap_remove(idx);
 
             let mut device: Option<ID3D11Device> = None;
             let mut ctx: Option<ID3D11DeviceContext> = None;
@@ -455,6 +469,9 @@ impl Capture {
                 ctx,
                 output,
                 wic: Wic::new()?,
+                monitor_count,
+                monitor_index: idx as u32,
+                monitor_rect,
             })
         }
     }
@@ -1100,6 +1117,86 @@ pub fn mouse_move_cursor(x01: f64, y01: f64) -> (bool, String) {
             Ok(()) => (true, String::new()),
             Err(_) => (false, gle_text()),
         }
+    }
+}
+
+/// Map normalized [0..1] coordinates onto the currently captured monitor rectangle.
+/// Falls back to primary monitor when no monitor rectangle has been recorded yet.
+pub fn mouse_move_cursor_in(x01: f64, y01: f64, rect: (i32, i32, i32, i32)) -> (bool, String) {
+    let w = rect.2 - rect.0;
+    let h = rect.3 - rect.1;
+    if w <= 0 || h <= 0 {
+        return mouse_move_cursor(x01, y01);
+    }
+    let nx = x01.clamp(0.0, 1.0);
+    let ny = y01.clamp(0.0, 1.0);
+    let max_x = (w - 1).max(0) as f64;
+    let max_y = (h - 1).max(0) as f64;
+    let x_px = rect.0 as f64 + (nx * max_x).round();
+    let y_px = rect.1 as f64 + (ny * max_y).round();
+    unsafe {
+        match SetCursorPos(x_px as i32, y_px as i32) {
+            Ok(()) => (true, String::new()),
+            Err(_) => (false, gle_text()),
+        }
+    }
+}
+
+/// Block or unblock physical mouse/keyboard input on the remote machine.
+/// Fails honestly when the helper lacks the required privilege / desktop access.
+pub fn block_input(enabled: bool) -> (bool, String) {
+    unsafe {
+        match BlockInput(enabled) {
+            Ok(()) => (true, String::new()),
+            Err(_) => (false, gle_text()),
+        }
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn LockWorkStation() -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(name: *const u16, file: *mut core::ffi::c_void, flags: u32) -> *mut core::ffi::c_void;
+    fn GetProcAddress(module: *mut core::ffi::c_void, proc_name: *const u8) -> *const core::ffi::c_void;
+    fn FreeLibrary(module: *mut core::ffi::c_void) -> i32;
+}
+
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+/// Lock the active console workstation (Win+L equivalent).
+pub fn lock_workstation() -> (bool, String) {
+    unsafe {
+        if LockWorkStation() != 0 {
+            (true, String::new())
+        } else {
+            (false, gle_text())
+        }
+    }
+}
+
+/// Simulate Ctrl+Alt+Del (Secure Attention Sequence) via System32\sas.dll!SendSAS(FALSE).
+/// Dynamically loaded strictly from System32 so SYSTEM cannot suffer DLL search-order hijacking.
+pub fn send_sas() -> (bool, String) {
+    let dll: Vec<u16> = "sas.dll\0".encode_utf16().collect();
+    unsafe {
+        let hmod = LoadLibraryExW(dll.as_ptr(), core::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if hmod.is_null() {
+            return (false, format!("sas.dll load failed {}", gle_text()));
+        }
+        let proc = GetProcAddress(hmod, b"SendSAS\0".as_ptr());
+        if proc.is_null() {
+            let err = format!("SendSAS missing {}", gle_text());
+            let _ = FreeLibrary(hmod);
+            return (false, err);
+        }
+        let send_sas_fn: extern "system" fn(i32) = core::mem::transmute(proc);
+        send_sas_fn(0); // FALSE = called from a service / SYSTEM helper
+        let _ = FreeLibrary(hmod);
+        (true, String::new())
     }
 }
 

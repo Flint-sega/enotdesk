@@ -38,15 +38,16 @@ export function createAgentApi({ baseUrl, fetchImpl = fetch } = {}) {
   return {
     register: ({ code, name, os, version }) => call('/agent/register', { method: 'POST', body: { code, name, os, version } }),
     session: (token) => call('/agent/session', { token }),
-    heartbeat: (token, inventory, toastResult, wakeResult) => call('/agent/heartbeat', {
+    heartbeat: (token, inventory, toastResult, wakeResult, powerResult) => call('/agent/heartbeat', {
       method: 'POST',
       token,
       // без инвентаря и результатов — тело не отправляется вовсе (старые серверы не заметят)
-      ...((inventory !== undefined || toastResult !== undefined || wakeResult !== undefined) ? {
+      ...((inventory !== undefined || toastResult !== undefined || wakeResult !== undefined || powerResult !== undefined) ? {
         body: {
           ...(inventory !== undefined ? { inventory } : {}),
           ...(toastResult !== undefined ? { toastResult } : {}),
           ...(wakeResult !== undefined ? { wakeResult } : {}),
+          ...(powerResult !== undefined ? { powerResult } : {}),
         },
       } : {}),
     }),
@@ -91,7 +92,7 @@ export function createIceServersFetcher({ api, tokenLoad, timeoutMs = 5000 }) {
 
 export const NOTICE_TIMEOUT_SEC = 60;
 
-export function createAgent({ api, signal, native, policy, termHost, rtc, notify, services, video, inputSink, noticeText }) {
+export function createAgent({ api, signal, native, policy, termHost, rtc, notify, services, video, inputSink, noticeText, power }) {
   const missing = !api || typeof api.register !== 'function' || typeof api.session !== 'function'
     || typeof api.heartbeat !== 'function' || typeof api.decision !== 'function' ? 'api (register/session/heartbeat/decision)'
     : typeof signal !== 'function' ? 'signal (фабрика сигнальных клиентов)'
@@ -122,6 +123,8 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
   // Toast (R08): показчик сообщений с машины (notify.mjs) может отсутствовать —
   // тогда запрос честно отвечает 'notify-unavailable', оператор не ждёт впустую.
   const showToast = typeof notify === 'function' ? notify : null;
+  // Команды питания (lock / reboot): исполнитель задаётся платформой; без него честный отказ.
+  const runPower = typeof power === 'function' ? power : null;
   // ADR 0037 (Р5): человек за компьютером видит, что к машине подключились, и
   // когда сеанс закончился. noticeText(kind, {operator, reason}) — строка из
   // словаря main; нет показчика или текста — честно молчим (сеанс не зависит).
@@ -159,6 +162,7 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
   // только при сетевом сбое; потолок очереди — старшие теряются (не копим).
   const toastResults = [];
   const wakeResults = [];
+  const powerResults = [];
 
   // WoL (v0.6): курьерская задача от сервера — magic packet на все MAC цели.
   // Отправка не блокирует heartbeat; результат уезжает следующим beat-ом
@@ -208,6 +212,26 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
         .catch(() => settle({ ok: false, reason: 'notify-unavailable' }));
     } catch {
       settle({ ok: false, reason: 'notify-unavailable' });
+      return Promise.resolve();
+    }
+  }
+
+  function deliverPower(cmd) {
+    const settle = (res) => {
+      const entry = {
+        id: cmd.id,
+        ok: res?.ok === true,
+        ...(res && typeof res.reason === 'string' && res.reason ? { reason: res.reason.slice(0, 60) } : {}),
+      };
+      if (powerResults.length >= 16) powerResults.shift();
+      powerResults.push(entry);
+    };
+    try {
+      return Promise.resolve(runPower ? runPower(cmd.action) : { ok: false, reason: 'power-unavailable' })
+        .then(settle)
+        .catch(() => settle({ ok: false, reason: 'power-failed' }));
+    } catch {
+      settle({ ok: false, reason: 'power-failed' });
       return Promise.resolve();
     }
   }
@@ -327,6 +351,8 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
     };
     const gatedInputChannel = (ch, op) => ({
       label: ch.label,
+      get readyState() { return ch.readyState; },
+      send(data) { return ch.send?.(data); },
       get onmessage() { return ch.onmessage; },
       set onmessage(cb) {
         ch.onmessage = (m) => {
@@ -677,10 +703,12 @@ const unsubscribe = client.onMessage((msg) => {
             // из-за сети — повторится следующим beat-ом (остаётся в очереди).
             const toastResult = toastResults.length ? toastResults[0] : undefined;
             const wakeResult = wakeResults.length ? wakeResults[0] : undefined;
-            return api.heartbeat(token, inventory, toastResult, wakeResult).then((r) => {
+            const powerResult = powerResults.length ? powerResults[0] : undefined;
+            return api.heartbeat(token, inventory, toastResult, wakeResult, powerResult).then((r) => {
               if (r.status === 200) {
                 if (toastResult) toastResults.shift(); // сервер принял — не повторяем
                 if (wakeResult) wakeResults.shift();
+                if (powerResult) powerResults.shift();
                 const toast = r.body?.toast;
                 if (toast && typeof toast.id === 'string' && typeof toast.text === 'string') {
                   void deliverToast(toast);
@@ -689,6 +717,10 @@ const unsubscribe = client.onMessage((msg) => {
                 const wake = r.body?.wake;
                 if (wake && typeof wake.id === 'string' && Array.isArray(wake.macs)) {
                   void deliverWake(wake);
+                }
+                const pow = r.body?.power;
+                if (pow && typeof pow.id === 'string' && ['lock', 'reboot'].includes(pow.action)) {
+                  void deliverPower(pow);
                 }
               }
               if (r.status === 401) revoke('Токен машины отозван (heartbeat 401)');

@@ -144,11 +144,17 @@
 |---|---|
 | `move` | `x`, `y` — доли экрана 0…1 |
 | `button` | `button`: left/right/middle, `down`, `x`/`y` (необязательно) |
-| `key` | `key` из allowlist (`INPUT_KEYS` в `client/lib/protocol.mjs`; физические клавиши, не символы), `down` |
+| `key` | `key` из allowlist (`INPUT_KEYS` в `client/lib/protocol.mjs`: буквы, цифры, знаки, навигация, модификаторы, `f1`–`f12`, `insert`, `capslock`, `numlock`, `printscreen`), `down` |
 | `scroll` | `dx`, `dy` — строки, по модулю до 1000 |
 
-Кроме событий оператор по `input` шлёт `{quality: high|medium|low}` (пресет видео машины) и
-`{display: on|off}` (приватность: погасить или включить монитор машины Windows через видеохелпер).
+Кроме событий оператор по `input` шлёт команды окна управления ПК:
+- `{quality: "auto"|"high"|"medium"|"low"}` — пресет качества видео (в attended — потолок битрейта, в машине Windows — параметры видеохелпера);
+- `{display: "on"|"off"}` — приватность (погасить или включить монитор машины Windows через видеохелпер);
+- `{blockInput: true|false}` — блокировка локального ввода пользователя на машине Windows (автоматически снимается при завершении сеанса);
+- `{cmd: "sas"}` / `{cmd: "lock"}` — `Ctrl+Alt+Del` (`SendSAS`) и блокировка экрана машины Windows;
+- `{monitor: 0..15}` (машина Windows) и `{type: "select-display", id}` (attended) — переключение монитора захвата.
+
+Хост отвечает по тому же каналу `input` сообщениями `{type: "displays-list", displays, activeId}` (список экранов в attended) и `{type: "action-result", action, ok, reason?}` (честный исход команды без фейкового успеха). Команды питания машины вне или внутри сеанса (`lock`, `reboot`) идут через `POST /api/v1/machines/:id/power` (RBAC `admin`/`operator`, обязательный аудит `machine.power`, доставка через `/api/v1/agent/heartbeat`).
 
 ### 6.2. Управление при нескольких операторах (ADR 0030, 0035)
 

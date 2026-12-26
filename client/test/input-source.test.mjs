@@ -163,10 +163,10 @@ test('клавиша вне allowlist-кода не отправляется, с
     keys: INPUT_KEYS, throttleMs: 0, onUnsupported: (k) => unsupported.push(k),
   });
   video.dispatch(ev('pointerenter'));
-  document.dispatch(ev('keydown', { code: 'F5', key: 'F5' }));
-  document.dispatch(ev('keyup', { code: 'F5', key: 'F5' }));
+  document.dispatch(ev('keydown', { code: 'F13', key: 'F13' }));
+  document.dispatch(ev('keyup', { code: 'F13', key: 'F13' }));
   assert.deepEqual(sent, []);
-  assert.deepEqual(unsupported, ['F5', 'F5']);
+  assert.deepEqual(unsupported, ['F13', 'F13']);
 });
 
 test('клавиша, запрещённая переданным набором keys, не отправляется', () => {

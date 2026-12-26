@@ -19,7 +19,8 @@ const teamJs = readSrc('team.js'); // UI команды (admin): свои id/к�
 const recordsJs = readSrc('records.js'); // B6 этап 1: адресная книга, история, журнал, CSV
 const accountJs = readSrc('account.js'); // B6 этап 3: смена пароля и 2FA (перенос из desktop)
 const resumeJs = readSrc('machine-resume.mjs'); // RV-02-3: решение о повторном оффере machine-сеанса
-const allJs = `${operatorJs}\n${inputJs}\n${teamJs}\n${recordsJs}\n${accountJs}\n${resumeJs}`;
+const remoteToolsJs = readSrc('remote-tools.mjs'); // инструменты окна управления ПК
+const allJs = `${operatorJs}\n${inputJs}\n${teamJs}\n${recordsJs}\n${accountJs}\n${resumeJs}\n${remoteToolsJs}`;
 
 import ru from '../locales/ru.mjs';
 import en from '../locales/en.mjs';
@@ -216,7 +217,7 @@ test('web/*.mjs: панель машин — admin и operator, управлен
   const allowed = [
     /^'\/machines'$/, // «Добавить машину»: POST /machines → одноразовый код
     /^`\/machines\?[^`]*`$/, // список с пагинацией limit/offset
-    /^`\/machines\/\$\{[^`]+\}\/(claim|pin|pin\/unlock|revoke|toast|wol)`$/, // действия одной машины
+    /^`\/machines\/\$\{[^`]+\}\/(claim|pin|pin\/unlock|revoke|toast|wol|power)`$/, // действия одной машины
     /^`\/machines\/\$\{[^`]+\}`$/, // GET/DELETE одной машины
   ];
   for (const p of machinePaths) {
@@ -463,4 +464,25 @@ test('помощь по ссылке: выключатель панели при
   // чужое сообщение вкладки меняет только видимость формы, и только с логическим значением
   assert.match(code, /e\.data\?\.type === 'guest-help' && typeof e\.data\.enabled === 'boolean'\) setGuestHelp\(e\.data\.enabled\)/);
   assert.match(teamJs, /else onGuestHelpChange\(box\.checked === true\);/, 'панель сообщает странице только после ответа 200');
+});
+
+test('отдельное окно управления ПК и панель инструментов Neon Emerald: безопасная передача и ключевые элементы', () => {
+  for (const id of [
+    'session-toolbar', 'btn-toolbar-toggle', 'btn-toolbar-reveal', 'session-target-title',
+    'btn-stats-popover', 'stats-popover', 'monitor-bar',
+    'btn-menu-display', 'menu-display', 'btn-scale-fit', 'btn-scale-original', 'toggle-local-cursor', 'btn-block-input',
+    'btn-menu-actions', 'menu-actions', 'combo-list', 'type-text-input', 'btn-type-text',
+    'power-menu-group', 'btn-power-lock', 'btn-power-reboot',
+    'btn-soft-keys', 'soft-keys-bar', 'btn-soft-keys-close',
+    'btn-screenshot', 'btn-record', 'op-rec-badge',
+    'session-drawer', 'btn-drawer-chat', 'btn-drawer-files', 'btn-drawer-clip', 'btn-drawer-term', 'btn-drawer-participants', 'btn-drawer-close',
+    'op-ended', 'btn-close-window',
+  ]) {
+    assert.ok(new RegExp(`id="${id}"`).test(html), `окно управления ПК: нет id «${id}»`);
+  }
+  assert.match(operatorJs, /desk\?\.openSessionWindow/, 'desktop открывает отдельное окно управления ПК через мост');
+  assert.match(operatorJs, /desk\?\.takeSessionWindowInit/, 'дочернее окно забирает init-payload один раз по nonce');
+  assert.match(operatorJs, /ev\.origin !== location\.origin \|\| ev\.source !== window\.opener/, 'browser popup проверяет origin и source opener-а');
+  assert.match(operatorJs, /document\.body\.classList\.toggle\('session-window', sessionActive\)/, 'полноразмерный режим окна управления');
+  assert.match(operatorJs, /window\.confirm\(t\(confirmKey\)\)/, 'команды питания машины требуют подтверждения');
 });

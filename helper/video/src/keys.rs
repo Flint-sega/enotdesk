@@ -47,23 +47,39 @@ pub fn key_vk(name: &str) -> Option<(u8, bool)> {
 
     // Multi-character names from INPUT_KEYS.
     let (vk, ext) = match k.as_str() {
-        "space" => (0x20, false),     // VK_SPACE
-        "enter" => (0x0D, false),     // VK_RETURN
-        "tab" => (0x09, false),       // VK_TAB
-        "escape" => (0x1B, false),    // VK_ESCAPE
-        "backspace" => (0x08, false), // VK_BACK
-        "delete" => (0x2E, true),     // VK_DELETE (extended)
-        "arrowup" => (0x26, true),    // VK_UP
-        "arrowdown" => (0x28, true),  // VK_DOWN
-        "arrowleft" => (0x25, true),  // VK_LEFT
-        "arrowright" => (0x27, true), // VK_RIGHT
-        "home" => (0x24, true),       // VK_HOME
-        "end" => (0x23, true),        // VK_END
-        "pageup" => (0x21, true),     // VK_PRIOR
-        "pagedown" => (0x22, true),   // VK_NEXT
-        "shift" => (0x10, false),     // VK_SHIFT (generic)
-        "control" => (0x11, false),   // VK_CONTROL (generic)
-        "alt" => (0x12, false),       // VK_MENU
+        "space" => (0x20, false),      // VK_SPACE
+        "enter" => (0x0D, false),      // VK_RETURN
+        "tab" => (0x09, false),        // VK_TAB
+        "escape" => (0x1B, false),     // VK_ESCAPE
+        "backspace" => (0x08, false),  // VK_BACK
+        "delete" => (0x2E, true),      // VK_DELETE (extended)
+        "insert" => (0x2D, true),      // VK_INSERT (extended)
+        "capslock" => (0x14, false),   // VK_CAPITAL
+        "numlock" => (0x90, true),     // VK_NUMLOCK (extended)
+        "printscreen" => (0x2C, true), // VK_SNAPSHOT (extended)
+        "f1" => (0x70, false),         // VK_F1..VK_F12
+        "f2" => (0x71, false),
+        "f3" => (0x72, false),
+        "f4" => (0x73, false),
+        "f5" => (0x74, false),
+        "f6" => (0x75, false),
+        "f7" => (0x76, false),
+        "f8" => (0x77, false),
+        "f9" => (0x78, false),
+        "f10" => (0x79, false),
+        "f11" => (0x7A, false),
+        "f12" => (0x7B, false),
+        "arrowup" => (0x26, true),     // VK_UP
+        "arrowdown" => (0x28, true),   // VK_DOWN
+        "arrowleft" => (0x25, true),   // VK_LEFT
+        "arrowright" => (0x27, true),  // VK_RIGHT
+        "home" => (0x24, true),        // VK_HOME
+        "end" => (0x23, true),         // VK_END
+        "pageup" => (0x21, true),      // VK_PRIOR
+        "pagedown" => (0x22, true),    // VK_NEXT
+        "shift" => (0x10, false),      // VK_SHIFT (generic)
+        "control" => (0x11, false),    // VK_CONTROL (generic)
+        "alt" => (0x12, false),        // VK_MENU
         // Protocol has one "meta"; we send the LEFT Windows key (0x5B). The
         // right key (0x5C) would need the extended flag and behaves identically.
         "meta" => (0x5B, false), // VK_LWIN

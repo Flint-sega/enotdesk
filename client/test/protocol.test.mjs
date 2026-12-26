@@ -38,8 +38,12 @@ test('validateInputEvent: кнопки вне enum и клавиши вне allo
   // `||`→`&&` в условии проходит мимо тестов)
   assert.equal(validateInputEvent({ type: 'button', button: 'left', down: true, x: 0.5 }).ok, false);
   assert.equal(validateInputEvent({ type: 'button', button: 'left', down: true, y: 0.5 }).ok, false);
+  // расширенные системные клавиши (F1–F12, Insert, CapsLock, NumLock, PrintScreen) разрешены
+  assert.equal(validateInputEvent({ type: 'key', key: 'F12', down: true }).ok, true);
+  assert.equal(validateInputEvent({ type: 'key', key: 'printscreen', down: true }).ok, true);
+  assert.equal(validateInputEvent({ type: 'key', key: 'insert', down: true }).ok, true);
   // произвольные клавиши/сканкоды запрещены контрактом
-  assert.equal(validateInputEvent({ type: 'key', key: 'F12', down: true }).ok, false);
+  assert.equal(validateInputEvent({ type: 'key', key: 'F13', down: true }).ok, false);
   assert.equal(validateInputEvent({ type: 'key', key: 'a; rm -rf /', down: true }).ok, false);
   assert.equal(validateInputEvent({ type: 'key', key: 'KeyA', down: true }).ok, false);
   assert.equal(validateInputEvent({ type: 'scancode', code: 30 }).ok, false);

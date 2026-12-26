@@ -20,6 +20,10 @@ import { createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS } from './machi
 import { bindTeam, teamRoute } from './team.js';
 import { bindRecords } from './records.js';
 import { bindAccount } from './account.js';
+import {
+  comboToKeyEvents, textToKeyEvents, extractDetailedStats,
+  scaleModeClasses, makeCaptureFilename, SOFT_KEY_GROUPS,
+} from './remote-tools.mjs';
 
 // Свой файл клиенту уходит только после его «Принять» (решение владельца 25.10):
 // meta — сразу, куски — по file-accept; агент машины принимает сам и отвечает сразу.
@@ -111,9 +115,18 @@ async function api(method, path, body) {
   // токен (рестарт с ротацией, смена пароля) — то же самое. Честно возвращаем
   // на форму входа вместо непонятного «Требуется авторизация» в форме.
   if (res.status === 401 && hadToken) {
-    forgetSession();
-    showOnly('view-login');
-    text($('login-error'), t('web.session.expired'));
+    stopMedia();
+    if (ws) { try { ws.close(1000, 'expired'); } catch { /* уже закрыт */ } ws = null; }
+    state.connect = null;
+    if (isChildSessionWindow) {
+      token = null;
+      text($('op-ended-reason'), t('web.session.expired'));
+      showOnly('op-ended');
+    } else {
+      forgetSession();
+      showOnly('view-login');
+      text($('login-error'), t('web.session.expired'));
+    }
   }
   const json = await res.json().catch(() => null);
   // ADR 0037 (Р11): админу без обязательной 2FA сервер отвечает totp_setup_required —
@@ -135,6 +148,22 @@ let keyErrorReset = null;
 // каждый второй сеанс на той же странице дублирует ввод (ревью GLM-5.3 v0.3.0)
 let inputDetach = null;
 let privacyDimmed = false; // privacy MVP (v0.6): экран машины погашен
+let remoteInputBlocked = false;
+let isChildSessionWindow = false;
+let currentTargetName = '';
+let currentUserName = '';
+let activeScaleMode = 'fit';
+let activeDrawerTab = null;
+let unreadChatCount = 0;
+let prevStatsSample = null;
+let actionToastTimer = null;
+let activeRecorder = null;
+let recordingTimer = null;
+let recordingStartedAt = 0;
+let typeTextEpoch = 0;
+let typeTextRunning = false;
+let lastMachineMonitorsKey = '';
+const latchedModifiers = new Set();
 // оффер/ответ в полёте: replay 'approved' при переподключении не должен собрать второй pc
 let offerStarting = false;
 // RV-02-3: восстановление экрана machine-сеанса — решение принимает machine-resume.mjs
@@ -312,7 +341,7 @@ function resetKeyboardMode() {
 
 // ---- состояния страницы ----
 
-const VIEWS = ['view-login', 'view-denied', 'view-connect', 'view-machines', 'view-team', 'view-contacts', 'view-history', 'view-audit', 'view-account', 'op-waiting', 'op-reconnect', 'op-remote'];
+const VIEWS = ['view-login', 'view-denied', 'view-connect', 'view-machines', 'view-team', 'view-contacts', 'view-history', 'view-audit', 'view-account', 'op-waiting', 'op-reconnect', 'op-remote', 'op-ended'];
 // Рабочий стол (20.10): подключение к клиенту слева, разделы — вкладками в
 // отдельном блоке справа. Пока открыт любой из них, левый блок подключения
 // остаётся на месте у ролей, которые подключаются; правый блок помнит вкладку.
@@ -332,6 +361,8 @@ function showOnly(...ids) {
   }
   (inWorkspace ? show : hide)($('workspace'));
   $('workspace')?.classList.toggle('no-connect', !withConnect);
+  const sessionActive = isChildSessionWindow || ids.includes('op-remote');
+  document.body.classList.toggle('session-window', sessionActive);
   if (panel) lastPanel = panel;
   for (const [view, tab] of Object.entries(PANEL_TAB)) {
     const el = $(tab);
@@ -365,9 +396,15 @@ function showConnectForm(message) {
   state.connect = null;
   pendingClip = null;
   hide($('btn-op-clip-paste')); // текст сеанса не переживает сеанс
+  hide($('clip-ready-dot'));
   hideJoinCard(); // G1: пароль сеанса для коллег не переживает сеанс
-  showOnly(wasGuest ? 'view-login' : 'view-connect');
-  if (message) text($(wasGuest ? 'guest-error' : 'conn-error'), message);
+  if (isChildSessionWindow) {
+    text($('op-ended-reason'), message || t('op.end.ended'));
+    showOnly('op-ended');
+  } else {
+    showOnly(wasGuest ? 'view-login' : 'view-connect');
+    text($(wasGuest ? 'guest-error' : 'conn-error'), message || '');
+  }
   hide($('op-term')); // панель терминала живёт только внутри сеанса
   hide($('btn-term-retry'));
   text($('op-term-out'), '');
@@ -376,15 +413,32 @@ function showConnectForm(message) {
   text($('session-timer'), '');
 }
 
+function closeChildSessionWindow() {
+  if (!isChildSessionWindow) return;
+  if (desk?.closeCurrentWindow) void desk.closeCurrentWindow();
+  else window.close();
+}
+
 function leaveSession(reason, message) {
   const { sessionId } = state.connect ?? {};
   const guest = state.connect?.guest === true;
   const closingSocket = ws;
+  const wasRecording = Boolean(activeRecorder && activeRecorder.state !== 'inactive');
   const ending = sessionId ? api('POST', `/sessions/${encodeURIComponent(sessionId)}/end`).catch(() => {}) : null;
   ws = null;
+  // При активной записи оставляем окно на #op-ended, чтобы асинхронный onstop и
+  // диалог сохранения .webm успели отработать без потери файла.
+  const autoClose = isChildSessionWindow && !wasRecording && (reason === 'end' || reason === 'cancel');
   showConnectForm(message);
-  if (ending && !guest) void ending.finally(() => closingSocket?.close(1000, reason));
-  else closingSocket?.close(1000, reason);
+  if (ending && !guest) {
+    void ending.finally(() => {
+      closingSocket?.close(1000, reason);
+      if (autoClose) closeChildSessionWindow();
+    });
+  } else {
+    closingSocket?.close(1000, reason);
+    if (autoClose) closeChildSessionWindow();
+  }
 }
 
 function stopMedia() {
@@ -393,6 +447,13 @@ function stopMedia() {
   // (ревью v0.4.3 — найдено конфирмером рантайм-прогоном)
   inputDetach?.detach?.();
   inputDetach = null;
+  typeTextEpoch += 1;
+  typeTextRunning = false;
+  lastMachineMonitorsKey = '';
+  stopRecordingIfActive();
+  releaseAllSoftModifiers();
+  closeAllPopovers();
+  closeDrawer();
   try { state.dc?.close(); } catch { /* уже закрыт */ }
   for (const ch of Object.values(state.dcs ?? {})) { try { ch.close(); } catch { /* уже закрыт */ } }
   try { state.pc?.close(); } catch { /* уже закрыт */ }
@@ -406,8 +467,27 @@ function stopMedia() {
   showHostHidden(false); // подпись «скрыл экран» — тоже
   privacyDimmed = false;
   hide($('btn-privacy')); // privacy-кнопка не переживает сеанс
+  setRemoteInputBlocked(false);
+  hide($('btn-block-input'));
+  hide($('power-menu-group'));
+  hide($('btn-drawer-term'));
+  hide($('monitor-bar'));
+  $('monitor-bar')?.replaceChildren();
+  hide($('soft-keys-bar'));
+  $('btn-soft-keys')?.setAttribute('aria-expanded', 'false');
+  $('btn-soft-keys')?.classList.remove('active');
+  setToolbarCollapsed(false);
+  setScaleMode('fit');
+  const lc = $('toggle-local-cursor');
+  if (lc) lc.checked = true;
+  $('remote-video')?.classList.remove('cursor-hidden');
+  unreadChatCount = 0;
+  updateChatBadge();
+  hide($('clip-ready-dot'));
+  prevStatsSample = null;
+  resetDetailedStats();
   const qp = $('quality-preset'); // пресет качества тоже не переживает сеанс
-  if (qp) qp.value = '';
+  if (qp) qp.value = 'auto';
   hide(qp);
   resetKeyboardMode(); // индикатор клавиш не переживает сеанс
   setControl(null); // статус управления не переживает сеанс (W-C4)
@@ -432,7 +512,8 @@ function startTimers(pc) {
   stopQualityTimer();
   qualityTimer = setInterval(async () => {
     try {
-      const summary = summarizeStats(await pc.getStats());
+      const report = await pc.getStats();
+      const summary = summarizeStats(report);
       if (pc.connectionState === 'connected') {
         // статус видео-хелпера живёт ПОВЕРХ качества (v0.6, ADR 0027):
         // ошибка видео не должна затираться таймером через 2 секунды.
@@ -442,6 +523,7 @@ function startTimers(pc) {
         const checking = Boolean(state.connect?.machineId) && linkWatch.unconfirmed({ rttMs: summary?.rttMs });
         const quality = checking ? t('op.checkingLink') : formatQuality(t('status.connected'), summary);
         showStatus(videoNote ? `${videoNote} · ${quality}` : quality);
+        updateDetailedStats(report);
       }
     } catch { /* соединение закрывается — не критично */ }
   }, 2000);
@@ -627,6 +709,7 @@ async function doOperatorAnswer(offerSdp) {
         }, { keys: new Set(INPUT_KEYS), onUnsupported: showKeyError, onVideoPointerDown: blurOperatorField, onKeyboardRoute: setKeyboardMode });
       };
       if (state.dc.readyState === 'open') state.dc.onopen();
+      show($('quality-preset'));
     } else if (ch.label === 'chat') {
       ch.onmessage = (m) => {
         const msg = parseChatMessage(m.data);
@@ -690,7 +773,11 @@ async function machineOffer() {
     privacyDimmed = false;
     text($('btn-privacy'), t('web.privacy.off'));
     show($('btn-privacy'));
-    show($('quality-preset')); // пресет качества — только в machine-сеансе
+    setRemoteInputBlocked(false);
+    show($('btn-block-input'));
+    show($('power-menu-group'));
+    show($('btn-drawer-term'));
+    show($('quality-preset')); // пресет качества доступен и в machine-, и в attended-сеансе
     state.dcs = { term: termCh, chat: chatCh, file: fileCh, input: inputCh };
     pc.ontrack = (e) => {
       // ADR 0027: агент отвечает replaceTrack'ом на transceiver без трека —
@@ -750,7 +837,435 @@ function wireControlChannel(ch) {
     if (msg.type === 'input-grant') setControl(msg.granted === true);
     else if (msg.type === 'session-info' && msg.video === false) setVideoStatus(t('op.videoSlotsFull'));
     else if (msg.type === 'participants') renderParticipants(msg);
+    else if (msg.type === 'displays-list') renderAttendedMonitors(msg);
+    else if (msg.type === 'action-result') handleActionResult(msg);
   };
+}
+
+// ---- инструменты окна управления ПК (RuDesktop-паритет в Neon Emerald) ----
+
+function setSessionTarget(label) {
+  currentTargetName = typeof label === 'string' && label.trim() ? label.trim() : (state.connect?.sessionId ?? 'EnotDesk');
+  text($('session-target-title'), currentTargetName);
+  const fullTitle = `EnotDesk — ${currentTargetName}`;
+  document.title = fullTitle;
+  if (isChildSessionWindow && desk?.setWindowTitle) void desk.setWindowTitle(fullTitle);
+}
+
+function showActionToast(message) {
+  const el = $('op-action-toast');
+  if (!el || !message) return;
+  text(el, message);
+  show(el);
+  clearTimeout(actionToastTimer);
+  actionToastTimer = setTimeout(() => { hide(el); text(el, ''); }, 3200);
+}
+
+function setRemoteInputBlocked(blocked) {
+  remoteInputBlocked = blocked === true;
+  const btn = $('btn-block-input');
+  if (btn) {
+    text(btn, t(remoteInputBlocked ? 'web.tools.blockInputOn' : 'web.tools.blockInput'));
+    btn.classList.toggle('active', remoteInputBlocked);
+  }
+  (remoteInputBlocked ? show : hide)($('op-input-blocked-badge'));
+}
+
+function handleActionResult(msg) {
+  if (msg.ok === false) {
+    showActionToast(t('web.tools.actionUnsupported', { reason: msg.reason || '?' }));
+    return;
+  }
+  // Для block-input источником правды о фактическом состоянии служит helperInputBlocked
+  // из status_json хелпера (не оптимистичный флаг до вызова BlockInput).
+  if (msg.action === 'block-input' || msg.action === 'sas' || msg.action === 'lock' || msg.action === 'monitor' || msg.action === 'select-display') {
+    showActionToast(t('web.tools.actionSent'));
+  }
+}
+
+function setScaleMode(mode) {
+  activeScaleMode = ['fit', 'original', 'fill'].includes(mode) ? mode : 'fit';
+  const classes = scaleModeClasses(activeScaleMode);
+  const video = $('remote-video');
+  const box = $('video-box');
+  video?.classList.toggle('fit-cover', classes.cover);
+  video?.classList.toggle('fit-original', classes.original);
+  box?.classList.toggle('scale-original', classes.original);
+  $('btn-scale-fit')?.classList.toggle('active', activeScaleMode === 'fit');
+  $('btn-scale-original')?.classList.toggle('active', activeScaleMode === 'original');
+  $('btn-fit')?.classList.toggle('active', activeScaleMode === 'fill');
+}
+
+function setToolbarCollapsed(collapsed) {
+  $('session-toolbar')?.classList.toggle('collapsed', collapsed);
+  (collapsed ? show : hide)($('btn-toolbar-reveal'));
+  if (collapsed) closeAllPopovers();
+}
+
+const POPOVER_PAIRS = [
+  ['btn-stats-popover', 'stats-popover'],
+  ['btn-menu-display', 'menu-display'],
+  ['btn-menu-actions', 'menu-actions'],
+];
+
+function closeAllPopovers() {
+  for (const [btnId, popId] of POPOVER_PAIRS) {
+    hide($(popId));
+    $(btnId)?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function togglePopover(btnId, popId) {
+  const pop = $(popId);
+  if (!pop) return;
+  const willOpen = pop.classList.contains('hidden');
+  closeAllPopovers();
+  if (willOpen) {
+    show(pop);
+    $(btnId)?.setAttribute('aria-expanded', 'true');
+  }
+}
+
+const DRAWER_TABS = {
+  chat: { btn: 'btn-drawer-chat', pane: 'drawer-pane-chat', titleKey: 'web.chat.title' },
+  files: { btn: 'btn-drawer-files', pane: 'drawer-pane-files', titleKey: 'web.files.title' },
+  clip: { btn: 'btn-drawer-clip', pane: 'drawer-pane-clip', titleKey: 'web.clip.title' },
+  term: { btn: 'btn-drawer-term', pane: 'drawer-pane-term', titleKey: 'term.title' },
+  participants: { btn: 'btn-drawer-participants', pane: 'drawer-pane-participants', titleKey: 'op.participants.title' },
+};
+
+function updateChatBadge() {
+  const badge = $('chat-unread-badge');
+  if (!badge) return;
+  if (unreadChatCount > 0) {
+    text(badge, unreadChatCount > 99 ? '99+' : String(unreadChatCount));
+    show(badge);
+  } else {
+    text(badge, '0');
+    hide(badge);
+  }
+}
+
+function closeDrawer() {
+  activeDrawerTab = null;
+  hide($('session-drawer'));
+  for (const cfg of Object.values(DRAWER_TABS)) $(cfg.btn)?.classList.remove('active');
+}
+
+function openDrawer(tab) {
+  const cfg = DRAWER_TABS[tab];
+  if (!cfg) return;
+  if (activeDrawerTab === tab) { closeDrawer(); return; }
+  activeDrawerTab = tab;
+  for (const [name, item] of Object.entries(DRAWER_TABS)) {
+    const active = name === tab;
+    (active ? show : hide)($(item.pane));
+    $(item.btn)?.classList.toggle('active', active);
+  }
+  text($('drawer-title'), t(cfg.titleKey));
+  show($('session-drawer'));
+  if (tab === 'chat') {
+    unreadChatCount = 0;
+    updateChatBadge();
+    $('op-chat-input')?.focus();
+  } else if (tab === 'term') {
+    $('op-term-input')?.focus();
+  }
+}
+
+function renderAttendedMonitors(msg) {
+  const list = Array.isArray(msg?.displays) ? msg.displays : [];
+  const bar = $('monitor-bar');
+  if (!bar) return;
+  if (list.length <= 1) { hide(bar); bar.replaceChildren(); return; }
+  bar.replaceChildren(...list.map((d, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `monitor-pill${d.active ? ' active' : ''}`;
+    btn.textContent = String(idx + 1);
+    btn.title = typeof d.name === 'string' && d.name ? d.name : t('web.tools.monitorN', { n: idx + 1 });
+    btn.addEventListener('click', () => {
+      sendControl({ type: 'select-display', id: d.id });
+    });
+    return btn;
+  }));
+  show(bar);
+}
+
+function renderMachineMonitors(count, activeIdx) {
+  const bar = $('monitor-bar');
+  if (!bar) return;
+  const key = `${count}:${activeIdx}`;
+  if (key === lastMachineMonitorsKey) return;
+  lastMachineMonitorsKey = key;
+  if (!Number.isInteger(count) || count <= 1) { hide(bar); bar.replaceChildren(); return; }
+  bar.replaceChildren(...Array.from({ length: count }, (_, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `monitor-pill${idx === activeIdx ? ' active' : ''}`;
+    btn.textContent = String(idx + 1);
+    btn.title = t('web.tools.monitorN', { n: idx + 1 });
+    btn.addEventListener('click', () => {
+      sendControl({ monitor: idx });
+    });
+    return btn;
+  }));
+  show(bar);
+}
+
+function sendInputObject(obj) {
+  const dc = state.dcs?.input;
+  if (!dc || dc.readyState !== 'open') return false;
+  try { dc.send(JSON.stringify(obj)); return true; } catch { return false; }
+}
+
+function runNamedCombo(comboId) {
+  const spec = comboToKeyEvents(comboId);
+  if (!spec) return;
+  closeAllPopovers();
+  if (spec.kind === 'sas') {
+    if (!sendInputObject(spec.command)) showActionToast(t('web.tools.actionUnsupported', { reason: 'no-channel' }));
+    return;
+  }
+  let ok = true;
+  for (const ev of spec.events) ok = sendInputObject(ev) && ok;
+  if (ok) showActionToast(t('web.tools.actionSent'));
+}
+
+async function runTypeText() {
+  if (typeTextRunning) return;
+  const input = $('type-text-input');
+  const raw = input?.value ?? '';
+  if (!raw) return;
+  const dc = state.dcs?.input;
+  if (!dc || dc.readyState !== 'open') {
+    showActionToast(t('web.tools.actionUnsupported', { reason: 'no-channel' }));
+    return;
+  }
+  const { events, skipped } = textToKeyEvents(raw);
+  if (!events.length) {
+    showActionToast(t('web.tools.typeTextEmpty'));
+    return;
+  }
+  input.value = '';
+  closeAllPopovers();
+  const myEpoch = typeTextEpoch;
+  typeTextRunning = true;
+  let sentAll = true;
+  try {
+    for (const ev of events) {
+      if (myEpoch !== typeTextEpoch || dc.readyState !== 'open') { sentAll = false; break; }
+      try { dc.send(JSON.stringify(ev)); } catch { sentAll = false; break; }
+      await new Promise((resolve) => setTimeout(resolve, 8));
+    }
+  } finally {
+    if (myEpoch === typeTextEpoch) typeTextRunning = false;
+  }
+  if (myEpoch !== typeTextEpoch) return;
+  if (!sentAll) {
+    showActionToast(t('web.tools.actionUnsupported', { reason: 'channel-closed' }));
+    return;
+  }
+  showActionToast(skipped > 0 ? t('web.tools.typeTextPartial', { skipped }) : t('web.tools.typeTextSent'));
+}
+
+function releaseAllSoftModifiers() {
+  for (const key of [...latchedModifiers]) {
+    sendInputObject({ type: 'key', key, down: false });
+    latchedModifiers.delete(key);
+  }
+  for (const el of document.querySelectorAll('.soft-key.latched')) el.classList.remove('latched');
+}
+
+function buildSoftKeysDock() {
+  const modBox = $('soft-keys-mod');
+  const sysBox = $('soft-keys-sys');
+  const fnBox = $('soft-keys-fn');
+  if (!modBox || !sysBox || !fnBox) return;
+  const makeKey = (item, isMod) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'soft-key';
+    btn.textContent = item.label;
+    btn.addEventListener('click', () => {
+      if (isMod) {
+        const latched = latchedModifiers.has(item.key);
+        if (latched) {
+          latchedModifiers.delete(item.key);
+          btn.classList.remove('latched');
+          sendInputObject({ type: 'key', key: item.key, down: false });
+        } else if (sendInputObject({ type: 'key', key: item.key, down: true })) {
+          latchedModifiers.add(item.key);
+          btn.classList.add('latched');
+        }
+        return;
+      }
+      sendInputObject({ type: 'key', key: item.key, down: true });
+      sendInputObject({ type: 'key', key: item.key, down: false });
+      releaseAllSoftModifiers();
+    });
+    return btn;
+  };
+  modBox.replaceChildren(...SOFT_KEY_GROUPS.modifiers.map((k) => makeKey(k, true)));
+  sysBox.replaceChildren(...SOFT_KEY_GROUPS.system.map((k) => makeKey(k, false)));
+  fnBox.replaceChildren(...SOFT_KEY_GROUPS.fn.map((k) => makeKey(k, false)));
+}
+
+async function runMachinePower(action) {
+  const machineId = state.connect?.machineId;
+  if (!machineId) return;
+  closeAllPopovers();
+  const confirmKey = action === 'reboot' ? 'web.tools.powerRebootConfirm' : 'web.tools.powerLockConfirm';
+  if (!window.confirm(t(confirmKey))) return;
+  const res = await api('POST', `/machines/${encodeURIComponent(machineId)}/power`, { action });
+  if (res.status !== 200) {
+    showActionToast(res.body?.error?.message ?? t('common.serverError'));
+    return;
+  }
+  const outcome = res.body?.result;
+  if (outcome && outcome.ok === true) showActionToast(t('web.tools.powerSent'));
+  else if (outcome && outcome.ok === false) showActionToast(t('web.tools.powerFailed', { reason: outcome.reason ?? '?' }));
+  else showActionToast(t('web.tools.powerNoConfirm'));
+}
+
+function triggerDownloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function takeScreenshot() {
+  const video = $('remote-video');
+  if (!video || !video.videoWidth || !video.videoHeight) {
+    showActionToast(t('web.tools.screenshotNoFrame'));
+    return;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    triggerDownloadBlob(blob, makeCaptureFilename(currentTargetName || state.connect?.sessionId, 'png'));
+    showActionToast(t('web.tools.screenshotSaved'));
+  }, 'image/png');
+}
+
+function clearRecordingUi(rec = null) {
+  if (rec && activeRecorder && activeRecorder !== rec) return;
+  if (recordingTimer) { clearInterval(recordingTimer); recordingTimer = null; }
+  hide($('op-rec-badge'));
+  $('btn-record')?.classList.remove('tb-recording');
+  text($('record-btn-label'), t('web.tools.recordStart'));
+  activeRecorder = null;
+}
+
+function stopRecordingIfActive() {
+  const rec = activeRecorder;
+  clearRecordingUi(rec);
+  if (rec && rec.state !== 'inactive') {
+    try { rec.stop(); } catch { /* уже остановлена */ }
+  }
+}
+
+function toggleRecording() {
+  if (activeRecorder && activeRecorder.state !== 'inactive') {
+    stopRecordingIfActive();
+    return;
+  }
+  const video = $('remote-video');
+  const stream = video?.srcObject;
+  if (typeof MediaRecorder === 'undefined' || !stream) {
+    showActionToast(t('web.tools.recordUnsupported'));
+    return;
+  }
+  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+    .find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
+  try {
+    const chunks = [];
+    const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+    rec.onerror = () => clearRecordingUi(rec);
+    rec.onstop = () => {
+      clearRecordingUi(rec);
+      if (!chunks.length) return;
+      const blob = new Blob(chunks, { type: mime || 'video/webm' });
+      triggerDownloadBlob(blob, makeCaptureFilename(currentTargetName || state.connect?.sessionId, 'webm'));
+      showActionToast(t('web.tools.recordSaved'));
+    };
+    rec.start(1000);
+    activeRecorder = rec;
+    recordingStartedAt = Date.now();
+    $('btn-record')?.classList.add('tb-recording');
+    text($('record-btn-label'), t('web.tools.recordStop'));
+    text($('op-rec-time'), 'REC 00:00');
+    show($('op-rec-badge'));
+    recordingTimer = setInterval(() => {
+      const sec = Math.floor((Date.now() - recordingStartedAt) / 1000);
+      text($('op-rec-time'), `REC ${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`);
+    }, 1000);
+  } catch {
+    showActionToast(t('web.tools.recordUnsupported'));
+  }
+}
+
+function resetDetailedStats() {
+  for (const id of ['stat-res', 'stat-fps', 'stat-bitrate', 'stat-rtt', 'stat-loss', 'stat-transport', 'stat-codec']) {
+    text($(id), '—');
+  }
+}
+
+function updateDetailedStats(report) {
+  const { stats, sample } = extractDetailedStats(report, prevStatsSample);
+  prevStatsSample = sample;
+  if (!stats) return;
+  text($('stat-res'), stats.width && stats.height ? `${stats.width}×${stats.height}` : '—');
+  text($('stat-fps'), stats.fps !== null ? String(stats.fps) : '—');
+  text($('stat-bitrate'), stats.bitrateKbps !== null ? `${stats.bitrateKbps} kbps` : '—');
+  text($('stat-rtt'), stats.rttMs !== null ? `${stats.rttMs} ms` : '—');
+  text($('stat-loss'), stats.lossPct !== null ? `${stats.lossPct}%` : '—');
+  text($('stat-transport'), stats.candidateType ?? '—');
+  text($('stat-codec'), stats.codec ?? '—');
+}
+
+// Открытие отдельного окна управления ПК: в desktop через RAM main-процесса
+// (enotOperator.openSessionWindow), в браузере — popup + same-origin postMessage.
+// Токен не попадает в URL, cookie или web storage (SEC-008).
+async function launchSessionWindow({ connect, joinCard, targetName, popupWin }) {
+  const payload = {
+    token,
+    user: { id: currentUserId, name: currentUserName, role: currentRole },
+    connect,
+    joinCard: joinCard ?? null,
+    targetName: targetName || connect.sessionId,
+  };
+  if (desk?.openSessionWindow) {
+    try {
+      const res = await desk.openSessionWindow(payload);
+      if (res?.ok) return true;
+    } catch { /* фолбэк в текущее окно */ }
+  }
+  if (popupWin && !popupWin.closed) {
+    const onReady = (e) => {
+      if (e.origin !== location.origin || e.source !== popupWin) return;
+      if (e.data?.type !== 'enot-session-ready') return;
+      window.removeEventListener('message', onReady);
+      clearTimeout(handTimer);
+      try { popupWin.postMessage({ type: 'enot-session-init', payload }, location.origin); } catch { /* окно закрыто */ }
+    };
+    const handTimer = setTimeout(() => window.removeEventListener('message', onReady), 15_000);
+    window.addEventListener('message', onReady);
+    popupWin.location.href = '/operator#session-popup=1';
+    return true;
+  }
+  return false;
 }
 
 // ---- участники сеанса (ADR 0035): кто в сеансе, у кого управление ----
@@ -962,11 +1477,14 @@ async function onSignal(msg) {
       else setVideoStatus(t('web.video.unavailable', {
         reason: msg.reason ? ` (${msg.reason})` : '',
       }));
-      // privacy-честность: реальное состояние дисплея машины корректирует кнопку
-      if (typeof msg.helperDisplayOff === 'boolean') {
-        privacyDimmed = msg.helperDisplayOff;
-        text($('btn-privacy'), t(privacyDimmed ? 'web.privacy.on' : 'web.privacy.off'));
+      // privacy-честность: если дисплей проснулся, возвращаем кнопку в «Погасить экран»,
+      // но пассивная тишина DXGI на неподвижном экране не переворачивает её в «Вернуть экран» (P3 22.12)
+      if (msg.helperDisplayOff === false && privacyDimmed) {
+        privacyDimmed = false;
+        text($('btn-privacy'), t('web.privacy.off'));
       }
+      if (typeof msg.helperInputBlocked === 'boolean') setRemoteInputBlocked(msg.helperInputBlocked);
+      if (Number.isInteger(msg.helperMonitors)) renderMachineMonitors(msg.helperMonitors, msg.helperMonitor ?? 0);
       break;
     case 'peer-reconnecting':
       // клиент потерял связь, сеанс жив (грейс сервера, ADR 0013). №15: держим
@@ -1035,6 +1553,10 @@ function appendChat(whoKey, value, opName) {
 function appendIncomingChat(msg) {
   if (msg.from === 'operator') appendChat('operator', msg.text, typeof msg.name === 'string' ? msg.name : '');
   else appendChat('client', msg.text);
+  if (activeDrawerTab !== 'chat') {
+    unreadChatCount += 1;
+    updateChatBadge();
+  }
 }
 
 function sendChat() {
@@ -1070,6 +1592,7 @@ let pendingClip = null;
 function incomingClip(value) {
   pendingClip = value;
   show($('btn-op-clip-paste'));
+  show($('clip-ready-dot'));
 }
 
 function saveReceivedBlob(blob, name) {
@@ -1754,6 +2277,7 @@ function wire() {
       text($('op-user-role'), roleName(res.body.user.role));
       account.setUser(res.body.user);
       currentUserId = res.body.user.id;
+      currentUserName = res.body.user.name;
       applyRoleUi(res.body.user.role);
       text($('login-error'), '');
       // одноразовый код не должен пережить вход (повторный вход начнёт с чистого поля)
@@ -1771,9 +2295,12 @@ function wire() {
     e.preventDefault();
     const btn = $('btn-claim');
     setBusy(btn, true, t('web.connect.busy'));
+    const popupWin = !desk?.openSessionWindow ? window.open('', '_blank', 'width=1360,height=860') : null;
     try {
       const id = $('conn-id').value.trim();
       const password = $('conn-password').value;
+      const contactSel = $('conn-contact');
+      const contactLabel = contactSel?.value ? (contactSel.selectedOptions?.[0]?.textContent?.trim() || '') : '';
       // Пустой пароль — вход в сеанс, уже закреплённый за этим оператором
       // (one-click: авто-claim от хаба); свой claimId отдаёт /connect.
       // Чужой/несуществующий ID — честный отказ сервера.
@@ -1786,15 +2313,27 @@ function wire() {
         res = await api('GET', `/sessions/${encodeURIComponent(id)}/connect`);
       }
       if (res.status !== 201 && res.status !== 200) {
+        try { popupWin?.close(); } catch { /* уже закрыто */ }
         // 403 аудитора, 401 без прав, неверный ID/пароль — тексты сервера, как в desktop
         text($('conn-error'), res.body?.error?.message ?? t('common.serverError'));
         return;
       }
+      const nextConnect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null };
+      const targetName = contactLabel || res.body.sessionId;
+      if (await launchSessionWindow({ connect: nextConnect, joinCard: null, targetName, popupWin })) {
+        $('conn-password').value = '';
+        text($('conn-error'), '');
+        return;
+      }
       state.connect = { sessionId: res.body.sessionId, claimId: res.body.claimId, machineId: res.body.machineId ?? null };
       text($('op-chat-log'), ''); // лог чата не переживает сеанс (приёмка C+D, minor UI)
+      setSessionTarget(targetName);
       text($('conn-error'), '');
       showOnly('op-waiting');
       openSignal();
+    } catch {
+      try { popupWin?.close(); } catch { /* уже закрыто */ }
+      text($('conn-error'), t('common.serverError'));
     } finally {
       setBusy(btn, false);
     }
@@ -1846,6 +2385,7 @@ function wire() {
       await navigator.clipboard.writeText(value);
       pendingClip = null;
       hide($('btn-op-clip-paste'));
+      hide($('clip-ready-dot'));
     } catch { /* нет разрешения — текст остаётся доступен кнопке */ }
   });
 
@@ -1897,13 +2437,16 @@ function wire() {
   $('machines-claim-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!claimMachine) return;
+    const targetMachine = claimMachine;
     const btn = $('btn-machines-claim');
     setBusy(btn, true, t('web.machines.claimBusy'));
+    const popupWin = !desk?.openSessionWindow ? window.open('', '_blank', 'width=1360,height=860') : null;
     try {
       const body = { reason: $('machines-claim-reason').value.trim() };
-      if (claimMachine.hasPin) body.pin = $('machines-claim-pin').value;
-      const res = await api('POST', `/machines/${encodeURIComponent(claimMachine.id)}/claim`, body);
+      if (targetMachine.hasPin) body.pin = $('machines-claim-pin').value;
+      const res = await api('POST', `/machines/${encodeURIComponent(targetMachine.id)}/claim`, body);
       if (res.status !== 201) {
+        try { popupWin?.close(); } catch { /* уже закрыто */ }
         // reason_required / pin_required / bad_pin / machine_revoked — тексты сервера
         text($('machines-claim-error'), res.body?.error?.message ?? t('common.serverError'));
         return;
@@ -1911,13 +2454,22 @@ function wire() {
       const { sessionId, claimId, machineId, password } = res.body;
       closeMachineClaim();
       text($('machines-error'), '');
+      const nextConnect = { sessionId, claimId, machineId: machineId ?? targetMachine.id };
+      const joinCard = password ? { sessionId, password } : null;
+      if (await launchSessionWindow({ connect: nextConnect, joinCard, targetName: targetMachine.name, popupWin })) {
+        return;
+      }
       // дальше — существующий flow machine-сеанса: approved → терминал
-      state.connect = { sessionId, claimId, machineId: machineId ?? claimMachine.id };
+      state.connect = { sessionId, claimId, machineId: machineId ?? targetMachine.id };
       text($('op-chat-log'), ''); // лог чата не переживает сеанс (приёмка C+D, minor UI)
+      setSessionTarget(targetMachine.name);
       // G1: пароль сеанса — коллега подключается join-формой по ID+паролю
       showJoinCard(sessionId, password);
       showOnly('op-waiting');
       openSignal();
+    } catch {
+      try { popupWin?.close(); } catch { /* уже закрыто */ }
+      text($('machines-claim-error'), t('common.serverError'));
     } finally {
       setBusy(btn, false);
     }
@@ -1969,13 +2521,75 @@ function wire() {
   });
 
   $('btn-fullscreen')?.addEventListener('click', () => {
-    $('remote-video').requestFullscreen?.().catch(() => { /* пользователь отказал */ });
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+      return;
+    }
+    const target = $('op-remote') ?? $('remote-video');
+    target?.requestFullscreen?.().catch(() => { /* пользователь отказал */ });
   });
-  $('btn-fit')?.addEventListener('click', () => {
-    const video = $('remote-video');
-    const cover = video.classList.toggle('fit-cover');
-    text($('btn-fit'), cover ? t('web.session.fitFit') : t('web.session.fitFill'));
+  $('btn-scale-fit')?.addEventListener('click', () => setScaleMode('fit'));
+  $('btn-scale-original')?.addEventListener('click', () => setScaleMode('original'));
+  $('btn-fit')?.addEventListener('click', () => setScaleMode(activeScaleMode === 'fill' ? 'fit' : 'fill'));
+  $('toggle-local-cursor')?.addEventListener('change', (e) => {
+    $('remote-video')?.classList.toggle('cursor-hidden', !e.target.checked);
   });
+  $('btn-block-input')?.addEventListener('click', () => {
+    const next = !remoteInputBlocked;
+    if (!sendInputObject({ blockInput: next })) {
+      showActionToast(t('web.tools.actionUnsupported', { reason: 'no-channel' }));
+    }
+    closeAllPopovers();
+  });
+
+  $('btn-stats-popover')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-stats-popover', 'stats-popover'); });
+  $('btn-menu-display')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-menu-display', 'menu-display'); });
+  $('btn-menu-actions')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-menu-actions', 'menu-actions'); });
+  document.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element) || !e.target.closest('.tb-menu-wrap')) closeAllPopovers();
+  });
+
+  $('combo-list')?.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('button[data-combo]') : null;
+    if (btn) runNamedCombo(btn.dataset.combo);
+  });
+  $('btn-type-text')?.addEventListener('click', () => void runTypeText());
+  $('type-text-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); void runTypeText(); }
+  });
+  $('btn-power-lock')?.addEventListener('click', () => void runMachinePower('lock'));
+  $('btn-power-reboot')?.addEventListener('click', () => void runMachinePower('reboot'));
+
+  buildSoftKeysDock();
+  $('btn-soft-keys')?.addEventListener('click', () => {
+    const bar = $('soft-keys-bar');
+    if (!bar) return;
+    const willOpen = bar.classList.contains('hidden');
+    (willOpen ? show : hide)(bar);
+    $('btn-soft-keys')?.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    $('btn-soft-keys')?.classList.toggle('active', willOpen);
+    if (!willOpen) releaseAllSoftModifiers();
+  });
+  $('btn-soft-keys-close')?.addEventListener('click', () => {
+    hide($('soft-keys-bar'));
+    $('btn-soft-keys')?.setAttribute('aria-expanded', 'false');
+    $('btn-soft-keys')?.classList.remove('active');
+    releaseAllSoftModifiers();
+  });
+
+  $('btn-screenshot')?.addEventListener('click', () => takeScreenshot());
+  $('btn-record')?.addEventListener('click', () => toggleRecording());
+
+  $('btn-drawer-chat')?.addEventListener('click', () => openDrawer('chat'));
+  $('btn-drawer-files')?.addEventListener('click', () => openDrawer('files'));
+  $('btn-drawer-clip')?.addEventListener('click', () => openDrawer('clip'));
+  $('btn-drawer-term')?.addEventListener('click', () => openDrawer('term'));
+  $('btn-drawer-participants')?.addEventListener('click', () => openDrawer('participants'));
+  $('btn-drawer-close')?.addEventListener('click', () => closeDrawer());
+
+  $('btn-toolbar-toggle')?.addEventListener('click', () => setToolbarCollapsed(true));
+  $('btn-toolbar-reveal')?.addEventListener('click', () => setToolbarCollapsed(false));
+  $('btn-close-window')?.addEventListener('click', () => closeChildSessionWindow());
 
   // До входа «Выйти» — уход с панели на главную; после входа — завершение
   // сессии на сервере и возврат к форме входа.
@@ -2007,6 +2621,68 @@ function wire() {
   const lang = $('lang-select');
   if (lang) lang.value = getLocale();
   wire();
+  // Отдельное окно управления ПК (Electron #session-win=<nonce> или browser #session-popup=1):
+  // забирает одноразовый init-payload из памяти main/opener без URL/storage утечек (SEC-008).
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const winNonce = hashParams.get('session-win');
+  const isPopupMode = hashParams.get('session-popup') === '1';
+  if (winNonce || isPopupMode) {
+    history.replaceState(null, '', location.pathname + location.search);
+    let init = null;
+    if (winNonce && desk?.takeSessionWindowInit) {
+      init = await desk.takeSessionWindowInit(winNonce).catch(() => null);
+    } else if (isPopupMode && window.opener && !window.opener.closed) {
+      init = await new Promise((resolve) => {
+        const timer = setTimeout(() => { window.removeEventListener('message', onInit); resolve(null); }, 5000);
+        const onInit = (ev) => {
+          if (ev.origin !== location.origin || ev.source !== window.opener) return;
+          if (ev.data?.type !== 'enot-session-init') return;
+          clearTimeout(timer);
+          window.removeEventListener('message', onInit);
+          resolve(ev.data.payload ?? null);
+        };
+        window.addEventListener('message', onInit);
+        window.opener.postMessage({ type: 'enot-session-ready' }, location.origin);
+      });
+    }
+    if (init && init.token && init.connect?.sessionId && init.connect?.claimId) {
+      isChildSessionWindow = true;
+      token = init.token;
+      currentUserId = init.user?.id ?? null;
+      currentUserName = init.user?.name ?? '';
+      currentRole = init.user?.role ?? 'operator';
+      state.connect = init.connect;
+      text($('op-chat-log'), '');
+      setSessionTarget(init.targetName || init.connect.sessionId);
+      if (init.joinCard?.sessionId && init.joinCard?.password) {
+        showJoinCard(init.joinCard.sessionId, init.joinCard.password);
+      }
+      window.addEventListener('beforeunload', () => {
+        if (state.connect) {
+          const closing = ws;
+          const sid = state.connect.sessionId;
+          ws = null;
+          state.connect = null;
+          try { closing?.close(1000, 'end'); } catch { /* уже закрыт */ }
+          if (sid) {
+            fetch(`/api/v1/sessions/${encodeURIComponent(sid)}/end`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              body: '{}',
+              keepalive: true,
+            }).catch(() => {});
+          }
+        }
+      });
+      showOnly('op-waiting');
+      openSignal();
+      return;
+    }
+    isChildSessionWindow = true;
+    text($('op-ended-reason'), t('web.session.expired'));
+    showOnly('op-ended');
+    return;
+  }
   // Ссылка помощи (#guest=…) в адресе строки: и при загрузке, и когда её
   // вставляют в уже открытую страницу — окно оператора в приложении повторно
   // открывает ту же страницу, меняется только hash, перезагрузки нет.
@@ -2046,6 +2722,7 @@ function wire() {
     // Панель машин — только admin (spec §UI машин); оператор её не видит.
     account.setUser(user);
     currentUserId = user.id;
+    currentUserName = user.name;
     applyRoleUi(user.role);
     if (user.totpSetupRequired) requireTotpSetup();
     else showLanding(user.role);

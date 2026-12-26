@@ -178,7 +178,7 @@ test('stop на живом хелпере: release и wake уходят в па�
   assert.ok(gone instanceof Promise, 'stop() возвращает промис, пока хелпер уходит');
   const bye = server.sockets[0].written.at(-1);
   const cmds = createFrameReader().feed(bye).map((m) => JSON.parse(m.payload.toString('utf8')));
-  assert.deepEqual(cmds, [{ cmd: 'release' }, { cmd: 'wake' }], 'нажатое отпускается, дисплей возвращается — одной записью до разрыва');
+  assert.deepEqual(cmds, [{ cmd: 'block-input', enabled: false }, { cmd: 'release' }, { cmd: 'wake' }], 'ввод разблокируется, нажатое отпускается, дисплей возвращается — одной записью до разрыва');
   assert.deepEqual(kills, [], 'сразу после stop() убийства нет');
   assert.equal(host.state, 'off');
   assert.equal(host.stop(), null, 'повторный stop — останавливать нечего');

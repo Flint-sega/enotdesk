@@ -16,6 +16,51 @@ import {
   fileMeta, fileAccept, fileReject, makeFileId,
 } from '../lib/file-transfer.mjs';
 
+// Хуки медиа-слоя (регистрирует session-media.js, чтобы session-services.js не
+// зависел от session-media/client-view и оставался тестируемым в изоляции).
+let mediaControls = {
+  broadcastDisplaysList: () => Promise.resolve(),
+  switchToDisplayId: () => Promise.resolve({ ok: false, reason: 'switch-unavailable' }),
+  setOperatorQuality: () => false,
+};
+export function registerMediaControls(hooks) {
+  mediaControls = { ...mediaControls, ...hooks };
+}
+
+function handleHostInputAction(ch, raw, opKey) {
+  if (typeof raw !== 'string') return false;
+  let ev = null;
+  try { ev = JSON.parse(raw); } catch { return false; }
+  if (!ev || typeof ev !== 'object') return false;
+  const reply = (obj) => {
+    try { if (ch.readyState === 'open') ch.send(JSON.stringify(obj)); } catch { /* канал закрывается */ }
+  };
+  if (ev.type === 'select-display' && typeof ev.id === 'string') {
+    mediaControls.switchToDisplayId(ev.id, opKey)
+      .then((r) => reply({ type: 'action-result', action: 'select-display', ok: !!r?.ok, ...(r?.ok ? { id: ev.id } : { reason: r?.reason || 'switch-failed' }) }))
+      .catch(() => reply({ type: 'action-result', action: 'select-display', ok: false, reason: 'switch-failed' }));
+    return true;
+  }
+  if (typeof ev.quality === 'string' && ['auto', 'high', 'medium', 'low'].includes(ev.quality)) {
+    const ok = mediaControls.setOperatorQuality(opKey, ev.quality);
+    reply({ type: 'action-result', action: 'quality', ok, quality: ev.quality });
+    return true;
+  }
+  if (ev.cmd === 'sas' || ev.cmd === 'lock') {
+    reply({ type: 'action-result', action: ev.cmd, ok: false, reason: 'attended-unsupported' });
+    return true;
+  }
+  if (typeof ev.blockInput === 'boolean') {
+    reply({ type: 'action-result', action: 'block-input', ok: false, reason: 'attended-unsupported' });
+    return true;
+  }
+  if (ev.display === 'off' || ev.display === 'on') {
+    reply({ type: 'action-result', action: 'display', ok: false, reason: 'attended-unsupported' });
+    return true;
+  }
+  return false;
+}
+
 // whoKey: 'you' | 'operator' | 'system' — подпись берётся из словаря,
 // а класс строки (me/them) определяется ключом, не переведённым текстом.
 // opName (G2): имя автора для сообщений операторов («Оператор {name}»); без
@@ -81,6 +126,7 @@ export function wireHostChannel(ch, opKey = 'primary') {
         else if (svc.type === 'view-only') enot.inputViewOnly?.(opKey, svc.on).catch(() => {});
         return; // служебное (и битое служебное) в инъекцию не идёт
       }
+      if (handleHostInputAction(ch, m.data, opKey)) return;
       enot.input(m.data, opKey).catch(() => {});
     };
     // Начальный input-grant (P3-1 ревью Рината, приёмка C+D): событие
@@ -93,6 +139,8 @@ export function wireHostChannel(ch, opKey = 'primary') {
       if (state.inputParticipants) {
         try { ch.send(JSON.stringify(participantsMessage(state.inputParticipants, opKey, operatorName))); } catch { /* канал закрывается */ }
       }
+      // Список мониторов хоста для переключателя в окне управления ПК
+      mediaControls.broadcastDisplaysList(ch).catch(() => {});
     };
     // W-C5: деградация без видео — честный статус по input-каналу оператора,
     // как только канал открыт (каналы открываются после answer)
@@ -190,8 +238,17 @@ const fileRxs = new Map(); // opKey → {rx, dc, prog}
 // Уборка при дропе оператора (конец сеанса / смерть его pc): недокачанный
 // приёмник не должен переживать канал.
 export function resetFileReceivers(opKey) {
-  if (opKey === undefined) fileRxs.clear();
-  else fileRxs.delete(opKey);
+  const box = $('client-file-prompt');
+  if (opKey === undefined) {
+    fileRxs.clear();
+    if (box) box.textContent = '';
+  } else {
+    fileRxs.delete(opKey);
+    if (box && Array.isArray(box.children) || box?.children?.length) {
+      const slot = [...box.children].find((el) => el.dataset?.opKey === String(opKey));
+      slot?.remove?.();
+    }
+  }
 }
 
 function showFileProgress(rx) {
@@ -223,13 +280,27 @@ function hostFileMessage(ch, data, opKey) {
   if (typeof data === 'string') {
     const ctl = parseFileControl(data);
     if (!ctl) return;
+    const box = $('client-file-prompt');
+    const getSlot = () => {
+      let slot = [...box.children].find((el) => el.dataset?.opKey === String(opKey));
+      if (!slot) {
+        slot = document.createElement('div');
+        slot.dataset.opKey = String(opKey);
+        box.appendChild(slot);
+      }
+      return slot;
+    };
+    const removeSlot = () => {
+      const slot = [...box.children].find((el) => el.dataset?.opKey === String(opKey));
+      slot?.remove();
+    };
     if (ctl.kind === 'meta') {
       const rx = createFileReceiver(ctl, { requireAccept: true });
       const prog = document.createElement('p');
       prog.className = 'note';
       fileRxs.set(opKey, { rx, dc: ch, prog });
-      const box = $('client-file-prompt');
-      box.textContent = '';
+      const slot = getSlot();
+      slot.textContent = '';
       const label = document.createElement('p');
       label.textContent = t('files.fromOperator', { name: ctl.name, size: (ctl.size / 1048576).toFixed(1) });
       const accept = document.createElement('button');
@@ -238,18 +309,18 @@ function hostFileMessage(ch, data, opKey) {
       accept.addEventListener('click', () => {
         rx.accept();
         try { ch.send(fileAccept(ctl.id)); } catch { /* канал закрыт */ }
-        box.textContent = '';
-        box.appendChild(prog);
+        slot.textContent = '';
+        slot.appendChild(prog);
       });
       const reject = document.createElement('button');
       reject.className = 'btn danger-ghost';
       reject.textContent = t('files.reject');
       reject.addEventListener('click', () => {
         fileRxs.delete(opKey);
-        box.textContent = '';
+        removeSlot();
         try { ch.send(fileReject(ctl.id)); } catch { /* канал закрыт */ }
       });
-      box.append(label, accept, reject);
+      slot.append(label, accept, reject);
     } else if (ctl.kind === 'done') {
       const entry = fileRxs.get(opKey);
       const { rx } = entry ?? {};
@@ -258,11 +329,11 @@ function hostFileMessage(ch, data, opKey) {
       const name = rx.meta.name;
       fileRxs.delete(opKey);
       if (!blob) {
-        if (!rx.accepted) $('client-file-prompt').textContent = ''; // кнопки «Принять» больше не к чему
+        if (!rx.accepted) removeSlot(); // кнопки «Принять» больше не к чему
         appendChat('client-chat-log', 'system', t('files.broken'));
         return;
       }
-      saveReceivedBlob(blob, name, $('client-file-prompt'));
+      saveReceivedBlob(blob, name, getSlot());
     }
     return;
   }

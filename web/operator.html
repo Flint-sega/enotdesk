@@ -74,26 +74,115 @@ main{flex:1;width:100%;max-width:1280px;margin:0 auto;padding:28px 24px 44px}
 .center-card{max-width:540px;margin:10vh auto 0;text-align:center;display:flex;flex-direction:column;gap:14px;align-items:center}
 .connect-grid{display:grid;grid-template-columns:1fr auto;gap:14px;align-items:end}
 .connect-grid .field{min-width:220px}
-.session{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:18px;align-items:start}
-.stage{display:flex;flex-direction:column;gap:10px;min-width:0}
+.session{display:flex;flex-direction:column;position:relative;min-height:74vh;border:1px solid var(--line-strong);border-radius:var(--r-lg);background:#020A08;overflow:hidden;box-shadow:var(--top-hl),var(--shadow-card)}
+body.session-window .op-head,body.session-window .op-foot{display:none}
+body.session-window main{max-width:none;margin:0;padding:0;height:100vh;display:flex;flex-direction:column}
+body.session-window #op-remote{flex:1;height:100vh;min-height:0;border:0;border-radius:0;box-shadow:none}
+body.session-window #op-waiting,body.session-window #op-reconnect,body.session-window #op-ended{margin:auto}
+/* верхняя панель управления ПК (Neon Emerald glass) */
+.session-bar{position:relative;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:var(--head-bg);border-bottom:1px solid var(--line-strong);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);flex-wrap:wrap}
+.session-bar.collapsed{display:none}
+.bar-group{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+.bar-brand{display:flex;align-items:center;gap:8px;padding-right:4px;min-width:0}
+.bar-brand img{width:24px;height:24px;border-radius:50%;border:1px solid var(--accent-line);flex:none}
+.bar-target{font:700 13.5px/1.2 var(--font-display);letter-spacing:-.01em;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.tb-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:var(--ghost-bg);color:var(--text-2);font:600 12.5px/1 var(--font-body);cursor:pointer;white-space:nowrap;position:relative;transition:color var(--t-fast) var(--ease),background var(--t-fast) var(--ease),border-color var(--t-fast) var(--ease)}
+.tb-btn:hover{color:var(--text);background:var(--accent-dim);border-color:var(--accent-line)}
+.tb-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.tb-btn.active,.tb-btn[aria-expanded="true"]{color:var(--accent);background:var(--accent-dim);border-color:var(--accent-line)}
+.tb-btn.tb-danger{color:var(--danger);border-color:rgba(255,107,107,.34);background:rgba(255,107,107,.10)}
+.tb-btn.tb-danger:hover{background:rgba(255,107,107,.22);border-color:var(--danger);color:#fff}
+.tb-btn.tb-recording{color:#fff;background:rgba(239,68,68,.24);border-color:var(--danger)}
+.tb-btn svg{width:16px;height:16px;flex:none;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.tb-btn.hidden{display:none}
+.tb-sep{width:1px;height:20px;background:var(--line-strong);margin:0 2px;flex:none}
+.tb-chip{appearance:none;display:inline-flex;align-items:center;gap:7px;min-height:32px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-pill);background:var(--bg-inset);color:var(--text-2);font:500 12px/1 var(--font-mono);cursor:pointer;max-width:280px;transition:border-color var(--t-fast) var(--ease),color var(--t-fast) var(--ease)}
+.tb-chip:hover{border-color:var(--accent-line);color:var(--text)}
+.tb-chip:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.tb-chip-dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent);flex:none}
+.tb-chip .status{flex:0 1 auto;font-size:12px;color:inherit}
+.rec-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:var(--r-pill);background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#ffd6d6;font:600 11.5px/1 var(--font-mono);font-variant-numeric:tabular-nums}
+.rec-badge.hidden{display:none}
+.rec-dot{width:7px;height:7px;border-radius:50%;background:var(--danger)}
+.monitor-bar{display:inline-flex;align-items:center;gap:4px;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--bg-inset)}
+.monitor-bar.hidden{display:none}
+.monitor-pill{appearance:none;min-width:28px;height:28px;padding:0 8px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--text-2);font:600 12px/1 var(--font-mono);cursor:pointer;transition:background var(--t-fast) var(--ease),color var(--t-fast) var(--ease)}
+.monitor-pill:hover{color:var(--text);background:var(--accent-dim)}
+.monitor-pill.active{color:var(--accent-ink);background:var(--btn-grad)}
+.tb-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-pill);background:var(--accent);color:var(--accent-ink);font:700 11px/1 var(--font-mono)}
+.tb-badge.hidden{display:none}
+.tb-dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent)}
+.tb-dot.hidden{display:none}
+.tb-reveal{position:absolute;top:0;left:50%;transform:translateX(-50%);z-index:35;display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 14px;border:1px solid var(--accent-line);border-top:0;border-radius:0 0 12px 12px;background:var(--head-bg);color:var(--accent);font:600 11.5px/1 var(--font-mono);cursor:pointer;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);transition:background var(--t-fast) var(--ease)}
+.tb-reveal:hover{background:var(--accent-dim)}
+.tb-reveal.hidden{display:none}
+.tb-reveal svg{width:14px;height:14px;stroke:currentColor;stroke-width:2;fill:none}
+/* выпадающие меню панели инструментов */
+.tb-menu-wrap{position:relative}
+.tb-popover{position:absolute;top:calc(100% + 8px);left:0;z-index:45;min-width:270px;max-width:340px;padding:14px;border:1px solid var(--line-strong);border-radius:var(--r-md);background:var(--panel);box-shadow:var(--top-hl),var(--shadow-card);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);display:flex;flex-direction:column;gap:10px}
+.tb-popover.hidden{display:none}
+.tb-popover h3{margin:0;font:700 12.5px/1.2 var(--font-display);letter-spacing:.02em;text-transform:uppercase;color:var(--text-3)}
+.tb-seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--bg-inset)}
+.tb-seg .tb-btn{min-height:30px;border:0;border-radius:7px;justify-content:center}
+.tb-seg .tb-btn.active{color:var(--accent-ink);background:var(--btn-grad)}
+.tb-popover select{width:100%;min-height:36px;padding:6px 10px;font-size:13.5px}
+.tb-popover .check{padding:8px 10px;font-size:13px;margin:0}
+.tb-menu-list{display:flex;flex-direction:column;gap:5px}
+.tb-menu-item{appearance:none;width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:34px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-inset);color:var(--text);font:500 13px/1.2 var(--font-body);text-align:left;cursor:pointer;transition:border-color var(--t-fast) var(--ease),background var(--t-fast) var(--ease)}
+.tb-menu-item:hover{border-color:var(--accent-line);background:var(--accent-dim)}
+.tb-menu-item.danger{color:var(--danger);border-color:rgba(255,107,107,.28)}
+.tb-menu-item.danger:hover{background:rgba(255,107,107,.16);border-color:var(--danger)}
+.tb-menu-item.active{border-color:var(--accent-line);background:var(--accent-dim);color:var(--accent)}
+.tb-menu-item.hidden{display:none}
+.tb-type-row{display:flex;gap:6px}
+.tb-type-row input{flex:1;min-width:0;min-height:34px;padding:6px 9px;font:500 13px var(--font-mono)}
+.tb-type-row .btn{min-height:34px;padding:0 12px;font-size:13px}
+.tb-divider{height:1px;background:var(--line);margin:2px 0}
+.stats-grid{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font:500 12.5px/1.3 var(--font-mono)}
+.stats-grid dt{color:var(--text-3)}
+.stats-grid dd{margin:0;color:var(--text);text-align:right;font-variant-numeric:tabular-nums}
+/* рабочая область экрана + выдвижная боковая панель */
+.session-body{position:relative;flex:1;min-height:0;display:flex;overflow:hidden}
+.stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;position:relative;background:#020A08}
 /* видео: глубокая тёмная плита — только бордер и тень, никаких узоров */
-.video-box{position:relative;background:#020A08;border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;box-shadow:var(--top-hl),var(--shadow-card)}
-video{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#020A08;touch-action:none}
+.video-box{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#020A08;overflow:hidden}
+.video-box.scale-original{overflow:auto;align-items:flex-start;justify-content:flex-start}
+video{display:block;width:100%;height:100%;object-fit:contain;background:#020A08;touch-action:none}
 video.fit-cover{object-fit:cover}
+video.fit-original{width:auto;height:auto;max-width:none;max-height:none;object-fit:none}
+video.cursor-hidden{cursor:none}
 /* пояснение поверх чёрного поля, когда клиент скрыл экран: по центру и не перехватывает ввод */
 .video-note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;padding:12px;text-align:center;color:var(--text-2);font:500 15px/1.5 var(--font-mono)}
-.stage-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.stage-hud{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:5px 12px;background:rgba(2,13,11,.92);border-top:1px solid var(--line);font:500 12px/1.3 var(--font-mono);color:var(--text-3)}
+.stage-hud .hud-left,.stage-hud .hud-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.stage-hud .status{flex:0 1 auto;font-size:12px;white-space:normal;overflow:visible}
+.stage-hud .status:empty{display:none}
+.hud-toast{color:var(--accent);font-weight:600}
+.hud-toast.hidden{display:none}
+.hud-alert{color:var(--danger);font-weight:600}
+.hud-alert.hidden{display:none}
+/* нижняя полоса экранных спецклавиш */
+.soft-keys-bar{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:8px 12px;background:var(--head-bg);border-top:1px solid var(--line-strong);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+.soft-keys-bar.hidden{display:none}
+.soft-keys-group{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px}
+.soft-key{appearance:none;min-width:34px;height:30px;padding:0 8px;border:1px solid var(--line-strong);border-radius:7px;background:var(--bg-inset);color:var(--text);font:600 12px/1 var(--font-mono);cursor:pointer;transition:background var(--t-fast) var(--ease),border-color var(--t-fast) var(--ease),color var(--t-fast) var(--ease)}
+.soft-key:hover{border-color:var(--accent-line);background:var(--accent-dim)}
+.soft-key.latched{color:var(--accent-ink);background:var(--btn-grad);border-color:var(--accent)}
+.soft-keys-close{margin-left:auto}
+/* выдвижной правый дровер сервисов сеанса */
+.session-drawer{width:360px;max-width:92vw;flex:none;display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line-strong);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);min-height:0;overflow:hidden}
+.session-drawer.hidden{display:none}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.drawer-title{font:700 14px/1.2 var(--font-display);color:var(--text);margin:0}
+.drawer-body{flex:1;min-height:0;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
+.drawer-pane{display:flex;flex-direction:column;gap:12px}
+.drawer-pane.hidden{display:none}
+.drawer-pane .card{padding:14px;background:var(--bg-inset);box-shadow:none}
+.drawer-pane h2{font-size:14.5px;margin:0 0 8px}
 .status{color:var(--text-3);font:500 13px/1.5 var(--font-mono);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-/* полоса сеанса: статусов до четырёх — делить строку поровну и резать «…»
-   нельзя (приёмка 19.10: на ~1260 px подписи обрезались); длинный текст
-   переносится, пустой статус не занимает места */
-.stage-bar .status{flex:1 1 auto;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
-.stage-bar .status:empty{display:none}
-.timer{font:500 14px/1 var(--font-mono);color:var(--text-2);font-variant-numeric:tabular-nums}
-.side{display:flex;flex-direction:column;gap:16px;min-width:0}
-.side h2{font-size:15px;margin-bottom:10px}
+.timer{font:500 13px/1 var(--font-mono);color:var(--text-2);font-variant-numeric:tabular-nums}
 /* чат и терминал: утопленные плиты с тонким скроллом */
-.chat-log{height:220px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--bg-inset);box-shadow:inset 0 2px 10px rgba(0,6,4,.45);scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
+.chat-log{height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--bg-inset);box-shadow:inset 0 2px 10px rgba(0,6,4,.45);scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
 .chat-log p{margin:0 0 7px;font-size:14px;overflow-wrap:anywhere}
 .chat-line strong{color:var(--accent)}
 .chat-row{display:flex;gap:8px;margin-top:10px}
@@ -245,7 +334,7 @@ video.fit-cover{object-fit:cover}
   .manage-wide{grid-column:1;margin:0}
   .manage-grid select{width:100%}
 }
-@media (max-width:900px){.workspace{grid-template-columns:1fr}#view-connect{position:static}.session{grid-template-columns:1fr}.connect-grid{grid-template-columns:1fr}}
+@media (max-width:900px){.workspace{grid-template-columns:1fr}#view-connect{position:static}.connect-grid{grid-template-columns:1fr}.session-drawer{position:absolute;inset:0 0 0 auto;z-index:40;width:340px}}
 @media (max-width:640px){
   .op-head{flex-direction:column;align-items:stretch;gap:10px;padding:12px 14px;margin:8px 8px 0;border-radius:var(--r-lg);position:relative;top:0}
   .op-user{flex-wrap:wrap;gap:8px}
@@ -261,11 +350,12 @@ video.fit-cover{object-fit:cover}
   .card{padding:16px;border-radius:12px}
   .auth-card,.center-card{margin-top:4vh}
   .op-foot{padding:12px 16px}
-  .stage-bar{gap:8px}
-  .stage-bar .btn,.stage-bar select{padding:10px 12px;font-size:14px;min-height:44px}
-  .stage-bar .status{flex-basis:100%}
-  .chat-log{height:180px}
+  .session-bar{padding:6px 8px;gap:6px}
+  .bar-target{max-width:120px}
+  .tb-btn span{display:none}
+  .chat-log{height:200px}
 }
+@media (prefers-reduced-motion:reduce){.tb-btn,.tb-chip,.tb-reveal,.tb-menu-item,.monitor-pill,.soft-key{transition:none}}
 @media (max-width:400px){
   .op-head{padding:10px 12px}
   main{padding:14px 10px 28px}
@@ -675,80 +765,253 @@ video.fit-cover{object-fit:cover}
     <button id="btn-reconnect" class="btn" type="button" data-i18n="web.reconnect.action">Переподключиться</button>
   </section>
 
+  <section id="op-ended" class="card center-card hidden">
+    <h1 data-i18n="web.session.endedTitle">Сеанс завершён</h1>
+    <p class="wait-note" id="op-ended-reason"></p>
+    <button id="btn-close-window" class="btn" type="button" data-i18n="web.session.closeWindow">Закрыть окно</button>
+  </section>
+
   <section id="op-remote" class="session hidden">
-    <div class="stage">
-      <div class="video-box">
-        <video id="remote-video" tabindex="0" autoplay playsinline disablepictureinpicture data-i18n-aria-label="web.aria.video" aria-label="Экран удалённого компьютера"></video>
-        <div id="op-remote-hidden" class="video-note hidden" role="status" data-i18n="web.video.hidden"></div>
-      </div>
-      <div class="stage-bar">
-        <button id="btn-fullscreen" class="btn ghost" type="button" data-i18n="web.session.fullscreen">Во весь экран</button>
-        <button id="btn-fit" class="btn ghost" type="button" data-i18n="web.session.fitFill">Заполнить</button>
-        <button id="btn-privacy" class="btn ghost hidden" type="button" data-i18n="web.privacy.off">Погасить экран</button>
-        <select id="quality-preset" class="btn ghost hidden" aria-label="Качество">
-          <option value="" data-i18n="web.quality.label">Качество</option>
-          <option value="high" data-i18n="web.quality.high">Высокое</option>
-          <option value="medium" data-i18n="web.quality.medium">Среднее</option>
-          <option value="low" data-i18n="web.quality.low">Низкое</option>
-        </select>
-        <span class="status" id="control-status" aria-live="polite"></span>
-        <button id="btn-take-control" class="btn ghost hidden" type="button" data-i18n="op.takeControl">Взять управление</button>
-        <button id="btn-give-control" class="btn ghost hidden" type="button" data-i18n="op.giveControl">Отдать управление</button>
-        <span class="status" id="remote-status" aria-live="polite"></span>
-        <span class="status" id="kb-indicator" aria-live="off"></span>
-        <span class="status hidden" id="op-idle-note" role="alert"></span>
+    <button id="btn-toolbar-reveal" class="tb-reveal hidden" type="button" data-i18n-aria-label="web.tools.toolbarToggle" aria-label="Раскрыть панель">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+      <span>EnotDesk</span>
+    </button>
+
+    <div id="session-toolbar" class="session-bar" role="toolbar" data-i18n-aria-label="web.tools.ariaToolbar" aria-label="Панель инструментов удалённого ПК">
+      <div class="bar-group">
+        <div class="bar-brand">
+          <img src="/brand/enot-brand-72.png" alt="" width="24" height="24">
+          <span id="session-target-title" class="bar-target">EnotDesk</span>
+        </div>
+        <div class="tb-menu-wrap">
+          <button id="btn-stats-popover" class="tb-chip" type="button" aria-expanded="false">
+            <span class="tb-chip-dot" aria-hidden="true"></span>
+            <span class="status" id="remote-status" aria-live="polite"></span>
+          </button>
+          <div id="stats-popover" class="tb-popover hidden" role="dialog">
+            <h3 data-i18n="web.tools.statsTitle">Сведения о соединении</h3>
+            <dl class="stats-grid">
+              <dt data-i18n="web.tools.statsResolution">Разрешение</dt><dd id="stat-res">—</dd>
+              <dt data-i18n="web.tools.statsFps">Кадры/с</dt><dd id="stat-fps">—</dd>
+              <dt data-i18n="web.tools.statsBitrate">Битрейт</dt><dd id="stat-bitrate">—</dd>
+              <dt data-i18n="web.tools.statsRtt">Задержка</dt><dd id="stat-rtt">—</dd>
+              <dt data-i18n="web.tools.statsLoss">Потери</dt><dd id="stat-loss">—</dd>
+              <dt data-i18n="web.tools.statsTransport">Канал</dt><dd id="stat-transport">—</dd>
+              <dt data-i18n="web.tools.statsCodec">Кодек</dt><dd id="stat-codec">—</dd>
+            </dl>
+          </div>
+        </div>
         <span class="timer" id="session-timer"></span>
-        <button id="btn-end" class="btn danger" type="button" data-i18n="web.session.end">Завершить сеанс</button>
+        <span id="op-rec-badge" class="rec-badge hidden"><span class="rec-dot" aria-hidden="true"></span><span id="op-rec-time">REC 00:00</span></span>
+        <div id="monitor-bar" class="monitor-bar hidden" role="group" data-i18n-aria-label="web.tools.monitors" aria-label="Мониторы"></div>
+      </div>
+
+      <div class="bar-group">
+        <div class="tb-menu-wrap">
+          <button id="btn-menu-display" class="tb-btn" type="button" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <span data-i18n="web.tools.display">Экран</span>
+          </button>
+          <div id="menu-display" class="tb-popover hidden" role="menu">
+            <h3 data-i18n="web.tools.scaleLabel">Масштаб</h3>
+            <div class="tb-seg" role="group">
+              <button id="btn-scale-fit" class="tb-btn active" type="button" data-i18n="web.tools.scaleFit">Вписать</button>
+              <button id="btn-scale-original" class="tb-btn" type="button" data-i18n="web.tools.scaleOriginal">1:1</button>
+              <button id="btn-fit" class="tb-btn" type="button" data-i18n="web.session.fitFill">Заполнить</button>
+            </div>
+            <label for="quality-preset" class="note" data-i18n="web.quality.label">Качество</label>
+            <select id="quality-preset" class="hidden" data-i18n-aria-label="web.quality.label" aria-label="Качество">
+              <option value="auto" data-i18n="web.quality.auto">Авто</option>
+              <option value="high" data-i18n="web.quality.high">Высокое</option>
+              <option value="medium" data-i18n="web.quality.medium">Среднее</option>
+              <option value="low" data-i18n="web.quality.low">Низкое</option>
+            </select>
+            <label class="check" for="toggle-local-cursor"><input type="checkbox" id="toggle-local-cursor" checked> <span data-i18n="web.tools.localCursor">Показывать свой курсор</span></label>
+            <button id="btn-privacy" class="tb-menu-item hidden" type="button" data-i18n="web.privacy.off">Погасить экран</button>
+            <button id="btn-block-input" class="tb-menu-item hidden" type="button" data-i18n="web.tools.blockInput">Блокировать ввод пользователя</button>
+          </div>
+        </div>
+
+        <div class="tb-menu-wrap">
+          <button id="btn-menu-actions" class="tb-btn" type="button" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+            <span data-i18n="web.tools.actions">Действия</span>
+          </button>
+          <div id="menu-actions" class="tb-popover hidden" role="menu">
+            <h3 data-i18n="web.tools.combosTitle">Сочетания клавиш</h3>
+            <div class="tb-menu-list" id="combo-list">
+              <button class="tb-menu-item" type="button" data-combo="ctrl-alt-del" data-i18n="web.tools.comboCad">Ctrl + Alt + Del</button>
+              <button class="tb-menu-item" type="button" data-combo="ctrl-shift-esc" data-i18n="web.tools.comboTaskMgr">Диспетчер задач (Ctrl+Shift+Esc)</button>
+              <button class="tb-menu-item" type="button" data-combo="win-l" data-i18n="web.tools.comboWinL">Блокировка (Win+L)</button>
+              <button class="tb-menu-item" type="button" data-combo="win-r" data-i18n="web.tools.comboWinR">Выполнить (Win+R)</button>
+              <button class="tb-menu-item" type="button" data-combo="win-e" data-i18n="web.tools.comboWinE">Проводник (Win+E)</button>
+              <button class="tb-menu-item" type="button" data-combo="alt-tab" data-i18n="web.tools.comboAltTab">Переключить окно (Alt+Tab)</button>
+              <button class="tb-menu-item" type="button" data-combo="alt-f4" data-i18n="web.tools.comboAltF4">Закрыть окно (Alt+F4)</button>
+              <button class="tb-menu-item" type="button" data-combo="printscreen" data-i18n="web.tools.comboPrtSc">PrintScreen</button>
+            </div>
+            <div class="tb-divider"></div>
+            <h3 data-i18n="web.tools.typeTextTitle">Ввести текст набором</h3>
+            <div class="tb-type-row">
+              <input id="type-text-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="web.tools.typeTextPlaceholder" placeholder="Пароль или команда (ASCII)…">
+              <button id="btn-type-text" class="btn" type="button" data-i18n="web.tools.typeTextSend">Набрать</button>
+            </div>
+            <div id="power-menu-group" class="hidden">
+              <div class="tb-divider"></div>
+              <h3 data-i18n="web.tools.powerTitle">Питание машины</h3>
+              <div class="tb-menu-list">
+                <button id="btn-power-lock" class="tb-menu-item" type="button" data-i18n="web.tools.powerLock">Заблокировать ПК</button>
+                <button id="btn-power-reboot" class="tb-menu-item danger" type="button" data-i18n="web.tools.powerReboot">Перезагрузить ПК</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <button id="btn-soft-keys" class="tb-btn" type="button" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+          <span data-i18n="web.tools.softKeys">Клавиши</span>
+        </button>
+
+        <button id="btn-screenshot" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span data-i18n="web.tools.screenshot">Снимок</span>
+        </button>
+
+        <button id="btn-record" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>
+          <span id="record-btn-label" data-i18n="web.tools.recordStart">Запись</span>
+        </button>
+
+        <span class="tb-sep" aria-hidden="true"></span>
+        <span class="status" id="control-status" aria-live="polite"></span>
+        <button id="btn-take-control" class="tb-btn hidden" type="button" data-i18n="op.takeControl">Взять управление</button>
+        <button id="btn-give-control" class="tb-btn hidden" type="button" data-i18n="op.giveControl">Отдать управление</button>
+      </div>
+
+      <div class="bar-group">
+        <button id="btn-drawer-chat" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span data-i18n="web.chat.title">Чат</span>
+          <span id="chat-unread-badge" class="tb-badge hidden">0</span>
+        </button>
+        <button id="btn-drawer-files" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span data-i18n="web.files.title">Файлы</span>
+        </button>
+        <button id="btn-drawer-clip" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+          <span data-i18n="web.clip.title">Буфер</span>
+          <span id="clip-ready-dot" class="tb-dot hidden" aria-hidden="true"></span>
+        </button>
+        <button id="btn-drawer-term" class="tb-btn hidden" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span data-i18n="web.machines.action.terminal">Терминал</span>
+        </button>
+        <button id="btn-drawer-participants" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span data-i18n="op.participants.title">Участники</span>
+        </button>
+
+        <span class="tb-sep" aria-hidden="true"></span>
+        <button id="btn-fullscreen" class="tb-btn" type="button" data-i18n-aria-label="web.session.fullscreen" aria-label="Во весь экран">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+        </button>
+        <button id="btn-toolbar-toggle" class="tb-btn" type="button" data-i18n-aria-label="web.tools.toolbarToggle" aria-label="Свернуть панель">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>
+        </button>
+        <button id="btn-end" class="tb-btn tb-danger" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"/></svg>
+          <span data-i18n="web.session.end">Завершить</span>
+        </button>
       </div>
     </div>
-    <div class="side">
-      <div class="card hidden" id="op-participants">
-        <h2 data-i18n="op.participants.title">Участники</h2>
-        <ul class="participants" id="op-participants-list"></ul>
-        <label class="check"><input type="checkbox" id="op-observe"><span data-i18n="op.participants.observe">Только смотреть</span></label>
-        <p class="muted hidden" id="op-observe-hint" data-i18n="op.participants.observeHint"></p>
-      </div>
-      <div class="card">
-        <h2 data-i18n="web.chat.title">Чат</h2>
-        <div class="chat-log" id="op-chat-log" data-i18n-aria-label="web.aria.chatLog" aria-label="История чата"></div>
-        <div class="chat-row">
-          <input id="op-chat-input" data-i18n-placeholder="op.chatPlaceholder" placeholder="Сообщение клиенту…">
-          <button id="btn-chat-send" class="btn" type="button" data-i18n="web.chat.send">Отправить</button>
+
+    <div class="session-body">
+      <div class="stage">
+        <div id="video-box" class="video-box">
+          <video id="remote-video" tabindex="0" autoplay playsinline disablepictureinpicture data-i18n-aria-label="web.aria.video" aria-label="Экран удалённого компьютера"></video>
+          <div id="op-remote-hidden" class="video-note hidden" role="status" data-i18n="web.video.hidden"></div>
+        </div>
+        <div id="soft-keys-bar" class="soft-keys-bar hidden" role="region" data-i18n-aria-label="web.tools.ariaSoftKeys" aria-label="Экранные спецклавиши">
+          <div id="soft-keys-mod" class="soft-keys-group"></div>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <div id="soft-keys-sys" class="soft-keys-group"></div>
+          <span class="tb-sep" aria-hidden="true"></span>
+          <div id="soft-keys-fn" class="soft-keys-group"></div>
+          <button id="btn-soft-keys-close" class="tb-btn soft-keys-close" type="button" data-i18n="web.tools.softKeysClose">Скрыть клавиши</button>
+        </div>
+        <div class="stage-hud">
+          <div class="hud-left">
+            <span class="status" id="kb-indicator" aria-live="off"></span>
+            <span class="hud-toast hidden" id="op-action-toast" aria-live="polite"></span>
+          </div>
+          <div class="hud-right">
+            <span class="hud-alert hidden" id="op-input-blocked-badge" data-i18n="web.tools.blockInputActive">Ввод пользователя заблокирован</span>
+            <span class="status hidden" id="op-idle-note" role="alert"></span>
+          </div>
         </div>
       </div>
-      <div class="card">
-        <h2 data-i18n="web.clip.title">Буфер обмена</h2>
-        <label class="check"><input type="checkbox" id="clip-op-toggle" checked><span data-i18n="web.clip.hint"></span></label>
-        <button id="btn-op-clip-paste" class="btn ghost hidden" type="button" data-i18n="web.clip.paste">Вставить из сеанса</button>
-      </div>
-      <div class="card file-list">
-        <h2 data-i18n="web.files.title">Файлы</h2>
-        <button id="btn-op-file" class="btn ghost" type="button" data-i18n="web.files.pick">Выбрать файл</button>
-        <input type="file" id="op-file-input" class="hidden">
-        <p class="note" data-i18n="web.files.drop"></p>
-        <p id="file-op-status" aria-live="polite"></p>
-        <div id="op-file-list"></div>
-      </div>
-      <div class="card hidden" id="op-join-card">
-        <h2 data-i18n="web.machines.joinTitle">Подключение коллег</h2>
-        <p class="note" data-i18n="web.machines.joinHint"></p>
-        <div class="join-creds">
-          <div class="row"><span class="note" data-i18n="client.idLabel"></span> <code id="op-join-id" class="join-code" title=""></code></div>
-          <div class="row"><span class="note" data-i18n="client.passLabel"></span> <code id="op-join-pass" class="join-code" title=""></code></div>
+
+      <aside id="session-drawer" class="session-drawer hidden" data-i18n-aria-label="web.tools.ariaDrawer" aria-label="Боковая панель сеанса">
+        <div class="drawer-head">
+          <h2 id="drawer-title" class="drawer-title" data-i18n="web.chat.title">Чат</h2>
+          <button id="btn-drawer-close" class="tb-btn" type="button" data-i18n-aria-label="web.tools.drawerClose" aria-label="Закрыть панель">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
         </div>
-      </div>
-      <div class="card hidden" id="op-term">
-        <h2 data-i18n="term.title">Терминал машины</h2>
-        <p class="note" data-i18n="term.limits"></p>
-        <p class="note" id="op-term-status" aria-live="polite"></p>
-        <pre class="term-log" id="op-term-out" tabindex="0"></pre>
-        <div class="row">
-          <input id="op-term-input" data-i18n-placeholder="term.placeholder" placeholder="команда…" autocomplete="off" spellcheck="false">
-          <button id="btn-term-send" class="btn" type="button" data-i18n="term.send">Отправить</button>
-          <button id="btn-term-retry" class="btn ghost hidden" type="button" data-i18n="term.retry">Повторить</button>
-          <button id="btn-term-close" class="btn ghost" type="button" data-i18n="term.close">Закрыть</button>
+        <div class="drawer-body">
+          <div id="drawer-pane-chat" class="drawer-pane">
+            <div class="chat-log" id="op-chat-log" data-i18n-aria-label="web.aria.chatLog" aria-label="История чата"></div>
+            <div class="chat-row">
+              <input id="op-chat-input" data-i18n-placeholder="op.chatPlaceholder" placeholder="Сообщение клиенту…">
+              <button id="btn-chat-send" class="btn" type="button" data-i18n="web.chat.send">Отправить</button>
+            </div>
+          </div>
+
+          <div id="drawer-pane-files" class="drawer-pane hidden file-list">
+            <button id="btn-op-file" class="btn ghost" type="button" data-i18n="web.files.pick">Выбрать файл</button>
+            <input type="file" id="op-file-input" class="hidden">
+            <p class="note" data-i18n="web.files.drop"></p>
+            <p id="file-op-status" aria-live="polite"></p>
+            <div id="op-file-list"></div>
+          </div>
+
+          <div id="drawer-pane-clip" class="drawer-pane hidden">
+            <label class="check"><input type="checkbox" id="clip-op-toggle" checked><span data-i18n="web.clip.hint"></span></label>
+            <button id="btn-op-clip-paste" class="btn ghost hidden" type="button" data-i18n="web.clip.paste">Вставить из сеанса</button>
+          </div>
+
+          <div id="drawer-pane-term" class="drawer-pane hidden">
+            <div id="op-term" class="hidden">
+              <p class="note" data-i18n="term.limits"></p>
+              <p class="note" id="op-term-status" aria-live="polite"></p>
+              <pre class="term-log" id="op-term-out" tabindex="0"></pre>
+              <div class="row">
+                <input id="op-term-input" data-i18n-placeholder="term.placeholder" placeholder="команда…" autocomplete="off" spellcheck="false">
+                <button id="btn-term-send" class="btn" type="button" data-i18n="term.send">Отправить</button>
+                <button id="btn-term-retry" class="btn ghost hidden" type="button" data-i18n="term.retry">Повторить</button>
+                <button id="btn-term-close" class="btn ghost" type="button" data-i18n="term.close">Закрыть</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="drawer-pane-participants" class="drawer-pane hidden">
+            <div class="card hidden" id="op-participants">
+              <h2 data-i18n="op.participants.title">Участники</h2>
+              <ul class="participants" id="op-participants-list"></ul>
+              <label class="check"><input type="checkbox" id="op-observe"><span data-i18n="op.participants.observe">Только смотреть</span></label>
+              <p class="muted hidden" id="op-observe-hint" data-i18n="op.participants.observeHint"></p>
+            </div>
+            <div class="card hidden" id="op-join-card">
+              <h2 data-i18n="web.machines.joinTitle">Подключение коллег</h2>
+              <p class="note" data-i18n="web.machines.joinHint"></p>
+              <div class="join-creds">
+                <div class="row"><span class="note" data-i18n="client.idLabel"></span> <code id="op-join-id" class="join-code" title=""></code></div>
+                <div class="row"><span class="note" data-i18n="client.passLabel"></span> <code id="op-join-pass" class="join-code" title=""></code></div>
+              </div>
+            </div>
+          </div>
         </div>
-      </div>
+      </aside>
     </div>
   </section>
 </main>

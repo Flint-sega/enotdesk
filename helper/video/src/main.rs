@@ -21,7 +21,7 @@ use windows::Win32::System::Power::{
 };
 use std::fs::File;
 use std::io::{Read, Write as _};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,12 @@ struct Shared {
     input_at: Mutex<Option<Instant>>,
     uac: AtomicBool,
     locked: AtomicBool,
+    input_blocked: AtomicBool,
+    monitor_index: AtomicU32,
+    wanted_monitor: AtomicU32,
+    monitor_count: AtomicU32,
+    monitor_dirty: AtomicBool,
+    monitor_rect: Mutex<(i32, i32, i32, i32)>,
 }
 
 impl Shared {
@@ -166,6 +172,12 @@ impl Shared {
             input_at: Mutex::new(None),
             uac: AtomicBool::new(false),
             locked: AtomicBool::new(false),
+            input_blocked: AtomicBool::new(false),
+            monitor_index: AtomicU32::new(0),
+            wanted_monitor: AtomicU32::new(0),
+            monitor_count: AtomicU32::new(1),
+            monitor_dirty: AtomicBool::new(false),
+            monitor_rect: Mutex::new((0, 0, 0, 0)),
         }
     }
 }
@@ -422,7 +434,12 @@ fn run() -> Result<i32, String> {
     // startup exit (1). privacy_sleep is false by construction here (no pipe
     // commands have been processed yet).
     let mut capturer = match win::Capture::new() {
-        Ok(cap) => Capturer::Dxgi { cap, dup: None },
+        Ok(cap) => {
+            shared.monitor_count.store(cap.monitor_count, Ordering::Relaxed);
+            shared.monitor_index.store(cap.monitor_index, Ordering::Relaxed);
+            *shared.monitor_rect.lock().unwrap_or_else(|p| p.into_inner()) = cap.monitor_rect;
+            Capturer::Dxgi { cap, dup: None }
+        }
         Err(e) => switch_to_gdi(&shared, "no-dxgi", &e, None)
             .map_err(|ge| format!("capture init: {e}; gdi fallback: {ge}"))?,
     };
@@ -706,6 +723,19 @@ fn handle_command(
         }
         "wake" => enqueue(input_tx, InputJob::Wake, shared),
         "sleep" => enqueue(input_tx, InputJob::Sleep, shared),
+        "sas" => enqueue(input_tx, InputJob::Sas, shared),
+        "lock" => enqueue(input_tx, InputJob::Lock, shared),
+        "block-input" => {
+            let enabled = doc.get("enabled").and_then(Json::as_bool).unwrap_or(false);
+            enqueue(input_tx, InputJob::BlockInput(enabled), shared);
+        }
+        "monitor" => {
+            if let Some(idx) = doc.get("index").and_then(Json::as_num) {
+                let target = idx.clamp(0.0, 15.0) as u32;
+                shared.wanted_monitor.store(target, Ordering::SeqCst);
+                shared.monitor_dirty.store(true, Ordering::SeqCst);
+            }
+        }
         // R5-01: отпустить всё нажатое и не отпущенное — канал ввода оператора
         // оборвался или управление перешло другому, его «up» больше не придёт.
         "release" => enqueue(input_tx, InputJob::ReleaseAll { why: "cmd" }, shared),
@@ -743,6 +773,9 @@ enum InputJob {
     Wheel { dy: f64 },
     Wake,
     Sleep,
+    Sas,
+    Lock,
+    BlockInput(bool),
     // D4 (spec rev 3): one input probe (manual {"cmd":"probe"} in this
     // revision). Executed on the input thread -- the only thread that owns
     // the attached input desktop.
@@ -939,6 +972,9 @@ fn input_thread(
         // только на него; командный release службе не подтверждается.
         let session_end_release = matches!(&job, InputJob::ReleaseAll { why: "session-end" });
         execute_job(shared, privacy_sleep, &mut probe_log_at, job, &mut held);
+        if session_end_release && shared.input_blocked.swap(false, Ordering::Relaxed) {
+            let _ = win::block_input(false);
+        }
         if session_end_release {
             let _ = release_tx.send(());
         }
@@ -963,7 +999,8 @@ fn execute_job(
             // D10.1: любая команда оператора освежает водяной знак активности,
             // по которому авто-нудж решает, идёт ли сейчас живой ввод.
             *shared.input_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-            let (moved, mgle) = win::mouse_move_cursor(x, y);
+            let rect = *shared.monitor_rect.lock().unwrap_or_else(|p| p.into_inner());
+            let (moved, mgle) = win::mouse_move_cursor_in(x, y, rect);
             match buttons.as_str() {
                 "down" | "up" => {
                     let down = buttons == "down";
@@ -1048,6 +1085,26 @@ fn execute_job(
             // v0.6 fix (review): privacy sleep — the stuck-display watchdog
             // must not silently turn the screen back on after 5 s of silence.
             privacy_sleep.store(true, Ordering::Relaxed);
+        }
+        InputJob::Sas => {
+            let (ok, err) = win::send_sas();
+            if !ok {
+                set_last_err(shared, &format!("cmd sas: {err}"));
+            }
+        }
+        InputJob::Lock => {
+            let (ok, err) = win::lock_workstation();
+            if !ok {
+                set_last_err(shared, &format!("cmd lock: {err}"));
+            }
+        }
+        InputJob::BlockInput(enabled) => {
+            let (ok, err) = win::block_input(enabled);
+            if ok {
+                shared.input_blocked.store(enabled, Ordering::Relaxed);
+            } else {
+                set_last_err(shared, &format!("cmd block-input({enabled}): {err}"));
+            }
         }
         InputJob::Probe => {
             // D4 (spec rev 3): read the cursor, nudge +2 px by X (SetCursorPos
@@ -1185,6 +1242,11 @@ fn switch_to_gdi(
         None => win::Wic::new()?,
     };
     set_mode(shared, "gdi");
+    // GDI always captures the primary monitor; clear stale DXGI multi-monitor state.
+    shared.monitor_count.store(1, Ordering::Relaxed);
+    shared.monitor_index.store(0, Ordering::Relaxed);
+    shared.monitor_dirty.store(false, Ordering::SeqCst);
+    *shared.monitor_rect.lock().unwrap_or_else(|p| p.into_inner()) = (0, 0, 0, 0);
     log_line(&format!(
         "{{\"ev\":\"capture\",\"mode\":\"gdi\",\"reason\":\"{reason}\",\"err\":\"{}\"}}",
         proto::jstr(&ascii(trigger_err))
@@ -1311,6 +1373,21 @@ fn capture_session(
 
         match capturer {
             Capturer::Dxgi { cap, dup } => {
+                if shared.monitor_dirty.swap(false, Ordering::SeqCst) {
+                    let target = shared.wanted_monitor.load(Ordering::SeqCst);
+                    match win::Capture::new_for_monitor(target) {
+                        Ok(next_cap) => {
+                            shared.monitor_count.store(next_cap.monitor_count, Ordering::Relaxed);
+                            shared.monitor_index.store(next_cap.monitor_index, Ordering::Relaxed);
+                            *shared.monitor_rect.lock().unwrap_or_else(|p| p.into_inner()) = next_cap.monitor_rect;
+                            *dup = None;
+                            *cap = next_cap;
+                            seeded = false;
+                            dup_since = Some(Instant::now());
+                        }
+                        Err(e) => set_last_err(shared, &format!("monitor switch {target}: {e}")),
+                    }
+                }
                 // Duplication handle: (re)create lazily. The GDI switch
                 // (trigger а) is only for a process where DDA never delivered
                 // a frame; DDA that worked before keeps the old ladder -- 50
@@ -1716,7 +1793,7 @@ fn status_json(shared: &Shared, fps: u64, pr: u64, empty: u64, vp: u64, uac: boo
     // probe = last probe outcome (persists across windows, "-" = none yet).
     let probe_last = *shared.probe_last.lock().unwrap_or_else(|p| p.into_inner());
     format!(
-        "{{\"mode\":\"{}\",\"fps\":{},\"pr\":{},\"empty\":{},\"vp\":{},\"probe\":\"{}\",\"lastErr\":\"{}\",\"uac\":{},\"locked\":{},\"displayOff\":{}}}",
+        "{{\"mode\":\"{}\",\"fps\":{},\"pr\":{},\"empty\":{},\"vp\":{},\"probe\":\"{}\",\"lastErr\":\"{}\",\"uac\":{},\"locked\":{},\"displayOff\":{},\"inputBlocked\":{},\"monitors\":{},\"monitor\":{}}}",
         mode(shared),
         fps,
         pr,
@@ -1727,6 +1804,9 @@ fn status_json(shared: &Shared, fps: u64, pr: u64, empty: u64, vp: u64, uac: boo
         uac,
         locked,
         display_off(shared),
+        shared.input_blocked.load(Ordering::Relaxed),
+        shared.monitor_count.load(Ordering::Relaxed),
+        shared.monitor_index.load(Ordering::Relaxed),
     )
 }
 

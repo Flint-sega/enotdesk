@@ -5,7 +5,10 @@
 
 const NAMED = {
   Space: 'space', Enter: 'enter', NumpadEnter: 'enter', Tab: 'tab', Escape: 'escape',
-  Backspace: 'backspace', Delete: 'delete',
+  Backspace: 'backspace', Delete: 'delete', Insert: 'insert',
+  CapsLock: 'capslock', NumLock: 'numlock', PrintScreen: 'printscreen',
+  F1: 'f1', F2: 'f2', F3: 'f3', F4: 'f4', F5: 'f5', F6: 'f6',
+  F7: 'f7', F8: 'f8', F9: 'f9', F10: 'f10', F11: 'f11', F12: 'f12',
   ArrowUp: 'arrowup', ArrowDown: 'arrowdown', ArrowLeft: 'arrowleft', ArrowRight: 'arrowright',
   Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
   ShiftLeft: 'shift', ShiftRight: 'shift', ControlLeft: 'control', ControlRight: 'control',
@@ -18,8 +21,11 @@ const NAMED = {
 // Запасной путь для платформ без e.code: старая логика по e.key (только латиница).
 const LEGACY_KEY = {
   ' ': 'space', Enter: 'enter', Tab: 'tab', Escape: 'escape', Backspace: 'backspace',
-  Delete: 'delete', ArrowUp: 'arrowup', ArrowDown: 'arrowdown', ArrowLeft: 'arrowleft',
-  ArrowRight: 'arrowright', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+  Delete: 'delete', Insert: 'insert', CapsLock: 'capslock', NumLock: 'numlock', PrintScreen: 'printscreen',
+  F1: 'f1', F2: 'f2', F3: 'f3', F4: 'f4', F5: 'f5', F6: 'f6',
+  F7: 'f7', F8: 'f8', F9: 'f9', F10: 'f10', F11: 'f11', F12: 'f12',
+  ArrowUp: 'arrowup', ArrowDown: 'arrowdown', ArrowLeft: 'arrowleft', ArrowRight: 'arrowright',
+  Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
   Shift: 'shift', Control: 'control', Alt: 'alt', Meta: 'meta',
 };
 

@@ -159,6 +159,11 @@ export function createSignalClient({ url, wsFactory = (u) => new WebSocket(u), a
             // privacy-честность (v0.6): реальное состояние дисплея машины —
             // оператор корректирует кнопку «Погасить экран» по факту
             ...(typeof status.helper.displayOff === 'boolean' ? { displayOff: status.helper.displayOff } : {}),
+            ...(typeof status.helper.inputBlocked === 'boolean' ? { inputBlocked: status.helper.inputBlocked } : {}),
+            ...(Number.isInteger(status.helper.monitors) && status.helper.monitors >= 1 && status.helper.monitors <= 16
+              ? { monitors: status.helper.monitors } : {}),
+            ...(Number.isInteger(status.helper.monitor) && status.helper.monitor >= 0 && status.helper.monitor < 16
+              ? { monitor: status.helper.monitor } : {}),
           },
         } : {}),
       }));

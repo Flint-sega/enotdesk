@@ -11,9 +11,31 @@ export function createAgentInputSink({ nativeInput, getBounds, log } = {}) {
         if (typeof m?.data !== 'string') return;
         let ev;
         try { ev = JSON.parse(m.data); } catch { return; } // мусор не роняет канал
-        // Гашение дисплея — фича Windows-хелпера (sleep/wake); на Linux v1
-        // честно не поддерживается — молча игнорируем, не эмулируем.
-        if (ev?.display === 'off' || ev?.display === 'on') return;
+        const reply = (obj) => {
+          try { if (typeof ch.send === 'function' && ch.readyState === 'open') ch.send(JSON.stringify(obj)); } catch { /* канал закрывается */ }
+        };
+        // Гашение дисплея, SAS, блокировка ввода, смена монитора и пресет качества —
+        // фичи Windows-хелпера; на Linux/macOS v1 честно не поддерживаются.
+        if (ev?.display === 'off' || ev?.display === 'on') {
+          reply({ type: 'action-result', action: 'display', ok: false, reason: 'platform-unsupported' });
+          return;
+        }
+        if (ev?.cmd === 'sas' || ev?.cmd === 'lock') {
+          reply({ type: 'action-result', action: ev.cmd, ok: false, reason: 'platform-unsupported' });
+          return;
+        }
+        if (typeof ev?.blockInput === 'boolean') {
+          reply({ type: 'action-result', action: 'block-input', ok: false, reason: 'platform-unsupported' });
+          return;
+        }
+        if (Number.isInteger(ev?.monitor)) {
+          reply({ type: 'action-result', action: 'monitor', ok: false, reason: 'platform-unsupported' });
+          return;
+        }
+        if (typeof ev?.quality === 'string') {
+          reply({ type: 'action-result', action: 'quality', ok: false, reason: 'platform-unsupported' });
+          return;
+        }
         const bounds = getBounds?.() ?? null;
         // Как в attended-пайплайне (input-pipeline.mjs): move без реальных
         // границ уехал бы в угол (0,0) с ответом ok:true — честный отказ вместо

@@ -63,7 +63,10 @@ test('allowlist клавиш — единственный источник: expo
   for (const key of INPUT_KEYS) {
     assert.equal(validateInputEvent({ type: 'key', key, down: true }).ok, true, key);
   }
-  // известные неподдерживаемые клавиши честно отклоняются (кириллица, F-клавиши)
+  // известные неподдерживаемые клавиши честно отклоняются (кириллица, F13+)
   assert.equal(validateInputEvent({ type: 'key', key: 'ф', down: true }).ok, false);
-  assert.equal(validateInputEvent({ type: 'key', key: 'F12', down: true }).ok, false);
+  assert.equal(validateInputEvent({ type: 'key', key: 'F13', down: true }).ok, false);
+  // функциональные и служебные клавиши поддерживаются
+  assert.equal(validateInputEvent({ type: 'key', key: 'f12', down: true }).ok, true);
+  assert.equal(validateInputEvent({ type: 'key', key: 'printscreen', down: true }).ok, true);
 });

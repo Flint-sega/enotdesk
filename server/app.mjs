@@ -162,6 +162,8 @@ const OPERATOR_ASSETS = {
       'account.js': 'text/javascript',
       // machine-resume.mjs — восстановление экрана сеанса машины (RV-02-3), операторский модуль страницы
       'machine-resume.mjs': 'text/javascript',
+      // remote-tools.mjs — инструменты окна управления ПК (сочетания, печать текста, статистика, запись)
+      'remote-tools.mjs': 'text/javascript',
       // site.css — раскладка витрины и /downloads (server/landing.mjs)
       'theme.css': 'text/css', 'site.css': 'text/css', 'grain.svg': 'image/svg+xml',
     },
@@ -473,6 +475,8 @@ export function createServer(opts = {}) {
       agentRegister: opts.limits?.agentRegister ?? new RateLimiter(10, 60_000),
       // toast на экран машины: нечастая операция, лимит на всякий случай
       machineToast: opts.limits?.machineToast ?? new RateLimiter(10, 60_000),
+      // команды питания (блокировка / перезагрузка): отдельный строгий лимит
+      machinePower: opts.limits?.machinePower ?? new RateLimiter(10, 60_000),
       // Wake-on-LAN (R10): разбудить офлайн-машину через онлайн-соседа — тоже
       // нечастая операция поддержки
       wol: opts.limits?.wol ?? new RateLimiter(10, 60_000),
@@ -536,6 +540,9 @@ export function createServer(opts = {}) {
   // любая из них (первая, кто забрал).
   const pendingWakes = new Map(); // machineId (цель) -> {id, macs, targetMachineId, couriers, queuedAt, issued}
   const wakeWaiters = new Map(); // machineId (цель) -> [{id, done, resolve}]
+  // Команды питания (lock / reboot): одноразовая очередь в памяти, как у toast.
+  const pendingPower = new Map(); // machineId -> {id, action, at, issued}
+  const powerWaiters = new Map(); // machineId -> [{id, done, resolve}]
 
   function send(ws, obj) {
     if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
@@ -838,7 +845,7 @@ export function createServer(opts = {}) {
   // Релей: разовая зачистка просроченных файлов при старте (и далее в housekeeper).
   function sweepRelayFiles() {
     if (cfg.relayTtlDays <= 0) return; // 0 — без истечения
-    const cutoff = new Date(cfg.nowMs() - cfg.relayTtlDays * 86_400_000).toISOString();
+    const cutoff = new Date(cfg.nowMs()).toISOString();
     const rows = db.prepare('SELECT id, path FROM relay_files WHERE expires_at < ?').all(cutoff);
     for (const row of rows) {
       try { fs.unlinkSync(row.path); } catch { /* уже удалён */ }
@@ -955,6 +962,9 @@ export function createServer(opts = {}) {
       const expected = Buffer.from(row.token_hash);
       if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
         return err(res, 403, 'bad_token', 'Неверная ссылка');
+      }
+      if (cfg.relayTtlDays > 0 && row.expires_at <= new Date(cfg.nowMs()).toISOString()) {
+        return err(res, 410, 'gone', 'Срок хранения файла истёк');
       }
       if (!fs.existsSync(row.path)) return err(res, 410, 'gone', 'Срок хранения файла истёк');
       res.writeHead(200, {
@@ -2122,6 +2132,53 @@ export function createServer(opts = {}) {
       // курьер ответил отказом — доносим его причину честно
       return ok(res, 200, { delivered: false, reason: result.reason || 'courier_failed' });
     }
+    m = p.match(/^\/machines\/([^/]+)\/power$/);
+    if (m && req.method === 'POST') {
+      const locale = pickLocale(req.headers['accept-language']);
+      if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
+      if (!['admin', 'operator'].includes(user.role)) return err(res, 403, 'forbidden', 'Недостаточно прав');
+      if (!cfg.limits.machinePower.take(`ip:${ip(req)}`)) {
+        return err(res, 429, 'rate_limited', t('machines.powerLimited', {}, locale));
+      }
+      const machine = machinesStore.get(m[1]);
+      if (!machine) return err(res, 404, 'not_found', t('machines.notFound', {}, locale));
+      const action = typeof body?.action === 'string' ? body.action.trim() : '';
+      if (!['lock', 'reboot'].includes(action)) {
+        return err(res, 400, 'bad_request', t('machines.powerBad', {}, locale));
+      }
+      if (machine.revoked_at) return err(res, 409, 'machine_revoked', t('machines.revoked', {}, locale));
+      if (!machine.agent_token_hash) return err(res, 409, 'not_registered', t('machines.notRegistered', {}, locale));
+      if (!machinesStore.out(machine).online) return err(res, 409, 'machine_offline', t('machines.machineOffline', {}, locale));
+      // P1-1: оператор без активного утверждённого сеанса на этой машине не может
+      // обходить PIN-политику и перезагружать чужие машины; admin может всегда.
+      if (user.role !== 'admin') {
+        const active = db.prepare(`
+          SELECT 1 FROM sessions s
+          LEFT JOIN session_operators so ON so.session_id = s.id AND so.user_id = ?
+          WHERE s.machine_id = ? AND s.state = 'approved'
+            AND (s.operator_id = ? OR so.user_id IS NOT NULL)
+          LIMIT 1`).get(user.id, machine.id, user.id);
+        if (!active) return err(res, 403, 'forbidden', t('machines.powerSessionRequired', {}, locale));
+      }
+      const id = crypto.randomUUID();
+      pendingPower.set(machine.id, { id, action, at: cfg.nowMs(), issued: false });
+      auditLog(db, user.id, 'machine.power', machine.id, { action });
+      const result = await new Promise((resolve) => {
+        const list = powerWaiters.get(machine.id) ?? [];
+        const waiter = { id, done: false, timer: null, resolve };
+        waiter.timer = setTimeout(() => {
+          waiter.done = true;
+          const rest = (powerWaiters.get(machine.id) ?? []).filter((w) => !w.done);
+          if (rest.length) powerWaiters.set(machine.id, rest);
+          else powerWaiters.delete(machine.id);
+          resolve(null);
+        }, cfg.toastWaitMs);
+        waiter.timer.unref?.();
+        list.push(waiter);
+        powerWaiters.set(machine.id, list);
+      });
+      return ok(res, 200, { ok: true, result });
+    }
     m = p.match(/^\/machines\/([^/]+)$/);
     if (m && (req.method === 'GET' || req.method === 'DELETE')) {
       // одна машина: GET — наружный объект с инвентарём (R06), DELETE — удаление.
@@ -2254,7 +2311,44 @@ export function createServer(opts = {}) {
           break;
         }
       }
-      return ok(res, 200, { ok: true, ...(toast ? { toast } : {}), ...(wake ? { wake } : {}) });
+
+      // Команды питания (lock / reboot): ответ агента по ранее выданной команде
+      const pendingPow = pendingPower.get(machine.id);
+      const pr = body && typeof body.powerResult === 'object' && body.powerResult !== null ? body.powerResult : null;
+      if (pendingPow && pr && pr.id === pendingPow.id) {
+        pendingPower.delete(machine.id);
+        const result = { ok: pr.ok === true };
+        if (typeof pr.reason === 'string' && pr.reason) result.reason = pr.reason.slice(0, 60);
+        const waiters = powerWaiters.get(machine.id) ?? [];
+        const remaining = waiters.filter((w) => {
+          if (w.done) return false;
+          if (w.id !== pendingPow.id) return true;
+          w.done = true;
+          if (w.timer) clearTimeout(w.timer);
+          w.resolve(result);
+          return false;
+        });
+        if (remaining.length) powerWaiters.set(machine.id, remaining);
+        else powerWaiters.delete(machine.id);
+      }
+
+      let power = null;
+      const queuedPower = pendingPower.get(machine.id);
+      if (queuedPower && !queuedPower.issued) {
+        if (cfg.nowMs() - queuedPower.at <= cfg.toastTtlMs) {
+          queuedPower.issued = true;
+          power = { id: queuedPower.id, action: queuedPower.action };
+        } else {
+          pendingPower.delete(machine.id);
+        }
+      }
+
+      return ok(res, 200, {
+        ok: true,
+        ...(toast ? { toast } : {}),
+        ...(wake ? { wake } : {}),
+        ...(power ? { power } : {}),
+      });
     }
 
     // ---- pages / brand / downloads ----
@@ -2586,6 +2680,12 @@ export function createServer(opts = {}) {
       if (role === 'host' && fresh.state === 'approved') {
         // replay после переподключения: ворота ввода открывает только реальный approved
         send(ws, { type: 'approved', claimId: s.claim_id });
+        // Осиротевший approved-сеанс без подключённых операторов (например, после
+        // перезапуска сервера или обрыва оператора до создания rt): взводим грейс,
+        // иначе хост бесконечно продлевает lease без помощника (находка 23.12).
+        if (cfg.graceMs > 0 && rt.opSockets.size === 0 && rt.opLostAt == null) {
+          rt.opLostAt = Date.now();
+        }
         // Мультиоператор (модель RustDesk): хост после обрыва сигналинга должен
         // знать ВСЕХ присоединённых операторов — каждому он поднимет свой pc
         // (offer адресуется). Без этого оператор, зацепившийся в окно обрыва,
@@ -2596,7 +2696,7 @@ export function createServer(opts = {}) {
         }
       }
       if (role === 'operator' && fresh.state === 'approved') {
-        send(ws, { type: 'approved', claimId: s.claim_id });
+        send(ws, { type: 'approved', claimId: msg.claimId });
         // offer приходит АДРЕСОВАННО от хоста (host → attachOperator → offer c
         // to:claimId): реплей не нужен и невозможен — у каждого оператора свой pc
       }
@@ -2782,12 +2882,20 @@ export function createServer(opts = {}) {
         const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 60) : '';
         const helperState = typeof msg.helper?.state === 'string' ? msg.helper.state.slice(0, 30) : '';
         const helperDisplayOff = typeof msg.helper?.displayOff === 'boolean' ? msg.helper.displayOff : null;
+        const helperInputBlocked = typeof msg.helper?.inputBlocked === 'boolean' ? msg.helper.inputBlocked : null;
+        const helperMonitors = Number.isInteger(msg.helper?.monitors) && msg.helper.monitors >= 1 && msg.helper.monitors <= 16
+          ? msg.helper.monitors : null;
+        const helperMonitor = Number.isInteger(msg.helper?.monitor) && msg.helper.monitor >= 0 && msg.helper.monitor < 16
+          ? msg.helper.monitor : null;
         const out = {
           type: 'machine-video',
           state,
           ...(reason ? { reason } : {}),
           ...(helperState ? { helperState } : {}),
           ...(helperDisplayOff !== null ? { helperDisplayOff } : {}),
+          ...(helperInputBlocked !== null ? { helperInputBlocked } : {}),
+          ...(helperMonitors !== null ? { helperMonitors } : {}),
+          ...(helperMonitor !== null ? { helperMonitor } : {}),
         };
         for (const opWs of rt.opSockets.keys()) send(opWs, out);
         return;

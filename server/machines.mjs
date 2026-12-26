@@ -235,6 +235,11 @@ export function createMachinesStore(db, { nowMs = Date.now, onlineWindowMs = ONL
           'UPDATE machines SET last_seen_at=? WHERE id=? AND agent_token_hash IS NOT NULL'
         ).run(nowIso(), id).changes === 1;
       }
+      if (typeof inventory.appVersion === 'string' && inventory.appVersion) {
+        return db.prepare(
+          'UPDATE machines SET last_seen_at=?, inventory=?, agent_version=? WHERE id=? AND agent_token_hash IS NOT NULL'
+        ).run(nowIso(), JSON.stringify(inventory), inventory.appVersion, id).changes === 1;
+      }
       return db.prepare(
         'UPDATE machines SET last_seen_at=?, inventory=? WHERE id=? AND agent_token_hash IS NOT NULL'
       ).run(nowIso(), JSON.stringify(inventory), id).changes === 1;

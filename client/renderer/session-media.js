@@ -5,7 +5,7 @@
 import { $, enot, text, show, hide, setBusyAll, errorText } from './dom.js';
 import { state } from './state.js';
 import { t } from '../lib/i18n.mjs';
-import { wireHostChannel, resetFileReceivers, operatorName } from './session-services.js';
+import { wireHostChannel, resetFileReceivers, operatorName, registerMediaControls } from './session-services.js';
 import { participantsMessage } from '../lib/input-arbiter.mjs';
 import { videoAllowed } from '../lib/multiop-limits.mjs';
 import { setVideoEnabled } from '../lib/media-toggle.mjs';
@@ -38,11 +38,22 @@ let adaptiveTimer = null;
 // Мультиоператор: per-viewer контроль (у каждого pc свой энкодер и свой REMB/
 // TWCC — проще и точнее глобального VIDEO_QOS RustDesk). Ступень по каждому pc
 // своя; новая ступень applyVideoCap-ится в свой sender.
+// Ручные потолки качества для attended-сеанса (когда оператор явно выбрал пресет).
+const MANUAL_QUALITY_BITRATES = {
+  high: 2_500_000,
+  medium: 1_200_000,
+  low: 600_000,
+};
+let activeSourceId = null;
+let cachedWayland = null;
+let displaySwitching = false;
+
 function startAdaptiveIfNeeded() {
   if (adaptiveTimer) return;
   adaptiveTimer = setInterval(async () => {
     const now = Date.now();
     for (const op of state.operators.values()) {
+      if (op.manualBitrate != null) continue;
       try {
         const summary = summarizeStats(await op.pc.getStats());
         if (!summary) continue;
@@ -69,6 +80,7 @@ export function cleanupSession() {
   state.session = null;
   state.pendingClaim = null;
   state.inputActiveClaimId = null; // арбитраж сеанса не протекает в следующий (P3-1)
+  activeSourceId = null;
 }
 
 export function stopMedia() {
@@ -151,6 +163,7 @@ async function acquirePrimaryStream() {
   // изображения пока нет (стенд 22.10: клиент писал «оператор видит ваш экран»,
   // оператор бесконечно ждал без объяснения)
   const perms = await enot.permissions().catch(() => ({}));
+  if (typeof perms.wayland === 'boolean') cachedWayland = perms.wayland;
   if (perms.wayland) {
     portalPending = true;
     text($('client-live-note'), t('client.waylandPick'));
@@ -165,6 +178,7 @@ async function acquirePrimaryStream() {
     clientShow('error');
     return { stream: null, reason: 'sel' };
   }
+  if (sel.id) activeSourceId = sel.id;
   try {
     return { stream: await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }), reason: null };
   } catch (err) {
@@ -285,7 +299,7 @@ function flushPendingAttaches() {
 export function rehomeOperators() {
   flushPendingAttaches();
   for (const [claimId, op] of state.operators) {
-    if (op.pc.connectionState !== 'connected') scheduleReattach(claimId);
+    if (op.pc.connectionState !== 'connected') scheduleReattach(claimId, op.name);
   }
 }
 
@@ -339,16 +353,16 @@ export async function attachOperator(claimId, name = '', { rejoin = false } = {}
     await attachOperatorNow(claimId, name);
   } catch {
     // пере-оффер по таймеру: операторский WS жив — сервер доставит
-    scheduleReattach(claimId);
+    scheduleReattach(claimId, name);
   }
 }
 
-function scheduleReattach(claimId) {
+function scheduleReattach(claimId, name = '') {
   if (!state.session || reattachTimers.has(claimId)) return;
   reattachTimers.set(claimId, setTimeout(() => {
     reattachTimers.delete(claimId);
     if (state.session && !state.operators.has(claimId)) {
-      attachOperator(claimId).catch(() => {});
+      attachOperator(claimId, name).catch(() => {});
     }
   }, 3000));
 }
@@ -365,7 +379,7 @@ async function attachOperatorNow(claimId, name) {
     for (const track of state.localStream.getTracks()) pc.addTrack(track, state.localStream);
     applyVideoCap(pc);
   }
-  const op = { pc, iceQueue: [], dcs: {}, name, noVideo: !grantVideo, adaptive: { target: adaptive.target, lastChangeAt: Date.now() } };
+  const op = { pc, iceQueue: [], dcs: {}, name, noVideo: !grantVideo, manualBitrate: null, adaptive: { target: adaptive.target, lastChangeAt: Date.now() } };
   state.operators.set(claimId, op);
   enot.inputAttach(claimId).catch(() => {}); // арбитраж (W-C4): одинокий получит ввод сам
   startAdaptiveIfNeeded(); // первый подписчик — цикл per-viewer ступеней
@@ -541,6 +555,126 @@ export function resetHostRtcState() {
   removeCaptureCard();
 }
 
+async function isWaylandHost() {
+  if (cachedWayland !== null) return cachedWayland;
+  try {
+    const perms = await enot.permissions?.();
+    cachedWayland = perms?.wayland === true;
+  } catch {
+    cachedWayland = false;
+  }
+  return cachedWayland;
+}
+
+function sendDisplaysPayload(payload, targetCh) {
+  if (targetCh) {
+    if (targetCh.readyState === 'open') {
+      try { targetCh.send(payload); } catch { /* канал закрывается */ }
+    }
+    return;
+  }
+  for (const op of state.operators.values()) {
+    const ch = op.dcs?.input;
+    if (ch?.readyState === 'open') {
+      try { ch.send(payload); } catch { /* канал закрывается */ }
+    }
+  }
+}
+
+// Список экранов хоста для переключателя мониторов у оператора (attended).
+// На Wayland desktopCapturer.getSources открывает системный портал GNOME — не зовём его;
+// при шаринге одного окна прячем переключатель экранов, чтобы оператор не обошёл приватность.
+export async function broadcastDisplaysList(targetCh = null) {
+  if (await isWaylandHost()) return;
+  if (typeof activeSourceId === 'string' && activeSourceId.startsWith('window:')) {
+    sendDisplaysPayload(JSON.stringify({ type: 'displays-list', displays: [], activeId: activeSourceId }), targetCh);
+    return;
+  }
+  if (typeof enot.sources !== 'function') return;
+  let srcs;
+  try { srcs = await enot.sources(); } catch { return; }
+  if (srcs?.systemPicked) return;
+  const screens = (srcs?.items ?? []).filter((s) => typeof s?.id === 'string' && s.id.startsWith('screen:'));
+  if (!screens.length) return;
+  if (!activeSourceId && screens.length === 1) activeSourceId = screens[0].id;
+  const payload = JSON.stringify({
+    type: 'displays-list',
+    displays: screens.map((s, idx) => ({
+      id: s.id,
+      name: s.name || String(idx + 1),
+      active: s.id === activeSourceId,
+    })),
+    activeId: activeSourceId,
+  });
+  sendDisplaysPayload(payload, targetCh);
+}
+
+// Запрос оператора переключить экран в attended-сеансе (только активный вводчик,
+// сериализованно, с откатом selectedSource при сбое и запретом при шаринге окна/Wayland).
+export async function switchToDisplayId(id, requesterOpKey) {
+  if (!state.localStream || !state.session) return { ok: false, reason: 'no-stream' };
+  if (await isWaylandHost()) return { ok: false, reason: 'wayland-unsupported' };
+  if (typeof activeSourceId === 'string' && activeSourceId.startsWith('window:')) {
+    return { ok: false, reason: 'window-shared' };
+  }
+  if (state.inputActiveClaimId !== requesterOpKey) return { ok: false, reason: 'not-active-operator' };
+  if (typeof id !== 'string' || !id.startsWith('screen:')) return { ok: false, reason: 'bad-display-id' };
+  if (displaySwitching) return { ok: false, reason: 'switch-busy' };
+  displaySwitching = true;
+  const prevSourceId = activeSourceId;
+  try {
+    const sel = await enot.selectSource(id);
+    if (!sel?.ok) return { ok: false, reason: 'source-unavailable' };
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    } catch {
+      if (prevSourceId) enot.selectSource(prevSourceId).catch(() => {});
+      return { ok: false, reason: 'capture-denied' };
+    }
+    if (!state.session || !state.localStream) {
+      stream.getTracks().forEach((track) => track.stop());
+      return { ok: false, reason: 'session-ended' };
+    }
+    const old = state.localStream;
+    state.localStream = stream;
+    activeSourceId = id;
+    setVideoEnabled(stream, !streamPaused);
+    for (const op of state.operators.values()) {
+      if (op.noVideo) continue;
+      try {
+        const videoSender = op.pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (videoSender) await videoSender.replaceTrack(stream.getVideoTracks()[0]);
+        else for (const track of stream.getTracks()) op.pc.addTrack(track, stream);
+        applyVideoCap(op.pc, op.manualBitrate ?? op.adaptive.target);
+      } catch { /* pc оператора закрывается — остальных не блокируем */ }
+    }
+    old?.getTracks().forEach((track) => track.stop());
+    broadcastDisplaysList().catch(() => {});
+    return { ok: true };
+  } finally {
+    displaySwitching = false;
+  }
+}
+
+// Ручной пресет качества видео для конкретного оператора (attended).
+export function setOperatorQuality(claimId, preset) {
+  const op = state.operators.get(claimId);
+  if (!op || op.noVideo) return false;
+  if (preset === 'auto') {
+    op.manualBitrate = null;
+    applyVideoCap(op.pc, op.adaptive.target);
+    return true;
+  }
+  const cap = MANUAL_QUALITY_BITRATES[preset];
+  if (!cap) return false;
+  op.manualBitrate = cap;
+  applyVideoCap(op.pc, cap);
+  return true;
+}
+
+registerMediaControls({ broadcastDisplaysList, switchToDisplayId, setOperatorQuality });
+
 // Смена источника трансляции на ходу (без ренегоциации).
 $('btn-switch-source').addEventListener('click', () => {
   if (!state.localStream) return;
@@ -554,6 +688,7 @@ $('btn-switch-source').addEventListener('click', () => {
     pickEl.remove();
     const old = state.localStream;
     state.localStream = stream;
+    activeSourceId = id;
     // На паузе новый источник тоже гасим: иначе «Сменить экран» при «Скрыть экран»
     // показал бы помощнику новую картинку под подписью «оператор не видит экран»
     // (приёмка 21.12, приватность)
@@ -564,8 +699,9 @@ $('btn-switch-source').addEventListener('click', () => {
       if (videoSender) await videoSender.replaceTrack(stream.getVideoTracks()[0]);
       else for (const track of stream.getTracks()) op.pc.addTrack(track, stream);
       // Смена источника: держим текущую адаптивную ступень, не сбрасывая наверх.
-      applyVideoCap(op.pc);
+      applyVideoCap(op.pc, op.manualBitrate ?? op.adaptive.target);
     }
     old?.getTracks().forEach((track) => track.stop());
+    broadcastDisplaysList().catch(() => {});
   }).catch((e) => text($('client-live-note'), e.message));
 });

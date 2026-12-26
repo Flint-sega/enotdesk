@@ -12,4 +12,10 @@ contextBridge.exposeInMainWorld('enotOperator', {
   credentialsLoad: () => ipcRenderer.invoke('enot-op:credentials-load'),
   credentialsSave: (creds) => ipcRenderer.invoke('enot-op:credentials-save', creds),
   credentialsClear: () => ipcRenderer.invoke('enot-op:credentials-clear'),
+  // отдельное окно управления ПК (по аналогии с RuDesktop): токен живёт только
+  // в RAM main-процесса и выдаётся ровно один раз целевому окну по nonce (SEC-008)
+  openSessionWindow: (payload) => ipcRenderer.invoke('enot-op:open-session-window', payload),
+  takeSessionWindowInit: (nonce) => ipcRenderer.invoke('enot-op:take-session-init', nonce),
+  setWindowTitle: (title) => ipcRenderer.invoke('enot-op:set-title', title),
+  closeCurrentWindow: () => ipcRenderer.invoke('enot-op:close-session-window'),
 });

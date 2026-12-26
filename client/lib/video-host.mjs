@@ -81,6 +81,7 @@ export function createVideoHost({
   let sock = null;
   let pid = null;
   let stopped = true;
+  let spawnGen = 0;
   let activeToken = null;
   let activePipe = null;
   let pendingKill = null; // { socket, pid, timer, resolve }: taskkill, отложенный до выхода хелпера
@@ -164,6 +165,7 @@ export function createVideoHost({
     async start() {
       if (!stopped) return;
       stopped = false;
+      const myGen = ++spawnGen;
       setStatus('spawning');
       // Токен и argv строятся на каждый спавн (аудит 15.10 P2-2): argv хелпера
       // виден процессам того же пользователя, вечный токен = накопленный риск.
@@ -171,7 +173,13 @@ export function createVideoHost({
       activePipe = pipeName ?? `${PIPE_NAME}-${crypto.randomBytes(16).toString('hex')}`;
       const cl = commandLine ?? `"${exePath}" --token ${activeToken} --pipe ${activePipe}`;
       const r = await spawner.spawnInConsoleSession({ exePath, commandLine: cl });
+      if (stopped || myGen !== spawnGen) {
+        if (r.ok && r.pid != null) killHelper(r.pid);
+        return;
+      }
       if (!r.ok) {
+        stopped = true;
+        pid = null;
         setStatus('error', { reason: `spawn-${r.reason}` });
         return;
       }
@@ -196,6 +204,7 @@ export function createVideoHost({
     stop() {
       if (stopped) return null;
       stopped = true;
+      spawnGen += 1;
       const helperPid = pid;
       let gone = null;
       if (state === 'running' && sock) {
@@ -205,6 +214,7 @@ export function createVideoHost({
         // sock.destroy() отбрасывает незаписанные данные, поэтому пишем через
         // end() и не трогаем сокет, пока хелпер не закроет свой конец.
         const bye = Buffer.concat([
+          encodeMessage(MSG.COMMAND, JSON.stringify({ cmd: 'block-input', enabled: false })),
           encodeMessage(MSG.COMMAND, JSON.stringify({ cmd: 'release' })),
           encodeMessage(MSG.COMMAND, JSON.stringify({ cmd: 'wake' })),
         ]);
