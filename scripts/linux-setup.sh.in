@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# EnotDesk — универсальный установщик для Linux (ADR 0043)
+# Поддерживает все популярные дистрибутивы (Debian/Ubuntu/Astra/Mint/Fedora/ALT/
+# Arch/openSUSE) без AppImage и без зависимости от FUSE.
+#
+# Использование:
+#   bash EnotDesk-linux-setup.sh                  # автовыбор: root → /opt/enotdesk, иначе ~/.local
+#   sudo bash EnotDesk-linux-setup.sh --system    # системная установка в /opt/enotdesk
+#   bash EnotDesk-linux-setup.sh --user           # пользовательская установка в ~/.local
+#   bash EnotDesk-linux-setup.sh --local FILE     # офлайн-установка из локального tar.gz
+#   bash EnotDesk-linux-setup.sh --server URL     # указать сервер загрузки пакетов
+#   bash EnotDesk-linux-setup.sh --uninstall      # удалить EnotDesk
+# ==============================================================================
+set -euo pipefail
+
+APP_VERSION="__APP_VERSION__"
+PRIMARY_BASE_URL="__PRIMARY_BASE_URL__"
+FALLBACK_BASE_URL="__FALLBACK_BASE_URL__"
+ALLOW_HTTP_PRIMARY="__ALLOW_HTTP_PRIMARY__"
+
+MODE=""
+LOCAL_FILE=""
+SERVER_OVERRIDE=""
+UNINSTALL=0
+ASSUME_YES=0
+
+log()  { printf '[EnotDesk] %s\n' "$*"; }
+err()  { printf '[EnotDesk] Ошибка: %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# Безопасное экранирование строки в одинарные кавычки (POSIX sh + bash)
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Экранирование значения Exec/Icon для freedesktop Desktop Entry (как client/lib/desktop-entry.mjs)
+desktop_escape_exec() {
+  local v
+  v="$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/`/\\`/g' -e 's/\$/\\$/g' -e 's/%/%%/g')"
+  printf '"%s"' "$v"
+}
+
+usage() {
+  cat <<EOF
+EnotDesk ${APP_VERSION} — универсальный установщик для Linux
+
+Флаги:
+  --system         Установить для всех пользователей в /opt/enotdesk (требует root)
+  --user           Установить только для текущего пользователя в ~/.local
+  --local <файл>   Офлайн-установка из локального архива EnotDesk-linux-*-payload.tar.gz
+  --server <url>   Базовый URL сервера EnotDesk (по умолчанию вшитый или GitHub Releases)
+  --uninstall      Удалить установленный EnotDesk
+  --yes            Неинтерактивный режим
+  -h, --help       Показать эту справку
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --system) MODE="system"; shift ;;
+    --user) MODE="user"; shift ;;
+    --local) [ $# -ge 2 ] || die "--local требует путь к файлу"; LOCAL_FILE="$2"; shift 2 ;;
+    --server) [ $# -ge 2 ] || die "--server требует URL"; SERVER_OVERRIDE="$2"; shift 2 ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --yes|-y) ASSUME_YES=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "неизвестный аргумент: $1 (см. --help)" ;;
+  esac
+done
+
+# Выбор системного или пользовательского режима
+if [ -z "$MODE" ]; then
+  if [ "$(id -u)" -eq 0 ]; then MODE="system"; else MODE="user"; fi
+fi
+if [ "$MODE" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+  die "системная установка (--system) требует прав root (запустите через sudo)"
+fi
+
+if [ "$MODE" = "system" ]; then
+  INSTALL_DIR="${ENOT_INSTALL_DIR:-/opt/enotdesk}"
+  BIN_DIR="${ENOT_BIN_DIR:-/usr/local/bin}"
+  APPS_DIR="${ENOT_APPS_DIR:-/usr/share/applications}"
+  ICON_DIR="${ENOT_ICON_DIR:-/usr/share/icons/hicolor/256x256/apps}"
+else
+  HOME_DIR="${HOME:?не задан HOME}"
+  INSTALL_DIR="${ENOT_INSTALL_DIR:-$HOME_DIR/.local/lib/enotdesk}"
+  BIN_DIR="${ENOT_BIN_DIR:-$HOME_DIR/.local/bin}"
+  APPS_DIR="${ENOT_APPS_DIR:-$HOME_DIR/.local/share/applications}"
+  ICON_DIR="${ENOT_ICON_DIR:-$HOME_DIR/.local/share/icons/hicolor/256x256/apps}"
+fi
+
+# Защита от опасного INSTALL_DIR (например / или пустая строка)
+INSTALL_DIR="${INSTALL_DIR%/}"
+[ -n "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "/" ] || die "некорректный каталог установки ENOT_INSTALL_DIR"
+
+do_uninstall() {
+  log "удаление EnotDesk ($MODE: $INSTALL_DIR)"
+  if [ "$MODE" = "system" ] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet enotdesk-agent 2>/dev/null; then
+      log "останавливаю службу enotdesk-agent"
+      systemctl stop enotdesk-agent || true
+    fi
+    if systemctl is-enabled --quiet enotdesk-agent 2>/dev/null; then
+      log "примечание: юнит enotdesk-agent остался зарегистрирован (для полного удаления запустите remove-linux.sh)"
+    fi
+  fi
+  rm -rf "$INSTALL_DIR"
+  rm -f "$BIN_DIR/enotdesk" "$BIN_DIR/enotdesk-uninstall"
+  rm -f "$APPS_DIR/enotdesk.desktop"
+  rm -f "$ICON_DIR/enotdesk.png"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+  fi
+  log "EnotDesk удалён. Настройки пользователя в ~/.config/enotdesk сохранены."
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  do_uninstall
+  exit 0
+fi
+
+# Определение архитектуры CPU (официальный релиз поставляет x86_64; aarch64 поддерживается при наличии в манифесте)
+detect_arch() {
+  local m="${ENOT_FORCE_ARCH:-$(uname -m)}"
+  case "$m" in
+    x86_64|amd64) printf 'x64' ;;
+    aarch64|arm64) printf 'arm64' ;;
+    *) die "неподдерживаемая архитектура Linux: $m (официальные сборки: x86_64)" ;;
+  esac
+}
+
+ARCH="$(detect_arch)"
+TARGET_KEY="linux-${ARCH}"
+EXPECTED_FILE="EnotDesk-linux-${ARCH}-payload.tar.gz"
+SCRIPT_DIR=""
+if [ -f "$0" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+fi
+
+sha256_file() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    LC_ALL=C sha256sum "$f" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    LC_ALL=C shasum -a 256 "$f" | awk '{print tolower($1)}'
+  else
+    die "не найдены sha256sum или shasum — невозможно проверить целостность пакета"
+  fi
+}
+
+# download_file <url> <dst> <allow_http: 0|1>
+download_file() {
+  local url="$1" dst="$2" allow_http="${3:-0}"
+  rm -f "$dst"
+  if [ "$allow_http" != "1" ]; then
+    case "$url" in
+      https://*) ;;
+      *) return 1 ;;
+    esac
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    local proto="=https"
+    [ "$allow_http" = "1" ] && proto="=https,http"
+    curl --fail --location --silent --show-error --proto "$proto" --proto-redir "$proto" \
+      --max-redirs 5 --connect-timeout 15 --max-time 300 -o "$dst" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    if [ "$allow_http" != "1" ]; then
+      if wget --help 2>&1 | grep -q -- '--https-only'; then
+        wget -q -T 30 --max-redirect=5 --https-only -O "$dst" "$url"
+      else
+        err "wget не поддерживает --https-only — установите curl для безопасной HTTPS-загрузки"
+        return 1
+      fi
+    else
+      wget -q -T 30 --max-redirect=5 -O "$dst" "$url"
+    fi
+  else
+    die "для загрузки требуется curl или wget"
+  fi
+}
+
+# Парсер EnotDesk-install-manifest.json без jq/python (строго LC_ALL=C и точное совпадение ключа)
+parse_manifest_field() {
+  local manifest="$1" target="$2" field="$3"
+  LC_ALL=C awk -v tgt="\"$target\"" -v fld="\"$field\"" '
+    !in_tgt {
+      p = index($0, tgt ":")
+      if (p > 0) {
+        in_tgt = 1
+        line = substr($0, p + length(tgt) + 1)
+      } else {
+        next
+      }
+    }
+    in_tgt {
+      if (line == "") line = $0
+      if (match(line, fld "[[:space:]]*:[[:space:]]*\"[^\"]*\"")) {
+        s = substr(line, RSTART, RLENGTH)
+        sub("^" fld "[[:space:]]*:[[:space:]]*\"", "", s)
+        sub("\"$", "", s)
+        print s
+        exit 0
+      }
+      if (index(line, "}") > 0) exit 0
+      line = ""
+    }
+  ' "$manifest"
+}
+
+resolve_primary_base() {
+  local raw="$PRIMARY_BASE_URL"
+  if [ -n "$SERVER_OVERRIDE" ]; then
+    local low
+    low="$(LC_ALL=C printf '%s' "$SERVER_OVERRIDE" | tr 'A-Z' 'a-z')"
+    case "$low" in
+      https://*) ;;
+      http://*) [ "$ALLOW_HTTP_PRIMARY" = "1" ] || die "разрешён только HTTPS (--server)" ;;
+      *) die "некорректный адрес --server: $SERVER_OVERRIDE" ;;
+    esac
+    case "$SERVER_OVERRIDE" in
+      *[[:space:]\"\'\\\`\$]*) die "недопустимые символы в адресе --server" ;;
+    esac
+    raw="${SERVER_OVERRIDE}"
+    while [ "${raw%/}" != "$raw" ]; do raw="${raw%/}"; done
+    case "$raw" in
+      */downloads-files|*/download) ;;
+      *) raw="${raw}/api/v1/downloads-files" ;;
+    esac
+  fi
+  printf '%s' "$raw"
+}
+
+TMP_DIR="$(mktemp -d)"
+AGENT_WAS_ACTIVE=0
+AGENT_RESTARTED=0
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ "$AGENT_WAS_ACTIVE" -eq 1 ] && [ "$AGENT_RESTARTED" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl start enotdesk-agent >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+# fetch_and_verify_from_base <base_url> <allow_http: 0|1> -> sets PAYLOAD_ARCHIVE
+# Возвращает 0 при успехе, 12 при провале SHA-256, 11 при ошибке загрузки/манифеста.
+fetch_and_verify_from_base() {
+  local base="$1" allow_http="$2"
+  local mf="$TMP_DIR/EnotDesk-install-manifest.json"
+  log "загрузка манифеста с $base"
+  if ! download_file "$base/EnotDesk-install-manifest.json" "$mf" "$allow_http"; then
+    return 11
+  fi
+  local m_file m_sha got_sha
+  m_file="$(parse_manifest_field "$mf" "$TARGET_KEY" "file")"
+  m_sha="$(LC_ALL=C printf '%s' "$(parse_manifest_field "$mf" "$TARGET_KEY" "sha256")" | tr 'A-F' 'a-f')"
+  if [ "$m_file" != "$EXPECTED_FILE" ] || ! LC_ALL=C printf '%s' "$m_sha" | grep -Eq '^[0-9a-f]{64}$'; then
+    return 11
+  fi
+  local dst="$TMP_DIR/$EXPECTED_FILE"
+  log "скачивание $EXPECTED_FILE..."
+  if ! download_file "$base/$EXPECTED_FILE" "$dst" "$allow_http"; then
+    rm -f "$dst"
+    return 11
+  fi
+  log "проверка SHA-256..."
+  got_sha="$(sha256_file "$dst")"
+  if [ "$got_sha" != "$m_sha" ]; then
+    rm -f "$dst"
+    err "ошибка проверки целостности SHA-256 (ожидалось $m_sha, получено $got_sha)"
+    return 12
+  fi
+  log "SHA-256 подтверждён"
+  PAYLOAD_ARCHIVE="$dst"
+  return 0
+}
+
+# P1-6: автоподхват локального архива рядом со скриптом ТОЛЬКО если рядом есть и манифест
+if [ -z "$LOCAL_FILE" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/$EXPECTED_FILE" ] && [ -f "$SCRIPT_DIR/EnotDesk-install-manifest.json" ]; then
+  LOCAL_FILE="$SCRIPT_DIR/$EXPECTED_FILE"
+fi
+
+PAYLOAD_ARCHIVE=""
+if [ -n "$LOCAL_FILE" ]; then
+  [ -f "$LOCAL_FILE" ] || die "локальный пакет не найден: $LOCAL_FILE"
+  PAYLOAD_ARCHIVE="$LOCAL_FILE"
+  LOCAL_DIR="$(cd "$(dirname "$LOCAL_FILE")" && pwd)"
+  LOCAL_MF=""
+  if [ -f "$LOCAL_DIR/EnotDesk-install-manifest.json" ]; then
+    LOCAL_MF="$LOCAL_DIR/EnotDesk-install-manifest.json"
+  elif [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/EnotDesk-install-manifest.json" ]; then
+    LOCAL_MF="$SCRIPT_DIR/EnotDesk-install-manifest.json"
+  fi
+  if [ -n "$LOCAL_MF" ]; then
+    M_FILE="$(parse_manifest_field "$LOCAL_MF" "$TARGET_KEY" "file")"
+    M_SHA="$(LC_ALL=C printf '%s' "$(parse_manifest_field "$LOCAL_MF" "$TARGET_KEY" "sha256")" | tr 'A-F' 'a-f')"
+    [ "$M_FILE" = "$EXPECTED_FILE" ] || die "локальный манифест не соответствует $TARGET_KEY"
+    LC_ALL=C printf '%s' "$M_SHA" | grep -Eq '^[0-9a-f]{64}$' || die "некорректный sha256 в локальном манифесте"
+    GOT_SHA="$(sha256_file "$PAYLOAD_ARCHIVE")"
+    [ "$GOT_SHA" = "$M_SHA" ] || die "SHA-256 локального пакета не совпал (ожидалось $M_SHA, получено $GOT_SHA)"
+    log "SHA-256 локального пакета подтверждён"
+  fi
+else
+  PRIMARY_BASE="$(resolve_primary_base)"
+  rc=11
+  if [ -n "$PRIMARY_BASE" ]; then
+    set +e
+    fetch_and_verify_from_base "$PRIMARY_BASE" "$ALLOW_HTTP_PRIMARY"
+    rc=$?
+    set -e
+    [ "$rc" -eq 12 ] && exit 12
+  fi
+  if [ "$rc" -ne 0 ]; then
+    # Фолбэк на GitHub Releases — ВСЕГДА строго HTTPS (allow_http=0) и свой манифест
+    set +e
+    fetch_and_verify_from_base "$FALLBACK_BASE_URL" "0"
+    rc=$?
+    set -e
+    [ "$rc" -eq 12 ] && exit 12
+    [ "$rc" -eq 0 ] || die "не удалось загрузить и проверить EnotDesk ($TARGET_KEY)"
+  fi
+fi
+
+# Распаковка во временную директорию и поиск корня с бинарником enotdesk
+STAGE_DIR="$TMP_DIR/stage"
+mkdir -p "$STAGE_DIR"
+if [ "$MODE" = "system" ]; then
+  tar --no-same-owner -xzf "$PAYLOAD_ARCHIVE" -C "$STAGE_DIR"
+else
+  tar -xzf "$PAYLOAD_ARCHIVE" -C "$STAGE_DIR"
+fi
+
+UNPACKED_ROOT=""
+if [ -x "$STAGE_DIR/enotdesk" ] && [ ! -L "$STAGE_DIR/enotdesk" ]; then
+  UNPACKED_ROOT="$STAGE_DIR"
+else
+  for d in "$STAGE_DIR"/*; do
+    if [ -d "$d" ] && [ -x "$d/enotdesk" ] && [ ! -L "$d/enotdesk" ]; then
+      UNPACKED_ROOT="$d"
+      break
+    fi
+  done
+fi
+[ -n "$UNPACKED_ROOT" ] || die "в архиве $EXPECTED_FILE не найден исполняемый файл enotdesk"
+
+# При обновлении аккуратно останавливаем службу enotdesk-agent (если активна)
+if [ "$MODE" = "system" ] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet enotdesk-agent 2>/dev/null; then
+    AGENT_WAS_ACTIVE=1
+    log "останавливаю службу enotdesk-agent на время обновления"
+    systemctl stop enotdesk-agent || true
+  fi
+fi
+
+log "установка в $INSTALL_DIR ($MODE, $TARGET_KEY)..."
+mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR" "$APPS_DIR" "$ICON_DIR"
+NEW_DIR="${INSTALL_DIR}.new.$$"
+rm -rf "$NEW_DIR"
+mv "$UNPACKED_ROOT" "$NEW_DIR"
+
+# На Linux системная установка может использовать SUID chrome-sandbox (проверяем, что это обычный файл)
+if [ "$MODE" = "system" ] && [ -f "$NEW_DIR/chrome-sandbox" ] && [ ! -L "$NEW_DIR/chrome-sandbox" ]; then
+  chown root:root "$NEW_DIR/chrome-sandbox"
+  chmod 4755 "$NEW_DIR/chrome-sandbox"
+fi
+
+OLD_DIR="${INSTALL_DIR}.old.$$"
+rm -rf "$OLD_DIR"
+if [ -d "$INSTALL_DIR" ]; then
+  mv "$INSTALL_DIR" "$OLD_DIR"
+fi
+if ! mv "$NEW_DIR" "$INSTALL_DIR"; then
+  [ -d "$OLD_DIR" ] && mv "$OLD_DIR" "$INSTALL_DIR" || true
+  rm -rf "$NEW_DIR"
+  die "не удалось переместить файлы в $INSTALL_DIR (выполнен откат)"
+fi
+rm -rf "$OLD_DIR"
+
+Q_INSTALL_DIR="$(sh_quote "$INSTALL_DIR")"
+Q_BIN_DIR="$(sh_quote "$BIN_DIR")"
+Q_APPS_DIR="$(sh_quote "$APPS_DIR")"
+Q_ICON_DIR="$(sh_quote "$ICON_DIR")"
+
+# Обёртка запуска: выбирает x11 при наличии дисплея (Electron 44 на Wayland без
+# --ozone-platform=x11 падает) и headless без дисплея. Пути безопасно экранированы.
+cat > "$BIN_DIR/enotdesk" <<WRAP
+#!/usr/bin/env sh
+OZONE=headless
+if [ -n "\${DISPLAY:-}\${WAYLAND_DISPLAY:-}" ]; then OZONE=x11; fi
+INSTALL_DIR=${Q_INSTALL_DIR}
+exec "\$INSTALL_DIR/enotdesk" --ozone-platform="\$OZONE" "\$@"
+WRAP
+chmod 755 "$BIN_DIR/enotdesk"
+
+# Скрипт чистого удаления (с остановкой службы при запуске от root)
+cat > "$BIN_DIR/enotdesk-uninstall" <<UNINST
+#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR=${Q_INSTALL_DIR}
+BIN_DIR=${Q_BIN_DIR}
+APPS_DIR=${Q_APPS_DIR}
+ICON_DIR=${Q_ICON_DIR}
+if [ "\$(id -u)" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet enotdesk-agent 2>/dev/null; then
+    systemctl stop enotdesk-agent || true
+  fi
+fi
+rm -rf "\$INSTALL_DIR"
+rm -f "\$BIN_DIR/enotdesk" "\$BIN_DIR/enotdesk-uninstall"
+rm -f "\$APPS_DIR/enotdesk.desktop" "\$ICON_DIR/enotdesk.png"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "\$APPS_DIR" >/dev/null 2>&1 || true
+fi
+printf '[EnotDesk] Удаление завершено.\n'
+UNINST
+chmod 755 "$BIN_DIR/enotdesk-uninstall"
+
+# Иконка и ярлык .desktop + обработчик enotdesk://
+ICON_DEST="EnotDesk"
+for cand in "$INSTALL_DIR/resources/app.asar.unpacked/assets/icon.png" "$INSTALL_DIR/resources/icon.png" "$INSTALL_DIR/icon.png"; do
+  if [ -f "$cand" ] && [ ! -L "$cand" ]; then
+    cp "$cand" "$ICON_DIR/enotdesk.png"
+    chmod 644 "$ICON_DIR/enotdesk.png"
+    ICON_DEST="$ICON_DIR/enotdesk.png"
+    break
+  fi
+done
+
+EXEC_LINE="$(desktop_escape_exec "$BIN_DIR/enotdesk")"
+cat > "$APPS_DIR/enotdesk.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=EnotDesk
+Comment=EnotDesk Remote Support
+Exec=${EXEC_LINE} %u
+Icon=${ICON_DEST}
+Terminal=false
+Categories=Network;Utility;
+StartupWMClass=EnotDesk
+MimeType=x-scheme-handler/enotdesk;
+DESK
+chmod 644 "$APPS_DIR/enotdesk.desktop"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+fi
+if [ "$MODE" = "user" ] && command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default enotdesk.desktop x-scheme-handler/enotdesk >/dev/null 2>&1 || true
+fi
+
+if [ "$AGENT_WAS_ACTIVE" -eq 1 ]; then
+  log "запускаю службу enotdesk-agent"
+  systemctl start enotdesk-agent || true
+  AGENT_RESTARTED=1
+fi
+
+log "готово! Запуск: ${BIN_DIR}/enotdesk (или из меню приложений «EnotDesk»)."
+log "Удаление: ${BIN_DIR}/enotdesk-uninstall"
+if [ "$MODE" = "user" ] && [ "$ASSUME_YES" -eq 0 ]; then
+  case ":${PATH}:" in
+    *":${BIN_DIR}:"*) ;;
+    *) log "подсказка: добавьте ${BIN_DIR} в PATH, чтобы запускать командой enotdesk из терминала." ;;
+  esac
+  if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = "1" ]; then
+    log "подсказка: на Ubuntu 24.04+ с ограниченными userns рекомендуется системная установка: sudo bash $0 --system"
+  fi
+fi

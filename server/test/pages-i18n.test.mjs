@@ -48,7 +48,7 @@ test('page() ставит lang по локали и честный utf-8 — к�
 });
 
 test('platformCard-подобный вывод: файл сборки подписан локализованным «Скачать»', () => {
-  const items = [{ platform: 'darwin', name: 'EnotDesk-mac.zip', size: 104857600, arch: 'arm64', url: '/downloads-files/x' }];
+  const items = [{ platform: 'darwin', name: 'EnotDesk-mac-universal.dmg', size: 104857600, arch: 'universal', url: '/downloads-files/x' }];
   assert.match(downloadsHtml(items, '1', 'ru'), /Скачать/);
   assert.match(downloadsHtml(items, '1', 'en'), />Download</);
   assert.match(downloadsHtml(items, '1', 'ru'), /100 МБ/);

@@ -45,15 +45,15 @@ test('safeName: имя компьютера/машины 1..60 из безопа
   assert.equal(safeName('a&b'), null);
 });
 
-test('setupFeedUrl: setup.exe из релиз-фида репозитория', () => {
-  assert.equal(setupFeedUrl(), 'https://github.com/Flint-sega/enotdesk/releases/latest/download/EnotDesk-win-x64-setup.exe');
-  assert.equal(setupFeedUrl({ owner: 'o', repo: 'r' }), 'https://github.com/o/r/releases/latest/download/EnotDesk-win-x64-setup.exe');
+test('setupFeedUrl: единый EnotDesk-Setup.exe из релиз-фида репозитория', () => {
+  assert.equal(setupFeedUrl(), 'https://github.com/Flint-sega/enotdesk/releases/latest/download/EnotDesk-Setup.exe');
+  assert.equal(setupFeedUrl({ owner: 'o', repo: 'r' }), 'https://github.com/o/r/releases/latest/download/EnotDesk-Setup.exe');
 });
 
-test('resolveInstallSource: портативка -> скачать setup; Program Files -> локально; прочее -> null', () => {
+test('resolveInstallSource: старая портативка -> скачать EnotDesk-Setup.exe; Program Files -> локально; прочее -> null', () => {
   const dl = resolveInstallSource({ execPath: 'C:\\Users\\u\\AppData\\Local\\Temp\\.mount\\EnotDesk.exe', portableFile: 'C:\\Downloads\\EnotDesk-win-x64.exe' });
   assert.equal(dl.mode, 'download');
-  assert.equal(dl.setupUrl, 'https://github.com/Flint-sega/enotdesk/releases/latest/download/EnotDesk-win-x64-setup.exe');
+  assert.equal(dl.setupUrl, 'https://github.com/Flint-sega/enotdesk/releases/latest/download/EnotDesk-Setup.exe');
 
   const local = resolveInstallSource({ execPath: 'C:\\Program Files\\EnotDesk\\EnotDesk.exe', portableFile: '' });
   assert.deepEqual(local, { mode: 'local', appExe: 'C:\\Program Files\\EnotDesk\\EnotDesk.exe' });
@@ -69,7 +69,7 @@ test('resolveInstallSource: портативка -> скачать setup; Progra
   assert.equal(resolveInstallSource({ execPath: '', portableFile: '' }), null);
 });
 
-const BASE = { serverUrl: 'https://support.ruenot.site', code: 'abcd-1234_XYZ9', agentName: 'DESKTOP-A1', setupExe: 'C:\\Temp\\EnotDesk-win-x64-setup.exe' };
+const BASE = { serverUrl: 'https://support.ruenot.site', code: 'abcd-1234_XYZ9', agentName: 'DESKTOP-A1', setupExe: 'C:\\Temp\\EnotDesk-Setup.exe' };
 
 test('генератор: setup /S + ожидание файла, стандартный путь приложения', () => {
   const s = buildInstallScript(BASE);
@@ -179,7 +179,7 @@ test('installWorkRoot: ASCII-путь %TEMP% остаётся; кириллиц�
   assert.equal(installWorkRoot({ tempDir: 'C:\\Users\\a&b\\Temp', systemRoot: 'D:\\WIN\\' }), 'D:\\WIN\\Temp');
   assert.equal(installWorkRoot({ tempDir: '', systemRoot: undefined }), 'C:\\Windows\\Temp');
   // путь setup.exe в такой папке проходит белый список скрипта
-  const setupExe = `${installWorkRoot({ tempDir: 'C:\\Users\\Пётр\\Temp' })}\\enot-install-Ab12_x\\EnotDesk-win-x64-setup.exe`;
+  const setupExe = `${installWorkRoot({ tempDir: 'C:\\Users\\Пётр\\Temp' })}\\enot-install-Ab12_x\\EnotDesk-Setup.exe`;
   assert.doesNotThrow(() => buildInstallScript({ serverUrl: 'https://e.example', code: 'CODE-123456', agentName: 'pc', setupExe }));
 });
 

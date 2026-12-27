@@ -1,13 +1,10 @@
-# Релизы (истории 33-36): пуш тега v* → три платформы → артефакты + SHA256 → GitHub Release.
-# Этот же workflow — источник фида автообновления: рядом с артефактами уходят
-# latest.yml / latest-linux.yml (их пишет electron-builder, когда задан
-# publish.provider=generic; URL фида = .../releases/latest/download/), а клиент
-# (client/main.mjs startUpdater) читает их generic-провайдером electron-updater.
-# latest-mac.yml НЕ публикуется (22.10.2026): неподписанный mac самообновиться не
-# может (Squirrel.Mac), прежние 0.6.x по нему скачивали обновление, закрывались и
-# снова стартовали старой версией. Mac узнаёт версию из latest.yml и показывает
-# уведомление (client/lib/updater.mjs notifyFeedName). Подписанной сборке — новый
-# канал с другим именем фида, чтобы старые клиенты его не видели.
+# Релизы (истории 33-36, ADR 0043): пуш тега v* → три платформы → единые установщики
+# (Windows Setup x64+x32, macOS Universal arm64+x64 DMG, Linux универсальный .sh) +
+# скрытые payload-пакеты + EnotDesk-install-manifest.json + checksums-sha256.txt → GitHub Release.
+# Фид автообновления: один latest.yml (указывает на EnotDesk-Setup.exe); установленная
+# Windows-сборка (x64 и ia32) обновляется сама через EnotDesk-Setup.exe /S, а macOS и
+# Linux получают уведомление о новой версии по тому же latest.yml.
+# Портативные сборки (win portable, mac zip, Linux AppImage) сняты с выпуска (ADR 0043).
 # Сборки не подписаны покупными сертификатами (ADR 0037) — запуск без подписи
 # описан в README «Unsigned builds» и в теле релиза; mac-сборка подписывается
 # собственным сертификатом проекта, если он задан в секретах (job build).
@@ -76,54 +73,53 @@ jobs:
           rm -f "$RUNNER_TEMP/sign.p12"
           echo "ENOT_MAC_SIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
           echo "ENOT_MAC_SIGN_IDENTITY=EnotDesk Project Signing" >> "$GITHUB_ENV"
-      - name: Pack (macOS, zip and dmg)
+      - name: Pack (macOS universal dmg — arm64 + x64)
         if: runner.os == 'macOS'
         shell: bash
-        run: npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --mac --publish never
-      - name: "Gate: подпись mac-сборки (если сертификат задан)"
-        if: runner.os == 'macOS' && env.ENOT_MAC_SIGN_KEYCHAIN != ''
+        run: ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" node scripts/build-mac-unified.mjs
+      - name: "Gate: подпись и universal-архитектуры mac-сборки"
+        if: runner.os == 'macOS'
         shell: bash
         run: |
-          rm -rf "$RUNNER_TEMP/zipcheck" && mkdir -p "$RUNNER_TEMP/zipcheck"
-          ditto -x -k dist/EnotDesk-mac-arm64.zip "$RUNNER_TEMP/zipcheck"
-          codesign --verify --deep --strict "$RUNNER_TEMP/zipcheck/EnotDesk.app"
-          codesign -dr - "$RUNNER_TEMP/zipcheck/EnotDesk.app" 2>&1 | grep -q 'certificate root = H"'
-      - name: Build video helper (Windows, ADR 0027)
+          MNT="$RUNNER_TEMP/dmgcheck"
+          mkdir -p "$MNT"
+          hdiutil attach dist/EnotDesk-mac-universal.dmg -nobrowse -readonly -mountpoint "$MNT"
+          trap 'hdiutil detach "$MNT" -force || true' EXIT
+          ARCHS="$(lipo -archs "$MNT/EnotDesk.app/Contents/MacOS/EnotDesk")"
+          echo "mac universal archs: $ARCHS"
+          echo "$ARCHS" | grep -q 'x86_64'
+          echo "$ARCHS" | grep -q 'arm64'
+          test -f "$MNT/EnotDesk.app/Contents/Resources/app.asar.unpacked/node_modules/@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node"
+          test -f "$MNT/EnotDesk.app/Contents/Resources/app.asar.unpacked/node_modules/@koromix/koffi-darwin-x64/darwin_x64/koffi.node"
+          if [ -n "${ENOT_MAC_SIGN_KEYCHAIN:-}" ]; then
+            codesign --verify --deep --strict "$MNT/EnotDesk.app"
+            codesign -dr - "$MNT/EnotDesk.app" 2>&1 | grep -q 'certificate root = H"'
+          fi
+      - name: Build Windows unified installer (x64 + ia32 + EnotDesk-Setup.exe, ADR 0043)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          rustup target add x86_64-pc-windows-msvc
-          # Статический CRT (этап 4, 06.10): с динамическим vcruntime140.dll хелпер
-          # на Windows без VC++ Redistributable умирает при загрузке молча
-          # (STATUS_DLL_NOT_FOUND 0xC0000135), пайп не создаётся — оператор видит
-          # только pipe-error. Требование: «работает на любой популярной Windows».
-          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --manifest-path helper/video/Cargo.toml
-          mkdir -p helper/video/bin
-          cp helper/video/target/release/enotdesk-video.exe helper/video/bin/enotdesk-video.exe
-      - name: Pack (Windows — portable и установщик NSIS)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --win portable --publish never
-          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --win nsis --publish never
+          rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
+          # Статический CRT (этап 4, 06.10): target-feature=+crt-static применяется внутри build-win-unified.mjs
+          ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" node scripts/build-win-unified.mjs
       # Гейт артефакта (лаба 05.10 + ревизия 06.10): «пустое окно» на не-русских
       # Windows = в сборке нет ни одного подходящего pak. Контракт на yml не
-      # видит реальную сборку — проверяем unpacked-каталог, иначе job падает.
-      - name: "Gate: locales en-US.pak + ru.pak в сборке"
+      # видит реальную сборку — проверяем оба unpacked-каталога (x64 и ia32).
+      - name: "Gate: locales en-US.pak + ru.pak в обеих Windows-сборках"
         if: runner.os == 'Windows'
         shell: bash
         run: |
           test -f dist/win-unpacked/locales/en-US.pak
           test -f dist/win-unpacked/locales/ru.pak
-      - name: Pack (Linux, AppImage)
+          test -f dist/win-ia32-unpacked/locales/en-US.pak
+          test -f dist/win-ia32-unpacked/locales/ru.pak
+          test -f dist/EnotDesk-Setup.exe
+      - name: Pack (Linux universal installer + tar.gz payload)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          npx electron-builder --config build/electron-builder.yml -c.publish.provider=generic -c.publish.url="$ENOT_FEED_URL" -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" --linux --publish never
-          # Постоянное имя для ссылок витрины (releases/latest/download/…): с 0.6.19
-          # AppImage несёт версию в имени, и ссылка без версии отдавала 404.
-          # Фид latest-linux.yml по-прежнему указывает на версионный файл.
-          cp dist/EnotDesk-*-linux-x86_64.AppImage dist/EnotDesk-linux-x86_64.AppImage
+          ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" node scripts/build-linux-unified.mjs
+          bash -n dist/EnotDesk-linux-setup.sh
       # Смоук СОБРАННОЙ программы (ACCEPTANCE U-5): окно, ворота ввода, снимок,
       # самостоятельный выход — до публикации; упала — релиза нет.
       - name: Xvfb (Linux)
@@ -133,8 +129,11 @@ jobs:
         shell: bash
         run: |
           case "$RUNNER_OS" in
-            macOS) node scripts/smoke-artifact.mjs dist/mac-arm64/EnotDesk.app/Contents/MacOS/EnotDesk ;;
-            Windows) node scripts/smoke-artifact.mjs dist/win-unpacked/EnotDesk.exe ;;
+            macOS) node scripts/smoke-artifact.mjs dist/mac-universal/EnotDesk.app/Contents/MacOS/EnotDesk ;;
+            Windows)
+              node scripts/smoke-artifact.mjs dist/win-unpacked/EnotDesk.exe
+              node scripts/smoke-artifact.mjs dist/win-ia32-unpacked/EnotDesk.exe
+              ;;
             Linux) xvfb-run -a node scripts/smoke-artifact.mjs dist/linux-unpacked/enotdesk --no-sandbox --disable-gpu ;;
           esac
       - uses: actions/upload-artifact@v6
@@ -143,8 +142,8 @@ jobs:
           if-no-files-found: error
           path: |
             dist/EnotDesk-*
+            !dist/*.blockmap
             dist/latest.yml
-            dist/latest-linux.yml
 
   # Серверный тарболл для install-server.sh — параллельно с matrix-сборками;
   # tar есть на раннере из коробки, Node не нужен. Имя артефекта dist-server-tarball
@@ -174,15 +173,23 @@ jobs:
     needs: [build, server-tarball]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
+      - name: EnotDesk-install-manifest.json и latest.yml
+        shell: bash
+        run: node scripts/make-install-manifest.mjs dist "${GITHUB_REF_NAME#v}"
       - name: checksums-sha256.txt
         shell: bash
         run: |
           cd dist
+          rm -f *.blockmap
           find . -maxdepth 1 -type f ! -name 'builder-debug.yml' ! -name 'checksums-sha256.txt' -print0 \
             | sort -z | xargs -0 sha256sum > checksums-sha256.txt
           cat checksums-sha256.txt
@@ -219,7 +226,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          # Windows portable не пишет latest.yml — фид опционален, win-клиент на notify-only
+          # некоторые платформы могут быть пропущены при частичной сборке
           fail_on_unmatched_files: false
           generate_release_notes: true
           # Тег с дефисом — предрелиз: не становится «Latest», фид автообновления
@@ -234,23 +241,18 @@ jobs:
 
             **Без подписи — как запустить**
 
-            - **macOS**: `EnotDesk-mac-arm64.dmg` — **установщик**: откройте и перетащите EnotDesk в «Программы»; `EnotDesk-mac-arm64.zip` — портативная версия. При первом запуске macOS скажет, что не может проверить разработчика: нажмите «Готово», откройте «Системные настройки» → «Конфиденциальность и безопасность», внизу — «Всё равно открыть» для EnotDesk и подтвердите (на macOS 14 и старше работает и правая кнопка → «Открыть»; либо `xattr -cr /Applications/EnotDesk.app`). Затем разрешите «Запись экрана» и «Универсальный доступ». Новые версии Mac-сборка не ставит сама — она сообщает о них, а скачать нужно отсюда.
-            - **Windows**: SmartScreen → «Подробнее» → «Выполнить в любом случае».
-              - `EnotDesk-win-x64.exe` — **портативная** версия: один файл, без установки, запуск двойным кликом.
-              - `EnotDesk-win-x64-setup.exe` — **установщик**: ставит программу в систему (Program Files), создаёт ярлыки.
-            - **Linux**: `chmod +x EnotDesk-linux-*.AppImage` и запустите двойным кликом.
+            - **macOS**: `EnotDesk-mac-universal.dmg` — единый **установщик** для Apple Silicon и Intel: откройте и перетащите EnotDesk в «Программы». При первом запуске macOS скажет, что не может проверить разработчика: нажмите «Готово», откройте «Системные настройки» → «Конфиденциальность и безопасность», внизу — «Всё равно открыть» для EnotDesk и подтвердите (на macOS 14 и старше работает и правая кнопка → «Открыть»; либо `xattr -cr /Applications/EnotDesk.app`). Затем разрешите «Запись экрана» и «Универсальный доступ». Новые версии Mac-сборка не ставит сама — она сообщает о них, а скачать нужно отсюда.
+            - **Windows 10 / 11**: `EnotDesk-Setup.exe` — единый **установщик** для x64 и x32 (автоматически определяет разрядность, скачивает нужный пакет, проверяет SHA-256 и устанавливает EnotDesk). SmartScreen → «Подробнее» → «Выполнить в любом случае».
+            - **Linux**: `EnotDesk-linux-setup.sh` — единый **установщик** для любых дистрибутивов: запустите `bash EnotDesk-linux-setup.sh` (или `sudo bash EnotDesk-linux-setup.sh --system`).
 
             EN:
-            - **macOS**: `EnotDesk-mac-arm64.dmg` — **installer**: open it and drag EnotDesk to Applications; `EnotDesk-mac-arm64.zip` — portable. On first launch macOS says it cannot verify the developer: click Done, open System Settings → Privacy & Security, scroll down to “Open Anyway” for EnotDesk and confirm (on macOS 14 and older right-click → Open also works; or `xattr -cr /Applications/EnotDesk.app`). Then grant Screen Recording and Accessibility. The Mac build does not install new versions by itself — it tells you about them; download them here.
-            - **Windows**: SmartScreen → More info → Run anyway.
-              - `EnotDesk-win-x64.exe` — **portable**: single file, no installation, just run it.
-              - `EnotDesk-win-x64-setup.exe` — **installer**: installs to the system (Program Files) with shortcuts.
-            - **Linux**: `chmod +x EnotDesk-linux-*.AppImage` and run it.
+            - **macOS**: `EnotDesk-mac-universal.dmg` — unified **installer** for both Apple Silicon and Intel: open it and drag EnotDesk to Applications. On first launch macOS says it cannot verify the developer: click Done, open System Settings → Privacy & Security, scroll down to “Open Anyway” for EnotDesk and confirm (on macOS 14 and older right-click → Open also works; or `xattr -cr /Applications/EnotDesk.app`). Then grant Screen Recording and Accessibility. The Mac build does not install new versions by itself — it tells you about them; download them here.
+            - **Windows 10 / 11**: `EnotDesk-Setup.exe` — unified **installer** for both x64 and x32 (auto-detects CPU architecture, downloads the matching package, verifies SHA-256, and installs EnotDesk). SmartScreen → More info → Run anyway.
+            - **Linux**: `EnotDesk-linux-setup.sh` — unified **installer** for any distribution: run `bash EnotDesk-linux-setup.sh` (or `sudo bash EnotDesk-linux-setup.sh --system`).
 
-            Целостность: `sha256sum -c checksums-sha256.txt`. Клиент проверяет обновление раз в сутки по фиду последнего обычного релиза (`releases/latest/download/`: latest.yml / latest-linux.yml); установленная Windows-сборка и Linux обновляются сами после подтверждения, Windows portable и macOS — скачиванием новой версии со страницы релизов.
+            Целостность: `sha256sum -c checksums-sha256.txt`. Клиент проверяет обновление раз в сутки по фиду последнего обычного релиза (`releases/latest/download/latest.yml`); Windows-сборка обновляется сама после подтверждения через единый `EnotDesk-Setup.exe`, macOS и Linux уведомляют о новой версии.
           files: |
             dist/EnotDesk-*
             dist/enotdesk-server.tar.gz
             dist/checksums-sha256.txt
             dist/latest.yml
-            dist/latest-linux.yml

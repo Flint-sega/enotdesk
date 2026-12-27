@@ -527,17 +527,19 @@ fetch_builds() {
   local tmp; tmp="$(mktemp -d)"
   curl -fsSL --max-time 30 "$base/checksums-sha256.txt" -o "$tmp/checksums-sha256.txt" 2>/dev/null \
     || { info "ВНИМАНИЕ: в релизе $tag нет checksums-sha256.txt — сборки не скачаны (требуется проверка SHA256)"; rm -rf "$tmp"; return 0; }
-  # allowlist имён: ровно то, что сервер раздаёт (server/app.mjs distFiles) —
-  # новые платформы добавлять и там, и здесь
+  # allowlist имён: ровно то, что сервер раздаёт (server/app.mjs distAllFiles, ADR 0043) —
+  # сначала payloads и единые установщики, манифест и latest.yml в конце (без гонки версий)
   local want
   want="$(printf '%s\n' \
-    'EnotDesk-win-x64.exe' \
-    'EnotDesk-win-x64-setup.exe' \
-    'EnotDesk-mac-arm64.zip')"
-  # AppImage версионированный с 0.6.19: имя берём из checksums по паттерну
-  local appimg
-  appimg="$(awk '{gsub(/^\.\//,"",$2)} $2 ~ /^EnotDesk-[0-9][0-9.a-z_-]*-linux-x86_64\.AppImage$/ {print $2; exit}' "$tmp/checksums-sha256.txt")"
-  [ -n "$appimg" ] && want="$want $appimg"
+    'EnotDesk-win-x64-payload.exe' \
+    'EnotDesk-win-ia32-payload.exe' \
+    'EnotDesk-linux-x64-payload.tar.gz' \
+    'EnotDesk-linux-arm64-payload.tar.gz' \
+    'EnotDesk-Setup.exe' \
+    'EnotDesk-mac-universal.dmg' \
+    'EnotDesk-linux-setup.sh' \
+    'EnotDesk-install-manifest.json' \
+    'latest.yml')"
   local name sum ok_name=""
   for name in $want; do
     # SHA256 из checksums (полная строка: <hex>  ./<name>)
@@ -555,6 +557,12 @@ fetch_builds() {
     fi
   done
   rm -rf "$tmp"
+  if [ -n "$ok_name" ]; then
+    # Убираем устаревшие портативные файлы прошлых релизов, чтобы не дублировались на /downloads
+    rm -f "$DIST_DIR/EnotDesk-win-x64.exe" "$DIST_DIR/EnotDesk-win-x64-setup.exe" \
+      "$DIST_DIR/EnotDesk-mac-arm64.zip" "$DIST_DIR/EnotDesk-mac-arm64.dmg" \
+      "$DIST_DIR"/EnotDesk-*-linux-*.AppImage "$DIST_DIR/EnotDesk-linux-x86_64.AppImage" 2>/dev/null || true
+  fi
   chown "$ENOT_USER:$ENOT_USER" "$DIST_DIR" 2>/dev/null || true
   if [ -n "$ok_name" ]; then
     info "сборки в /downloads (релиз $tag):$(printf '\n    %s' $ok_name)"

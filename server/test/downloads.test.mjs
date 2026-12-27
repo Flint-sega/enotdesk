@@ -29,7 +29,7 @@ test('корень сайта: GET / → 302 на /downloads', async (t) => {
 
 test('/downloads: общий с витриной шаблон — герой, маршруты, шаги, карточки платформ и футер с версией', async (t) => {
   const dir = tempDist(t);
-  fs.writeFileSync(path.join(dir, 'EnotDesk-3.2.1-mac-arm64.zip'), 'ARTIFACT');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-mac-universal.dmg'), 'ARTIFACT');
   const { base } = await startServer(t, { version: '3.2.1' });
   const res = await fetch(base + '/downloads');
   assert.equal(res.status, 200);
@@ -46,13 +46,13 @@ test('/downloads: общий с витриной шаблон — герой, м
   assert.match(html, /href="\/operator"/);
   assert.match(html, /\/brand\/hero-neon\.webp/);
   assert.match(html, /\/brand\/hero-neon-square\.webp/);
-  // требования ОС на карточках — реальные (Electron 44), без «Windows 7» / «macOS 10.13»
-  for (const req of ['Для Windows 10 и 11 (x64)', 'Для macOS 13+ на Apple Silicon', 'Для большинства дистрибутивов (x86_64)']) {
+  // требования ОС на карточках — реальные (ADR 0043: единые установщики), без Windows 7 / macOS 10.13
+  for (const req of [ru['server.req.win32'], ru['server.req.darwin'], ru['server.req.linux']]) {
     assert.ok(html.includes(req), `нет строки требований «${req}»`);
   }
   assert.doesNotMatch(html, /Windows 7|10\.13/);
   // чипы героя — только те, что соответствуют продукту
-  for (const chip of ['server.chip.noInstall', 'landing.hero.chip.consent', 'landing.hero.chip.server']) {
+  for (const chip of ['server.chip.unified', 'landing.hero.chip.consent', 'landing.hero.chip.server']) {
     assert.ok(html.includes(ru[chip]), `нет чипа «${chip}»`);
   }
   // шаги: четыре получателю и четыре помогающему
@@ -62,8 +62,8 @@ test('/downloads: общий с витриной шаблон — герой, м
   // на сервере в «Для команды» две карточки — третья колонка не пустует
   assert.match(html, /<div class="card-grid cols-2">/);
   assert.match(html, /Скачать для вашей системы/);
-  assert.match(html, /EnotDesk-3\.2\.1-mac-arm64\.zip/);
-  assert.match(html, /href="\/api\/v1\/downloads-files\/EnotDesk-3\.2\.1-mac-arm64\.zip"/);
+  assert.match(html, /EnotDesk-mac-universal\.dmg/);
+  assert.match(html, /href="\/api\/v1\/downloads-files\/EnotDesk-mac-universal\.dmg"/);
   assert.match(html, /v3\.2\.1/);
   assert.match(html, /С заботой о ваших задачах/);
   assert.match(html, /Скоро будет/);
@@ -111,27 +111,62 @@ test('/downloads: помощь по ссылке — маршрут и подс�
   }
 });
 
-test('/downloads: подписи типов сборок — портативная vs установщик (владелец, 06.10)', async (t) => {
+test('/downloads: единые установщики (ADR 0043) — скрытие payload/manifest из карточек при прямой раздаче', async (t) => {
   const dir = tempDist(t);
-  fs.writeFileSync(path.join(dir, 'EnotDesk-1.2.3-win-x64.exe'), 'A');
-  fs.writeFileSync(path.join(dir, 'EnotDesk-1.2.3-win-x64-setup.exe'), 'B');
-  fs.writeFileSync(path.join(dir, 'EnotDesk-1.2.3-mac-arm64.zip'), 'C');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-Setup.exe'), 'WIN-SETUP');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-mac-universal.dmg'), 'MAC-DMG');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-linux-setup.sh'), '#!/usr/bin/env bash\n');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-win-x64-payload.exe'), 'WIN-X64-PAYLOAD');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-win-ia32-payload.exe'), 'WIN-IA32-PAYLOAD');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-linux-x64-payload.tar.gz'), 'LIN-X64-PAYLOAD');
+  fs.writeFileSync(path.join(dir, 'EnotDesk-install-manifest.json'), '{"schema":1,"version":"1.2.3","targets":{}}');
+  fs.writeFileSync(path.join(dir, 'latest.yml'), 'version: 1.2.3\n');
+
   const { base } = await startServer(t, { version: '1.2.3' });
   const res = await fetch(base + '/downloads');
   const html = await res.text();
-  // одиночный exe и mac zip — портативные; слово setup в имени — установщик
-  const winRow = html.split('<article').find((a) => a.includes('win-x64.exe'));
-  assert.ok(winRow.includes('Портативная — без установки'), 'portable exe должен быть подписан «Портативная»');
-  assert.ok(winRow.includes('Установщик — ставит в систему'), 'setup exe должен быть подписан «Установщик»');
-  const macRow = html.split('<article').find((a) => a.includes('mac-arm64.zip'));
-  assert.ok(macRow.includes('Портативная — без установки'), 'mac zip тоже портативный');
-  assert.match(html, /class="kind kind-portable"/);
+  // Пользователь видит ровно 3 установщика с подписью «Установщик», без портативок и payloads
+  assert.ok(html.includes('EnotDesk-Setup.exe'));
+  assert.ok(html.includes('EnotDesk-mac-universal.dmg'));
+  assert.ok(html.includes('EnotDesk-linux-setup.sh'));
+  assert.ok(!html.includes('EnotDesk-win-x64-payload.exe'), 'payload не должен светиться в карточках');
+  assert.ok(!html.includes('EnotDesk-linux-x64-payload.tar.gz'), 'payload не должен светиться в карточках');
+  assert.ok(!html.includes('EnotDesk-install-manifest.json'), 'манифест не должен светиться в карточках');
   assert.match(html, /class="kind kind-installer"/);
-  // английский словарь на той же странице
-  const en = await fetch(base + '/downloads', { headers: { 'accept-language': 'en' } });
-  const enHtml = await en.text();
-  assert.match(enHtml, /Portable — no installation/);
-  assert.match(enHtml, /Installer — sets up on the system/);
+  assert.doesNotMatch(html, /kind-portable/);
+  assert.ok(html.includes(ru['server.kind.installer']));
+  assert.ok(html.includes(ru['server.arch.universal']));
+
+  // Английская версия страницы
+  const enRes = await fetch(base + '/downloads', { headers: { 'accept-language': 'en' } });
+  const enHtml = await enRes.text();
+  assert.ok(enHtml.includes(en['server.kind.installer']));
+  assert.ok(enHtml.includes(en['server.arch.universal']));
+
+  // API /api/v1/downloads отдаёт только 3 пользовательских установщика
+  const list = await api(base, 'GET', '/downloads');
+  assert.deepEqual(
+    list.json.items.map((f) => f.name).sort(),
+    ['EnotDesk-Setup.exe', 'EnotDesk-linux-setup.sh', 'EnotDesk-mac-universal.dmg'],
+  );
+
+  // А /api/v1/downloads-files/ отдаёт и payloads, и манифест (с корректным Content-Type), и latest.yml, и .sh как attachment
+  const mf = await fetch(base + '/api/v1/downloads-files/EnotDesk-install-manifest.json');
+  assert.equal(mf.status, 200);
+  assert.match(mf.headers.get('content-type'), /^application\/json/);
+  assert.equal((await mf.json()).schema, 1);
+
+  const pl = await fetch(base + '/api/v1/downloads-files/EnotDesk-win-x64-payload.exe');
+  assert.equal(pl.status, 200);
+  assert.equal(await pl.text(), 'WIN-X64-PAYLOAD');
+
+  const sh = await fetch(base + '/api/v1/downloads-files/EnotDesk-linux-setup.sh');
+  assert.equal(sh.status, 200);
+  assert.match(sh.headers.get('content-disposition') ?? '', /attachment; filename="EnotDesk-linux-setup\.sh"/);
+
+  const yml = await fetch(base + '/api/v1/downloads-files/latest.yml');
+  assert.equal(yml.status, 200);
+  assert.match(yml.headers.get('content-type'), /^text\/yaml/);
 });
 
 test('/invite: тот же стиль, шапка и футер с версией', async (t) => {
@@ -172,7 +207,7 @@ test('/brand/: бренд-статика и маскоты отдаются, tra
 
 test('ENOT_DIST_DIR: артефакт из temp-каталога виден в /api/v1/downloads', async (t) => {
   const dir = tempDist(t);
-  const name = 'EnotDesk-1.2.3.AppImage';
+  const name = 'EnotDesk-linux-setup.sh';
   fs.writeFileSync(path.join(dir, name), 'ARTIFACT');
 
   const { base } = await startServer(t);
@@ -180,12 +215,13 @@ test('ENOT_DIST_DIR: артефакт из temp-каталога виден в /
   assert.equal(res.status, 200);
   assert.deepEqual(res.json.items.map((f) => f.name), [name]);
   assert.equal(res.json.items[0].platform, 'linux');
+  assert.equal(res.json.items[0].arch, 'universal');
   assert.equal(res.json.items[0].size, 'ARTIFACT'.length);
 });
 
 test('downloads-files: Range → 206 точными байтами, без Range → 200 с Content-Length', async (t) => {
   const dir = tempDist(t);
-  const name = 'EnotDesk-9.9.9.zip';
+  const name = 'EnotDesk-mac-universal.dmg';
   const body = Buffer.from('0123456789abcdef'.repeat(100)); // 1600 байт
   fs.writeFileSync(path.join(dir, name), body);
   const { base } = await startServer(t);
@@ -235,7 +271,7 @@ test('downloads-files: Range → 206 точными байтами, без Range
 
 test('downloads-files: ETag + If-None-Match → 304 без тела; изменение файла меняет ETag', async (t) => {
   const dir = tempDist(t);
-  const name = 'EnotDesk-9.9.9.zip';
+  const name = 'EnotDesk-mac-universal.dmg';
   fs.writeFileSync(path.join(dir, name), 'BODY-1');
   const { base } = await startServer(t);
   const url = `${base}/api/v1/downloads-files/${name}`;

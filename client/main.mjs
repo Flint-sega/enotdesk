@@ -588,19 +588,26 @@ function startUpdater() {
   if (SMOKE || AGENT || !app.isPackaged) return;
   const feedUrl = updateFeedUrl(UPDATE_REPO);
   const notify = (payload) => sendToRenderer('enot:update', payload);
-  // mac без подписи (флаг сборки ENOT_MAC_SELF_UPDATE не вшит) — только
-  // уведомление: Squirrel.Mac неподписанное приложение не ставит (updater.mjs).
+  // mac без подписи (флаг сборки ENOT_MAC_SELF_UPDATE не вшит) и Linux без
+  // AppImage (ADR 0043) — только уведомление по общему latest.yml.
   const macSelfUpdate = pkg.ENOT_MAC_SELF_UPDATE === true || pkg.ENOT_MAC_SELF_UPDATE === 'true';
-  const installPolicy = updateInstallDecision({ platform: process.platform, winInstalled: WIN_INSTALLED, macSelfUpdate });
+  const linuxAppImage = Boolean(process.env.APPIMAGE);
+  const installPolicy = updateInstallDecision({
+    platform: process.platform,
+    winInstalled: WIN_INSTALLED,
+    macSelfUpdate,
+    linuxAppImage,
+  });
   let autoUpdater = null;
-  if (process.platform !== 'darwin' || macSelfUpdate) {
+  if (installPolicy.autoDownload) {
     try { autoUpdater = createRequire(import.meta.url)('electron-updater').autoUpdater; } catch { autoUpdater = null; }
   }
   if (!autoUpdater) {
-    bootLog.write('update', `только уведомления о версиях: фид ${feedUrl}${notifyFeedName(process.platform, { macSelfUpdate })}`);
+    const feedFile = notifyFeedName(process.platform, { macSelfUpdate, linuxAppImage });
+    bootLog.write('update', `только уведомления о версиях: фид ${feedUrl}${feedFile}`);
     const check = async () => {
       try {
-        const res = await fetch(feedUrl + notifyFeedName(process.platform, { macSelfUpdate }));
+        const res = await fetch(feedUrl + feedFile);
         const d = updateDecision({ current: app.getVersion(), feedText: res.ok ? await res.text() : null });
         if (d.update) notify({ version: d.version, auto: false });
       } catch { /* баннер не критичен, следующий цикл через сутки */ }
@@ -2272,19 +2279,19 @@ function registerIpc() {
       if (src.mode === 'download') {
         if (!src.setupUrl) return { ok: false, reason: 'unsupported' };
         // Установщик пойдёт под UAC — сверяем sha256 с checksums того же фида
-        // (ревью ADR 0029 P2-2: без проверки 'latest' позволяет и подмену, и даунгрейд).
-        const sumsUrl = src.setupUrl.replace(/EnotDesk-win-x64-setup\.exe$/, 'checksums-sha256.txt');
+        // (ревью ADR 0029 P2-2; ADR 0043: единый EnotDesk-Setup.exe).
+        const sumsUrl = src.setupUrl.replace(/EnotDesk-Setup\.exe$/, 'checksums-sha256.txt');
         const sums = await (await fetch(sumsUrl, { redirect: 'follow' })).text();
-        const expect = /([a-f0-9]{64})\s+\*?EnotDesk-win-x64-setup\.exe/i.exec(sums)?.[1]?.toLowerCase();
+        const expect = /([a-f0-9]{64})\s+\*?(?:\.\/)?EnotDesk-Setup\.exe/i.exec(sums)?.[1]?.toLowerCase();
         if (!expect) return { ok: false, reason: 'setup-verify' };
         const res = await fetch(src.setupUrl, { redirect: 'follow' });
         if (!res.ok) throw new Error(`setup HTTP ${res.status}`);
         const len = Number(res.headers.get('content-length') ?? 0);
         if (len > 600_000_000) throw new Error('setup too big');
         const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length < 1_000_000) throw new Error('setup too small');
+        if (buf.length < 50_000) throw new Error('setup too small');
         if (crypto.createHash('sha256').update(buf).digest('hex') !== expect) return { ok: false, reason: 'setup-verify' };
-        setupExe = path.join(work, 'EnotDesk-win-x64-setup.exe');
+        setupExe = path.join(work, 'EnotDesk-Setup.exe');
         fs.writeFileSync(setupExe, buf);
       }
       const script = buildInstallScript({

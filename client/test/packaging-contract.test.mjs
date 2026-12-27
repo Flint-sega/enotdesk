@@ -171,9 +171,12 @@ test('packaging: auto-reload после краша рендерера на ме�
 // Этап 4 (06.10): хелпер с динамическим CRT умирает на Windows без VC++
 // Redistributable (0xC0000135, молча) — сборка обязана быть со статическим CRT.
 const releaseYml = readFileSync(fileURLToPath(new URL('../../.github/workflows/release.yml', import.meta.url)), 'utf8');
+const buildWinUnified = readFileSync(fileURLToPath(new URL('../../scripts/build-win-unified.mjs', import.meta.url)), 'utf8');
 
-test('packaging: хелпер собирается со статическим CRT', () => {
-  assert.ok(releaseYml.includes('target-feature=+crt-static'), 'RUSTFLAGS crt-static обязателен в build-шаге хелпера');
+test('packaging: хелпер собирается со статическим CRT (x64 и i686)', () => {
+  assert.ok(buildWinUnified.includes('target-feature=+crt-static'), 'RUSTFLAGS crt-static обязателен в build-win-unified.mjs');
+  assert.ok(buildWinUnified.includes('x86_64-pc-windows-msvc'), 'должна быть сборка хелпера x64');
+  assert.ok(buildWinUnified.includes('i686-pc-windows-msvc'), 'должна быть сборка хелпера i686');
 });
 
 // Кандидат в 1.0 (21.12): тег с дефисом (v1.0.0-rc.1) — предрелиз и не «Latest».
@@ -209,11 +212,11 @@ test('packaging: main.mjs копирует хелпер в ProgramData\\EnotDesk
 // customUnInstall по-прежнему удаляет службу при настоящей деинсталляции.
 const installerNsh = readFileSync(fileURLToPath(new URL('../../build/installer.nsh', import.meta.url)), 'utf8');
 
-test('packaging: customInstall восстанавливает службу зачисленной машины', () => {
+test('packaging: customInstall восстанавливает службу зачисленной машины (x64 и ia32)', () => {
   assert.match(
     installerNsh,
-    /IfFileExists "\$WINDIR\\Sysnative\\config\\systemprofile\\AppData\\Roaming\\EnotDesk\\agent\\\*\.\*" 0 ed_no_agent/,
-    'маркер зачисления — профиль агента в systemprofile через Sysnative (x64-редирект 32-битного установщика)',
+    /\$\{If\} \$\{RunningX64\}[\s\S]*?IfFileExists "\$WINDIR\\Sysnative\\config\\systemprofile\\AppData\\Roaming\\EnotDesk\\agent\\\*\.\*" 0 ed_no_agent[\s\S]*?\$\{Else\}[\s\S]*?IfFileExists "\$WINDIR\\System32\\config\\systemprofile\\AppData\\Roaming\\EnotDesk\\agent\\\*\.\*" 0 ed_no_agent/,
+    'маркер зачисления — systemprofile через Sysnative на x64 и System32 на ia32',
   );
   assert.match(installerNsh, /ed_agent_recreate:[\s\S]*sc\.exe create EnotDeskAgent binPath=/, 'нужна ветка пересоздания службы');
   assert.match(installerNsh, /sc\.exe create EnotDeskAgent binPath= \$\\"\$INSTDIR\\EnotDesk\.exe\$\\" start= delayed-auto obj= LocalSystem/, 'конфиг create = бинPath в $INSTDIR, delayed-auto, LocalSystem (ADR 0029/0026)');
@@ -280,8 +283,9 @@ test('packaging: asar-диета — почтовое дерево исключ�
     const body = nextSection === -1 ? chunk : chunk.slice(0, nextSection + 1);
     assert.ok(!/^\s{2}files:/m.test(body), `в секции ${section} запрещён files: — затирает глобальный список (инцидент 0.6.19)`);
   }
-  // критичное НЕ исключено: рантайм koffi и дерево electron-updater на месте
+  // критичное НЕ исключено: рантайм koffi, @koromix распаковка и дерево electron-updater на месте
   assert.ok(yml.includes('"node_modules/koffi/src/koffi/*.cjs"'), 'реинклюд JS-рантайма koffi обязан остаться');
+  assert.ok(yml.includes('node_modules/@koromix/**'), '@koromix/** обязан быть в asarUnpack для universal/dual-arch koffi');
   assert.ok(!/["!]node_modules\/sax/.test(yml), 'sax нужен electron-updater (builder-util-runtime) — исключать нельзя');
   assert.ok(!/["!]node_modules\/tiny-typed-emitter/.test(yml), 'tiny-typed-emitter нужен electron-updater — исключать нельзя');
   assert.ok(!/["!]node_modules\/ws/.test(yml), 'ws — рантайм клиента (signal.mjs) — исключать нельзя');
@@ -331,11 +335,17 @@ test('packaging: release.yml гоняет смоук собранной прог
   const gate = rel.indexOf('Gate: смоук собранной программы');
   const upload = rel.indexOf('uses: actions/upload-artifact', gate);
   assert.ok(gate > 0 && upload > gate, 'шаг смоука стоит перед upload-artifact');
-  for (const exe of ['dist/mac-arm64/EnotDesk.app/Contents/MacOS/EnotDesk', 'dist/win-unpacked/EnotDesk.exe', 'xvfb-run -a node scripts/smoke-artifact.mjs dist/linux-unpacked/enotdesk']) {
+  for (const exe of [
+    'dist/mac-universal/EnotDesk.app/Contents/MacOS/EnotDesk',
+    'dist/win-unpacked/EnotDesk.exe',
+    'dist/win-ia32-unpacked/EnotDesk.exe',
+    'xvfb-run -a node scripts/smoke-artifact.mjs dist/linux-unpacked/enotdesk',
+  ]) {
     assert.ok(rel.includes(exe), `release.yml: нет смоука «${exe}»`);
   }
   const pre = readFileSync(fileURLToPath(new URL('../../.github/workflows/build-pre.yml', import.meta.url)), 'utf8');
   assert.match(pre, /node scripts\/smoke-artifact\.mjs dist\/win-unpacked\/EnotDesk\.exe/);
+  assert.match(pre, /node scripts\/smoke-artifact\.mjs dist\/win-ia32-unpacked\/EnotDesk\.exe/);
 });
 
 test('smoke-artifact.mjs проверяет окно, ворота ввода, снимок и самостоятельный выход', () => {

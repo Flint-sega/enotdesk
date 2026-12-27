@@ -25,16 +25,15 @@ export function platformFeedName(platform = process.platform) {
   return null;
 }
 
-// Фид только для уведомления «вышла версия X» (без установки). Неподписанная
-// mac-сборка самообновиться не может: Squirrel.Mac отвергает неподписанное
-// приложение, а прежние 0.6.x скачивали обновление, закрывались «на установку»
-// и запускались снова старой версией (журнал 21.10.2026). Поэтому релизы больше
-// не прикладывают latest-mac.yml (у установленных 0.6.x петля прекращается сама),
-// а mac узнаёт версию из latest.yml — версия у всех платформ релиза одна.
-// macSelfUpdate=true — будущая подписанная сборка; тогда её фид должен получить
-// новое имя (канал electron-updater), чтобы старые неподписанные клиенты его не видели.
-export function notifyFeedName(platform = process.platform, { macSelfUpdate = false } = {}) {
+// Фид только для уведомления «вышла версия X» (без установки).
+// - Неподписанный macOS самообновиться не может (Squirrel.Mac отвергает
+//   неподписанное приложение) — читает общий latest.yml.
+// - Linux после ADR 0043 ставится универсальным установщиком EnotDesk-linux-setup.sh
+//   (без AppImage), поэтому также читает общий latest.yml и уведомляет о новой версии.
+// - macSelfUpdate=true — будущая подписанная сборка с отдельным фидом latest-mac.yml.
+export function notifyFeedName(platform = process.platform, { macSelfUpdate = false, linuxAppImage = false } = {}) {
   if (platform === 'darwin' && macSelfUpdate !== true) return 'latest.yml';
+  if (platform === 'linux' && linuxAppImage !== true) return 'latest.yml';
   return platformFeedName(platform);
 }
 
@@ -61,19 +60,26 @@ export function updateDecision({ current, feedText }) {
   };
 }
 
-// Политика установки (SEC-010): автоустановка при выходе включается только
-// после явного подтверждения человеком (dialog-баннер в main); по умолчанию —
-// только уведомление. Windows portable .exe самообновление не поддерживает
-// (запущенный самораспаковщик нельзя заменить) — только уведомление со
-// ссылкой на релизы; установленная сборка (NSIS в Program Files) обновляется
-// как mac/linux — electron-updater поднимает установщик при выходе
-// (ADR 0029). winInstalled решает вызывающий (main: отсутствие
-// PORTABLE_EXECUTABLE_FILE у упакованного win32-exe). askConfirm — показать
-// ли диалог подтверждения на update-downloaded.
-// macSelfUpdate — mac-сборка подписана и умеет ставить обновление сама; без
-// этого mac, как портативный .exe, получает только уведомление (см. notifyFeedName).
-export function updateInstallDecision({ platform = process.platform, confirmed = false, winInstalled = false, macSelfUpdate = false } = {}) {
-  if ((platform === 'win32' && !winInstalled) || (platform === 'darwin' && macSelfUpdate !== true)) {
+// Политика установки (SEC-010, ADR 0043):
+// - Установленная Windows-сборка (EnotDesk-Setup.exe → NSIS) качает обновление
+//   заранее через electron-updater (latest.yml → EnotDesk-Setup.exe /S), но
+//   устанавливает только после явного подтверждения человеком.
+// - Старая портативная Windows (если ещё запускается у пользователя) получает
+//   только уведомление со ссылкой на установщик.
+// - Неподписанный macOS и Linux (установка через EnotDesk-linux-setup.sh без
+//   AppImage) получают только уведомление со ссылкой на новую версию.
+export function updateInstallDecision({
+  platform = process.platform,
+  confirmed = false,
+  winInstalled = false,
+  macSelfUpdate = false,
+  linuxAppImage = false,
+} = {}) {
+  if (
+    (platform === 'win32' && !winInstalled)
+    || (platform === 'darwin' && macSelfUpdate !== true)
+    || (platform === 'linux' && linuxAppImage !== true)
+  ) {
     return { autoDownload: false, autoInstallOnAppQuit: false, askConfirm: false };
   }
   return {

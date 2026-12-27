@@ -18,7 +18,7 @@
 
 ### Windows 10/11 (основной путь)
 
-1. Запустите EnotDesk на этом компьютере (без установки или установленный — всё равно).
+1. Установите и запустите EnotDesk на этом компьютере (`EnotDesk-Setup.exe`).
 2. **Настройки** → проверьте **адрес сервера** (тот, что показан рядом с кодом) → **«Сохранить и проверить»**.
 3. Блок **«Машина (постоянный доступ)»** → вставьте код → **«Установить службу»** → в окне Windows
    «Разрешить этому приложению вносить изменения?» нажмите **«Да»** (нужны права администратора).
@@ -29,14 +29,15 @@
 
 Ручная установка скриптами (`windows-install.bat`) — [client/agent-service/windows.md](../../client/agent-service/windows.md).
 
-### Linux (Debian/Ubuntu)
+### Linux (любой дистрибутив с systemd)
 
-1. Распакуйте AppImage в `/opt/enotdesk-agent/EnotDesk` (команды — в
-   [client/agent-service/linux.md](../../client/agent-service/linux.md)).
+1. Установите EnotDesk системно в `/opt/enotdesk`:
+   `sudo bash EnotDesk-linux-setup.sh --system`
+   (подробности — в [client/agent-service/linux.md](../../client/agent-service/linux.md)).
 2. Сохраните код в файл, например `/root/code.txt`, и запустите установщик из `client/agent-service/`:
 
 ```bash
-sudo SERVER_URL="https://<сервер>" APP_DIR="/opt/enotdesk-agent/EnotDesk" \
+sudo SERVER_URL="https://<сервер>" APP_DIR="/opt/enotdesk" \
      AGENT_NAME="<название>" AGENT_CODE_FILE=/root/code.txt ./install-linux.sh
 ```
 
@@ -46,7 +47,7 @@ sudo SERVER_URL="https://<сервер>" APP_DIR="/opt/enotdesk-agent/EnotDesk" 
 сеанс X11 и `DISPLAY`/`XAUTHORITY` в `/etc/enotdesk-agent/agent.env`; на Wayland управление недоступно —
 это сообщается прямо.
 
-### macOS 13+ (Apple Silicon)
+### macOS 13+ (Apple Silicon и Intel)
 
 1. Перетащите EnotDesk в «Программы» и один раз откройте (см. [руководство клиента](client.md)).
 2. Сохраните код в файл, например `~/code.txt`, и в Терминале, **без sudo**:
@@ -72,12 +73,7 @@ SERVER_URL="https://<сервер>" AGENT_NAME="<название>" AGENT_CODE_F
 
 ## 4. Обновить, отозвать, удалить
 
-- **Обновление.** Windows: установленная версия обновляется сама (служба переживает обновление).
-  Headless Windows-агент в NSIS-сборке и Linux AppImage также проверяют обновления без окна и ставят
-  их, когда нет активного сеанса; portable Windows, распакованный Linux и неподписанный macOS требуют
-  ручного обновления/уведомления. Linux и macOS с поддержанным каналом можно обновить заменой файлов
-  и перезапуском службы — см. AGENT.md. Служба Linux из `install-linux.sh` живёт в распакованном
-  каталоге, поэтому обновляется вручную; автообновление — только если AppImage запущен напрямую.
+- **Обновление.** Windows: установленная версия и headless-агент обновляются сами через единый `EnotDesk-Setup.exe /S` (служба переживает обновление и обновляется, когда нет активного сеанса). Linux: повторно запустите `sudo bash EnotDesk-linux-setup.sh --system` — установщик остановит службу, обновит `/opt/enotdesk` и запустит службу обратно. macOS: обновите `EnotDesk.app` из свежего `EnotDesk-mac-universal.dmg`.
 - **Отозвать** в «Машинах» — служба на компьютере больше не войдёт на сервер, даже если осталась.
   Чтобы вернуть — удалите машину и создайте новую с новым кодом.
 - **Удалить службу с компьютера.** Windows: «Параметры» → «Приложения» → EnotDesk → «Удалить» (служба

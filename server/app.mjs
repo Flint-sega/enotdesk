@@ -2611,12 +2611,18 @@ export function createServer(opts = {}) {
       if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) {
         return err(res, 400, 'bad_request', 'Некорректное имя файла');
       }
-      const file = distFiles().find((f) => f.name === name);
+      const file = distAllFiles().find((f) => f.name === name);
       if (!file) return err(res, 404, 'not_found', 'Файл недоступен');
       const fullPath = path.join(cfg.distDir, name);
       const etag = `"${file.etag}"`;
+      const contentType = name.endsWith('.json')
+        ? 'application/json; charset=utf-8'
+        : name.endsWith('.yml')
+          ? 'text/yaml; charset=utf-8'
+          : 'application/octet-stream';
       const base = {
-        'Content-Type': 'application/octet-stream',
+        'Content-Type': contentType,
+        ...(name.endsWith('.sh') ? { 'Content-Disposition': `attachment; filename="${name}"` } : {}),
         'Accept-Ranges': 'bytes',
         'Last-Modified': new Date(file.mtimeMs).toUTCString(),
         'ETag': etag,
@@ -2684,28 +2690,63 @@ export function createServer(opts = {}) {
     return err(res, 404, 'not_found', 'Маршрут не найден');
   }
 
-  function distFiles() {
-    // Только разрешённые имена файлов из каталога сборок — никакие другие файлы проекта не отдаются
-    const allow = [/^EnotDesk.*\.exe$/, /^EnotDesk.*\.zip$/, /^EnotDesk.*\.dmg$/, /^EnotDesk.*\.AppImage$/];
+  function distAllFiles() {
+    // Только разрешённые имена файлов из каталога сборок — никакие другие файлы проекта не отдаются.
+    // Пользовательские установщики (role: 'installer') показываются на /downloads;
+    // внутренние payloads, манифест и latest.yml (role: 'payload' | 'manifest' | 'feed')
+    // доступны по /api/v1/downloads-files/:name для онлайн-установщиков и updater (ADR 0043).
+    const installers = [
+      /^EnotDesk(?!.*-payload\.).*\.exe$/,
+      /^EnotDesk(?!.*-payload\.).*\.dmg$/,
+      /^EnotDesk(?!.*-payload\.).*\.sh$/,
+    ];
+    const payloads = [
+      /^EnotDesk-win-(?:x64|ia32)-payload\.exe$/,
+      /^EnotDesk-linux-(?:x64|arm64)-payload\.tar\.gz$/,
+    ];
     const dir = cfg.distDir;
     let names;
     try { names = fs.readdirSync(dir); } catch { names = []; }
-    return names
-      .filter((n) => allow.some((re) => re.test(n)))
-      .map((n) => {
-        const platform = n.endsWith('.exe') ? 'win32' : n.endsWith('.AppImage') ? 'linux' : 'darwin';
-        const arch = /arm64/i.test(n) ? 'arm64' : 'x64';
-        let size = 0;
-        let mtimeMs = 0;
-        try {
-          const st = fs.statSync(path.join(dir, n));
-          size = st.size;
-          mtimeMs = st.mtimeMs;
-        } catch { /* исчез файл между readdir и stat */ }
-        // слабый ETag — файлы большие, считаем по метаданным, не по содержимому
-        const etag = crypto.createHash('sha256').update(`${n}:${size}:${Math.floor(mtimeMs)}`).digest('hex').slice(0, 16);
-        return { platform, arch, name: n, url: `/api/v1/downloads-files/${encodeURIComponent(n)}`, size, mtimeMs, etag };
-      });
+    const out = [];
+    for (const n of names) {
+      let role = null;
+      if (installers.some((re) => re.test(n))) role = 'installer';
+      else if (payloads.some((re) => re.test(n))) role = 'payload';
+      else if (n === 'EnotDesk-install-manifest.json') role = 'manifest';
+      else if (n === 'latest.yml') role = 'feed';
+      if (!role) continue;
+      const platform = n.endsWith('.exe')
+        ? 'win32'
+        : n.endsWith('.sh') || n.includes('-linux-')
+          ? 'linux'
+          : n.endsWith('.dmg')
+            ? 'darwin'
+            : 'meta';
+      const arch = platform === 'meta'
+        ? null
+        : /universal|^EnotDesk-Setup\.exe$|^EnotDesk-linux-setup\.sh$/i.test(n)
+          ? 'universal'
+          : /ia32|i686|x32/i.test(n)
+            ? 'ia32'
+            : /arm64|aarch64/i.test(n)
+              ? 'arm64'
+              : 'x64';
+      let size = 0;
+      let mtimeMs = 0;
+      try {
+        const st = fs.statSync(path.join(dir, n));
+        size = st.size;
+        mtimeMs = st.mtimeMs;
+      } catch { /* исчез файл между readdir и stat */ }
+      // слабый ETag — файлы большие, считаем по метаданным, не по содержимому
+      const etag = crypto.createHash('sha256').update(`${n}:${size}:${Math.floor(mtimeMs)}`).digest('hex').slice(0, 16);
+      out.push({ platform, arch, role, name: n, url: `/api/v1/downloads-files/${encodeURIComponent(n)}`, size, mtimeMs, etag });
+    }
+    return out;
+  }
+
+  function distFiles() {
+    return distAllFiles().filter((f) => f.role === 'installer');
   }
 
   // ---- WS /signal ----

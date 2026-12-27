@@ -5,8 +5,15 @@
 # ============================================================
 set -euo pipefail
 
-# Путь к распакованной сборке клиента (бинарник Electron).
-APP_DIR="${APP_DIR:-/opt/enotdesk-agent/EnotDesk}"
+# Путь к установленной сборке клиента (ADR 0043: /opt/enotdesk по умолчанию,
+# с совместимостью со старым /opt/enotdesk-agent/EnotDesk, если он уже есть).
+if [ -z "${APP_DIR:-}" ]; then
+  if [ -x "/opt/enotdesk/enotdesk" ] || [ ! -x "/opt/enotdesk-agent/EnotDesk/enotdesk" ]; then
+    APP_DIR="/opt/enotdesk"
+  else
+    APP_DIR="/opt/enotdesk-agent/EnotDesk"
+  fi
+fi
 # Адрес сервера EnotDesk (обязателен).
 SERVER_URL="${SERVER_URL:-}"
 # Имя машины в списке (по умолчанию - hostname).
@@ -130,5 +137,5 @@ systemctl --no-pager --lines=20 status enotdesk-agent || true
 echo
 echo "Готово. Логи: journalctl -u enotdesk-agent -f"
 echo "Регистрация машины проверьте на сервере (список машин): статус должен стать online."
-echo "Автообновление агента работает только при запуске как AppImage; служебная установка из"
-echo "распакованного каталога получает только уведомление о новой версии — обновляйте вручную."
+echo "Для обновления агента на Linux повторно запустите sudo bash EnotDesk-linux-setup.sh --system"
+echo "(скрипт сам остановит и перезапустит службу enotdesk-agent)."

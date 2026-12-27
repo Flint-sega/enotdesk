@@ -127,7 +127,6 @@ h1 { font: 800 clamp(46px, 7vw, 96px) / 1 var(--font-display); letter-spacing: -
 .file { margin: 0; font: 500 13.5px / 1.5 var(--font-mono); overflow-wrap: anywhere; color: var(--text); }
 .meta { margin: 0; color: var(--text-3); font-size: 14px; }
 .kind { display: inline-block; padding: 2px 9px; border-radius: 999px; font: 500 12px / 1.6 var(--font-mono); letter-spacing: .03em; vertical-align: middle; white-space: nowrap; }
-.kind-portable { border: 1px solid var(--accent-line); color: var(--accent); background: var(--accent-dim); }
 .kind-installer { border: 1px solid var(--line-strong); color: var(--text-3); background: var(--inset-glass); }
 .soon { display: block; text-align: center; margin-top: auto; padding: 13px 16px; border: 1px dashed var(--line-strong); border-radius: 12px; color: var(--text-3); font-size: 14.5px; }
 

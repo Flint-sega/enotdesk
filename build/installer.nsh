@@ -74,9 +74,14 @@ ed_unlocked:
   ; enrolled machines without the service): if the agent profile exists in
   ; the SYSTEM profile, the machine was enrolled via ADR 0029 -- re-create
   ; the service with the full registration config. A plain desktop install
-  ; has no profile -> still no service. Sysnative reaches the real System32
-  ; from this 32-bit process (x64 redirection hides it behind SysWOW64).
-  IfFileExists "$WINDIR\Sysnative\config\systemprofile\AppData\Roaming\EnotDesk\agent\*.*" 0 ed_no_agent
+  ; has no profile -> still no service. On 64-bit Windows, Sysnative reaches
+  ; the real System32 from this 32-bit installer; on 32-bit Windows, System32
+  ; is used directly (ADR 0043).
+  ${If} ${RunningX64}
+    IfFileExists "$WINDIR\Sysnative\config\systemprofile\AppData\Roaming\EnotDesk\agent\*.*" 0 ed_no_agent
+  ${Else}
+    IfFileExists "$WINDIR\System32\config\systemprofile\AppData\Roaming\EnotDesk\agent\*.*" 0 ed_no_agent
+  ${EndIf}
   nsExec::Exec "$SYSDIR\sc.exe query EnotDeskAgent"
   Pop $R1
   IntCmp $R1 0 ed_agent_start ed_agent_recreate ed_agent_recreate
@@ -105,8 +110,8 @@ ed_no_agent:
   WriteRegStr HKLM "Software\Classes\enotdesk" "" "URL:EnotDesk Help"
   WriteRegStr HKLM "Software\Classes\enotdesk" "URL Protocol" ""
   WriteRegStr HKLM "Software\Classes\enotdesk\shell\open\command" "" '"$INSTDIR\EnotDesk.exe" "%1"'
-  ; A stale HKCU handler of the installing user (an old portable registered its
-  ; temporary unpack dir, gone after exit) would shadow HKLM: drop it, the app
+  ; Drop any stale HKCU handler of the installing user (e.g. from an older
+  ; installation in a moved directory) so HKLM takes effect cleanly; the app
   ; re-registers HKCU with a valid path at its next window start (A-10, 24.10).
   DeleteRegKey HKCU "Software\Classes\enotdesk"
   Pop $R2

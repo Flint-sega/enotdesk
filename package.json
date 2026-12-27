@@ -1,7 +1,7 @@
 {
   "name": "enotdesk",
   "version": "1.0.0",
-  "description": "EnotDesk — portable удалённая поддержка (клиент запускается без установки)",
+  "description": "EnotDesk — self-hosted удалённая поддержка с едиными установщиками",
   "private": true,
   "type": "module",
   "author": "EnotDesk",
@@ -19,9 +19,9 @@
     "load": "node scripts/load-test.mjs",
     "icons": "node scripts/make-icons.mjs",
     "site": "node scripts/build-site.mjs",
-    "pack:mac": "electron-builder --config build/electron-builder.yml --mac",
-    "pack:win": "electron-builder --config build/electron-builder.yml --win",
-    "pack:linux": "electron-builder --config build/electron-builder.yml --linux"
+    "pack:mac": "node scripts/build-mac-unified.mjs",
+    "pack:win": "node scripts/build-win-unified.mjs",
+    "pack:linux": "node scripts/build-linux-unified.mjs"
   },
   "dependencies": {
     "electron-updater": "6.8.9",

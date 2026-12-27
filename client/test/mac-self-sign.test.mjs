@@ -24,6 +24,20 @@ test('хук подписи: не mac и без сертификата — ни�
   }
 });
 
+test('хук подписи: пропускает временные каталоги *-temp при universal-сборке', async () => {
+  const saved = { k: process.env.ENOT_MAC_SIGN_KEYCHAIN, i: process.env.ENOT_MAC_SIGN_IDENTITY };
+  process.env.ENOT_MAC_SIGN_KEYCHAIN = '/tmp/nonexistent-keychain';
+  process.env.ENOT_MAC_SIGN_IDENTITY = 'EnotDesk Project Signing';
+  try {
+    // Без пропуска *-temp codesign упал бы с ENOENT/ошибкой keychain
+    await hook({ electronPlatformName: 'darwin', appOutDir: '/tmp/dist/mac-x64-temp', packager: { appInfo: { productFilename: 'EnotDesk' } } });
+    await hook({ electronPlatformName: 'darwin', appOutDir: '/tmp/dist/mac-arm64-temp', packager: { appInfo: { productFilename: 'EnotDesk' } } });
+  } finally {
+    if (saved.k === undefined) delete process.env.ENOT_MAC_SIGN_KEYCHAIN; else process.env.ENOT_MAC_SIGN_KEYCHAIN = saved.k;
+    if (saved.i === undefined) delete process.env.ENOT_MAC_SIGN_IDENTITY; else process.env.ENOT_MAC_SIGN_IDENTITY = saved.i;
+  }
+});
+
 test('electron-builder: afterPack — хук подписи; своя подпись EB выключена; entitlements рядом', () => {
   const yml = read('build/electron-builder.yml');
   assert.match(yml, /^afterPack: build\/mac-self-sign\.cjs$/m);
@@ -32,10 +46,12 @@ test('electron-builder: afterPack — хук подписи; своя подпи
   assert.match(ent, /com\.apple\.security\.cs\.disable-library-validation/, 'koffi.node без Team ID грузится');
 });
 
-test('release.yml: импорт сертификата только при секретах, гейт проверяет подпись в zip', () => {
+test('release.yml: импорт сертификата только при секретах, гейт проверяет universal dmg и подпись', () => {
   const yml = read('.github/workflows/release.yml');
   assert.match(yml, /MAC_SELF_SIGN_P12: \$\{\{ secrets\.MAC_SELF_SIGN_P12 \}\}/);
   assert.match(yml, /сертификата нет — mac-сборка без подписи"; exit 0/);
-  assert.match(yml, /codesign --verify --deep --strict "\$RUNNER_TEMP\/zipcheck\/EnotDesk\.app"/);
+  assert.match(yml, /hdiutil attach dist\/EnotDesk-mac-universal\.dmg/);
+  assert.match(yml, /lipo -archs "\$MNT\/EnotDesk\.app\/Contents\/MacOS\/EnotDesk"/);
+  assert.match(yml, /codesign --verify --deep --strict "\$MNT\/EnotDesk\.app"/);
   assert.doesNotMatch(yml, /# - name: Import macOS signing certificate/, 'старый нерабочий блок удалён');
 });

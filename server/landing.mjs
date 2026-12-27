@@ -14,15 +14,13 @@ import { t } from '../client/lib/i18n.mjs';
 const REPO = 'https://github.com/Flint-sega/enotdesk';
 const RELEASE = `${REPO}/releases/latest`;
 
-// Сборки официального релиза, на которые ведут карточки витрины. Имена — как в
-// артефактах release.yml (artifactName в build/electron-builder.yml); страж
-// site-build.test.mjs сверяет список с конфигурацией упаковщика.
+// Сборки официального релиза, на которые ведут карточки витрины (ADR 0043):
+// ровно один единый установщик на каждую ОС, без портативных версий.
+// Страж site-build.test.mjs сверяет список с конфигурацией сборки и release.yml.
 const RELEASE_ITEMS = [
-  { platform: 'win32', arch: 'x64', name: 'EnotDesk-win-x64.exe' },
-  { platform: 'win32', arch: 'x64', name: 'EnotDesk-win-x64-setup.exe' },
-  { platform: 'darwin', arch: 'arm64', name: 'EnotDesk-mac-arm64.dmg' },
-  { platform: 'darwin', arch: 'arm64', name: 'EnotDesk-mac-arm64.zip' },
-  { platform: 'linux', arch: 'x86_64', name: 'EnotDesk-linux-x86_64.AppImage' },
+  { platform: 'win32', arch: 'universal', name: 'EnotDesk-Setup.exe' },
+  { platform: 'darwin', arch: 'universal', name: 'EnotDesk-mac-universal.dmg' },
+  { platform: 'linux', arch: 'universal', name: 'EnotDesk-linux-setup.sh' },
 ];
 
 // Руководства для людей (docs/guides) — только на витрине.
@@ -91,36 +89,25 @@ function formatSize(bytes, locale) {
   return `${i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)} ${units[i]}`;
 }
 
-// Подпись типа сборки по имени файла (владелец, 06.10): портативная или установщик.
-// Файл без «setup» — портативный (win-одиночка, mac zip, AppImage); «setup» и .dmg — установщик.
-function fileKind(name) {
-  return /setup|\.dmg$/i.test(String(name)) ? 'installer' : 'portable';
-}
-
-// Главная сборка карточки: на Mac — установщик .dmg, на Windows — портативная
-// (продукт «без установки»), иначе — самая свежая. Карточка ведёт на неё,
-// остальные сборки — строками ниже.
-function primaryFile(platform, sorted) {
-  if (platform.key === 'darwin') return sorted.find((f) => /\.dmg$/i.test(f.name)) ?? sorted[0];
-  if (platform.key === 'win32') return sorted.find((f) => fileKind(f.name) === 'portable') ?? sorted[0];
-  return sorted[0];
+function formatArch(arch, locale) {
+  if (!arch) return '';
+  if (arch === 'universal') return t('server.arch.universal', {}, locale);
+  return arch;
 }
 
 function platformCard(platform, files, locale) {
   const headInner = `<span class="os-icon">${icon(platform.icon)}</span>` +
     `<div><h3>${esc(platform.label)}</h3><p class="req">${esc(t(`server.req.${platform.key}`, {}, locale))}</p></div>`;
-  if (!files.length) {
+  const visible = files.filter((f) => f.role !== 'payload' && f.role !== 'manifest' && f.role !== 'feed');
+  if (!visible.length) {
     return `<article class="card platform-card rise"><div class="card-head">${headInner}</div><p class="meta">${esc(t('server.notReady', {}, locale))}</p><span class="soon">${esc(t('server.soon', {}, locale))}</span></article>`;
   }
-  // Все сборки платформы (portable и setup оба актуальны — ревью 04.10):
-  // свежей — первый ряд, сортировка по mtime убывания.
-  const sorted = [...files].sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0));
-  const main = primaryFile(platform, sorted);
+  const sorted = [...visible].sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0));
+  const main = sorted[0];
   const rows = sorted.map((f) => {
-    const kind = fileKind(f.name);
-    const meta = [formatSize(f.size, locale), f.arch].filter(Boolean).join(' · ');
+    const meta = [formatSize(f.size, locale), formatArch(f.arch, locale)].filter(Boolean).join(' · ');
     return `<a class="file-row" href="${esc(f.url)}">${icon('download')}<span class="file">${esc(f.name)}</span>` +
-      `<span class="kind kind-${kind}">${esc(t(`server.kind.${kind}`, {}, locale))}</span>` +
+      `<span class="kind kind-installer">${esc(t('server.kind.installer', {}, locale))}</span>` +
       (meta ? `<span class="meta">${esc(meta)}</span>` : '') + `</a>`;
   }).join('');
   return `<article class="card platform-card active rise"><a class="card-head card-link" href="${esc(main.url)}" aria-label="${esc(t('server.download', {}, locale))} ${esc(platform.label)}">${headInner}${icon('chevron')}</a>` +
@@ -168,7 +155,7 @@ function hero(locale, assetsBase) {
     `<p class="lead">${esc(t('landing.hero.lead', {}, locale))}</p>` +
     `<p class="cta"><a class="btn" href="#download">${icon('download')}<span>${esc(t('server.download', {}, locale))}</span></a>` +
     `<a class="btn ghost" href="#how">${icon('play')}<span>${esc(t('landing.nav.how', {}, locale))}</span></a></p>` +
-    `<ul class="chips"><li>${icon('lock')}<span>${esc(t('server.chip.noInstall', {}, locale))}</span></li>` +
+    `<ul class="chips"><li>${icon('bolt')}<span>${esc(t('server.chip.unified', {}, locale))}</span></li>` +
     `<li>${icon('checkCircle')}<span>${esc(t('landing.hero.chip.consent', {}, locale))}</span></li>` +
     `<li>${icon('shield')}<span>${esc(t('landing.hero.chip.server', {}, locale))}</span></li></ul>` +
     // data-full-bleed: арт уходит до правого края экрана намеренно (макет 20.10)
@@ -264,7 +251,7 @@ function featuresSection(locale, host) {
   // «в сеансе»: иконки-чипы вместо перечисления в тексте
   const sessionChips = `<p class="f-chips" aria-hidden="true">${['chat', 'swap', 'clipboard', 'terminal'].map((i) => `<span class="chip">${icon(i)}</span>`).join('')}</p>`;
   const cards = [
-    ['bolt', 'landing.feat.noInstall.t', 'landing.feat.noInstall.p'],
+    ['bolt', 'landing.feat.unified.t', 'landing.feat.unified.p'],
     ['lock', 'landing.feat.consent.t', 'landing.feat.consent.p'],
     ['link', 'landing.feat.link.t', 'landing.feat.link.p'],
     ['monitor', 'landing.feat.browser.t', 'landing.feat.browser.p'],

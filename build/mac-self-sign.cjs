@@ -14,6 +14,14 @@ const path = require('node:path');
 
 exports.default = async function macSelfSign(context) {
   if (context.electronPlatformName !== 'darwin') return;
+  // При universal-сборке electron-builder вызывает afterPack сначала для
+  // временных каталогов *-x64-temp / *-arm64-temp, а затем для объединённого
+  // universal .app — подписываем только финальный .app, не тратя время и не
+  // мешая @electron/universal (ADR 0043).
+  if (/-(?:x64|arm64)-temp$/i.test(path.basename(String(context.appOutDir ?? '')))) {
+    console.log(`  • mac-self-sign: пропуск промежуточного каталога ${path.basename(context.appOutDir)}`);
+    return;
+  }
   const keychain = process.env.ENOT_MAC_SIGN_KEYCHAIN;
   const identity = process.env.ENOT_MAC_SIGN_IDENTITY;
   if (!keychain || !identity) {

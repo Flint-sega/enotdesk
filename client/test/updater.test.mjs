@@ -61,22 +61,33 @@ test('фид с несколькими платформенными файлам
 // SEC-010: автоустановка — только после явного подтверждения; Windows portable —
 // всегда только уведомление; дефолт (без подтверждения) — только уведомление.
 
-test('SEC-010: mac (подписанный)/linux без подтверждения — скачать можно, ставить при выходе нельзя', () => {
-  for (const platform of ['darwin', 'linux']) {
-    assert.deepEqual(
-      updateInstallDecision({ platform, macSelfUpdate: true }),
-      { autoDownload: true, autoInstallOnAppQuit: false, askConfirm: true },
-      platform,
-    );
-  }
+test('SEC-010: mac (подписанный)/linux AppImage без подтверждения — скачать можно, ставить при выходе нельзя', () => {
+  assert.deepEqual(
+    updateInstallDecision({ platform: 'darwin', macSelfUpdate: true }),
+    { autoDownload: true, autoInstallOnAppQuit: false, askConfirm: true },
+  );
+  assert.deepEqual(
+    updateInstallDecision({ platform: 'linux', linuxAppImage: true }),
+    { autoDownload: true, autoInstallOnAppQuit: false, askConfirm: true },
+  );
 });
 
-test('SEC-010: mac (подписанный)/linux после явного подтверждения — автоустановка при выходе включена', () => {
-  for (const platform of ['darwin', 'linux']) {
+test('SEC-010: mac (подписанный)/linux AppImage после явного подтверждения — автоустановка при выходе включена', () => {
+  assert.deepEqual(
+    updateInstallDecision({ platform: 'darwin', confirmed: true, macSelfUpdate: true }),
+    { autoDownload: true, autoInstallOnAppQuit: true, askConfirm: false },
+  );
+  assert.deepEqual(
+    updateInstallDecision({ platform: 'linux', confirmed: true, linuxAppImage: true }),
+    { autoDownload: true, autoInstallOnAppQuit: true, askConfirm: false },
+  );
+});
+
+test('ADR 0043: Linux без AppImage (установка через EnotDesk-linux-setup.sh) — только уведомление', () => {
+  for (const confirmed of [false, true]) {
     assert.deepEqual(
-      updateInstallDecision({ platform, confirmed: true, macSelfUpdate: true }),
-      { autoDownload: true, autoInstallOnAppQuit: true, askConfirm: false },
-      platform,
+      updateInstallDecision({ platform: 'linux', confirmed }),
+      { autoDownload: false, autoInstallOnAppQuit: false, askConfirm: false },
     );
   }
 });
@@ -101,17 +112,17 @@ test('SEC-010: win32 установленная (NSIS) — обновляетс�
     updateInstallDecision({ platform: 'win32', winInstalled: true, confirmed: true }),
     { autoDownload: true, autoInstallOnAppQuit: true, askConfirm: false },
   );
-  // флаг без win32 ничего не меняет (другие платформы и так авто)
+  // флаг winInstalled без win32 ничего не меняет
   assert.deepEqual(
     updateInstallDecision({ platform: 'linux', winInstalled: true }),
-    { autoDownload: true, autoInstallOnAppQuit: false, askConfirm: true },
+    { autoDownload: false, autoInstallOnAppQuit: false, askConfirm: false },
   );
 });
 
 test('SEC-010: подтверждение принимается только явным true', () => {
-  assert.equal(updateInstallDecision({ platform: 'linux', confirmed: 'yes' }).autoInstallOnAppQuit, false);
-  assert.equal(updateInstallDecision({ platform: 'linux', confirmed: 1 }).autoInstallOnAppQuit, false);
-  assert.equal(updateInstallDecision({ platform: 'linux', confirmed: null }).askConfirm, true);
+  assert.equal(updateInstallDecision({ platform: 'win32', winInstalled: true, confirmed: 'yes' }).autoInstallOnAppQuit, false);
+  assert.equal(updateInstallDecision({ platform: 'win32', winInstalled: true, confirmed: 1 }).autoInstallOnAppQuit, false);
+  assert.equal(updateInstallDecision({ platform: 'win32', winInstalled: true, confirmed: null }).askConfirm, true);
 });
 
 // 22.10.2026: неподписанный mac не самообновляется (Squirrel.Mac) — только
@@ -162,17 +173,19 @@ test('W-11: dev и неподписанный mac не получают скры
   assert.equal(agentUpdatePolicy({ platform: 'darwin', packaged: false, macSelfUpdate: true }).reason, 'not-packaged');
 });
 
-test('фид уведомлений: mac без подписи читает latest.yml, остальные — свой', () => {
+test('фид уведомлений: mac без подписи и Linux без AppImage читают общий latest.yml', () => {
   assert.equal(notifyFeedName('darwin'), 'latest.yml');
   assert.equal(notifyFeedName('darwin', { macSelfUpdate: true }), 'latest-mac.yml');
   assert.equal(notifyFeedName('win32'), 'latest.yml');
-  assert.equal(notifyFeedName('linux'), 'latest-linux.yml');
+  assert.equal(notifyFeedName('linux'), 'latest.yml');
+  assert.equal(notifyFeedName('linux', { linuxAppImage: true }), 'latest-linux.yml');
 });
 
-test('release.yml не публикует latest-mac.yml (петля обновления неподписанных mac 0.6.x)', async () => {
+test('release.yml публикует только единый latest.yml (без latest-mac.yml и latest-linux.yml)', async () => {
   const { readFile } = await import('node:fs/promises');
   const yml = await readFile(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8');
   const uploads = yml.split('\n').filter((l) => /^\s+dist\/latest/.test(l)).map((l) => l.trim());
-  assert.ok(uploads.length >= 2, 'фиды win/linux публикуются');
+  assert.ok(uploads.includes('dist/latest.yml'), 'единый фид latest.yml публикуется');
   assert.ok(!uploads.includes('dist/latest-mac.yml'), 'latest-mac.yml не публикуется');
+  assert.ok(!uploads.includes('dist/latest-linux.yml'), 'latest-linux.yml не публикуется');
 });

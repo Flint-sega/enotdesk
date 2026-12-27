@@ -1238,17 +1238,53 @@ try {
     const m = /^\s*([0-9a-f]{64})\s+(?:\.\/)?(.+?)\s*$/.exec(l);
     return m ? [m[2], m[1]] : null;
   }).filter(Boolean));
-  const want = ["EnotDesk-win-x64.exe", "EnotDesk-win-x64-setup.exe", "EnotDesk-mac-arm64.zip",
-    ...[...sums.keys()].filter((n) => /^EnotDesk-[0-9][0-9.a-z_-]*-linux-x86_64\.AppImage$/.test(n))];
+  // Сначала payloads и установщики, манифест и latest.yml — последними (без окна гонки)
+  const want = [
+    "EnotDesk-win-x64-payload.exe",
+    "EnotDesk-win-ia32-payload.exe",
+    "EnotDesk-linux-x64-payload.tar.gz",
+    "EnotDesk-linux-arm64-payload.tar.gz",
+    "EnotDesk-Setup.exe",
+    "EnotDesk-mac-universal.dmg",
+    "EnotDesk-linux-setup.sh",
+    "EnotDesk-install-manifest.json",
+    "latest.yml",
+  ];
   fs.mkdirSync(dist, { recursive: true });
   const ok = [];
   for (const name of want) {
     const expect = sums.get(name);
     if (!expect) continue;
-    const buf = Buffer.from(await (await fetch(`${base}/${name}`)).arrayBuffer());
-    if (sha(buf) !== expect) { console.log(`SHA256 mismatch: ${name}`); continue; }
-    fs.writeFileSync(`${dist}/${name}`, buf);
-    ok.push(name);
+    const res = await fetch(`${base}/${name}`, { signal: AbortSignal.timeout(300_000) });
+    if (!res.ok || !res.body) { console.log(`HTTP ${res.status}: ${name}`); continue; }
+    const tmpFile = `${dist}/.${name}.tmp`;
+    const hash = createHash("sha256");
+    const ws = fs.createWriteStream(tmpFile);
+    try {
+      for await (const chunk of res.body) {
+        hash.update(chunk);
+        if (!ws.write(chunk)) await new Promise((r) => ws.once("drain", r));
+      }
+      await new Promise((r, j) => ws.end((e) => (e ? j(e) : r())));
+      if (hash.digest("hex") !== expect) {
+        fs.rmSync(tmpFile, { force: true });
+        console.log(`SHA256 mismatch: ${name}`);
+        continue;
+      }
+      fs.renameSync(tmpFile, `${dist}/${name}`);
+      ok.push(name);
+    } catch (e) {
+      ws.destroy();
+      fs.rmSync(tmpFile, { force: true });
+      console.log(`download error (${name}): ${e.message}`);
+    }
+  }
+  if (ok.length) {
+    for (const old of fs.readdirSync(dist)) {
+      if (/^(?:EnotDesk-win-x64(?:-setup)?\.exe|EnotDesk-mac-arm64\.(?:zip|dmg)|EnotDesk-.*linux-.*\.AppImage)$/.test(old)) {
+        fs.rmSync(`${dist}/${old}`, { force: true });
+      }
+    }
   }
   console.log(`fetched ${tag}: ${ok.join(", ") || "none"}`);
 } catch (e) {

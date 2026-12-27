@@ -142,35 +142,34 @@ test('sitemap перечисляет страницы витрины; адрес
   assert.ok(read('site/robots.txt').includes(`Sitemap: ${SITE_URL}sitemap.xml`), 'robots.txt указывает на sitemap той же витрины');
 });
 
-test('имена сборок витрины совпадают с артефактами релиза (electron-builder и release.yml)', () => {
+test('имена сборок витрины совпадают с артефактами единых установщиков (ADR 0043)', () => {
   const builder = read('build/electron-builder.yml');
   const release = read('.github/workflows/release.yml');
-  const template = builder.match(/^artifactName:\s*"([^"]+)"/m)?.[1];
-  assert.equal(template, 'EnotDesk-${os}-${arch}.${ext}');
-  const osName = { win32: 'win', darwin: 'mac', linux: 'linux' };
-  const ext = (name) => name.slice(name.lastIndexOf('.') + 1);
-  const render = (tpl, item) => tpl.replace('${os}', osName[item.platform]).replace('${arch}', item.arch).replace('${ext}', ext(item.name));
-  // общий шаблон — портативная Windows, zip и dmg на Mac
-  const own = RELEASE_ITEMS.filter((i) => !(i.platform === 'win32' && i.name.includes('-setup')) && i.platform !== 'linux');
-  for (const item of own) assert.equal(item.name, render(template, item), `${item.name} не выводится из artifactName упаковщика`);
-  // установщик Windows — своё имя в блоке nsis
-  const nsisName = builder.match(/^nsis:[\s\S]*?^\s+artifactName:\s*(\S+)/m)?.[1];
-  assert.equal(nsisName, 'EnotDesk-win-x64-setup.${ext}');
-  const setup = RELEASE_ITEMS.find((i) => i.platform === 'win32' && i.name.includes('-setup'));
-  assert.equal(setup?.name, render(nsisName, setup), 'установщик Windows назван как в nsis.artifactName');
-  // Linux: артефакт несёт версию в имени — релиз кладёт копию с постоянным именем для ссылок витрины
-  assert.match(builder, /^linux:[\s\S]*?^\s+artifactName:\s*"EnotDesk-\$\{version\}-linux-\$\{arch\}\.\$\{ext\}"/m);
-  assert.match(release, /cp dist\/EnotDesk-\*-linux-x86_64\.AppImage dist\/EnotDesk-linux-x86_64\.AppImage$/m);
-  const appImage = RELEASE_ITEMS.find((i) => i.platform === 'linux');
-  assert.equal(appImage?.name, render(template, appImage), 'карточка Linux ведёт на копию с постоянным именем');
-  assert.equal(RELEASE_ITEMS.length, 5, 'портативная и установщик Windows, dmg и zip на Mac, AppImage на Linux');
-  // тарболл сервера — в активах релиза
+  const winScript = read('scripts/build-win-unified.mjs');
+  const linuxScript = read('scripts/build-linux-unified.mjs');
+  const macScript = read('scripts/build-mac-unified.mjs');
+
+  assert.equal(RELEASE_ITEMS.length, 3, 'ровно 3 единых установщика: Windows, macOS, Linux (без портативок)');
+  assert.deepEqual(
+    RELEASE_ITEMS.map((i) => i.name),
+    ['EnotDesk-Setup.exe', 'EnotDesk-mac-universal.dmg', 'EnotDesk-linux-setup.sh'],
+  );
+  // В упаковщике нет портативных целей (portable, mac zip, AppImage)
+  assert.doesNotMatch(builder, /^\s+-\s+portable\b/m, 'портативной Windows-сборки больше нет');
+  assert.doesNotMatch(builder, /^\s+-\s+zip\b/m, 'портативного mac zip больше нет');
+  assert.doesNotMatch(builder, /^\s+-\s+AppImage\b/m, 'AppImage больше нет');
+  assert.match(builder, /artifactName:\s*"EnotDesk-mac-universal\.\$\{ext\}"/);
+  assert.match(builder, /artifactName:\s*"EnotDesk-win-\$\{arch\}-payload\.\$\{ext\}"/);
+  assert.match(builder, /artifactName:\s*"EnotDesk-linux-\$\{arch\}-payload\.\$\{ext\}"/);
+  assert.ok(winScript.includes('EnotDesk-Setup.exe'));
+  assert.ok(macScript.includes('EnotDesk-mac-universal.dmg'));
+  assert.ok(linuxScript.includes('EnotDesk-linux-setup.sh'));
+  // release.yml запускает оркестраторы единых установщиков и собирает манифест + серверный тарболл
+  assert.match(release, /scripts\/build-mac-unified\.mjs/);
+  assert.match(release, /scripts\/build-win-unified\.mjs/);
+  assert.match(release, /scripts\/build-linux-unified\.mjs/);
+  assert.match(release, /scripts\/make-install-manifest\.mjs/);
   assert.match(release, /dist\/enotdesk-server\.tar\.gz/);
-  // сборки, которые выпускает release.yml, покрывают каждую платформу карточек
-  assert.match(builder, /^win:\n[\s\S]*?^\s+- portable/m);
-  assert.match(builder, /^mac:\n[\s\S]*?^\s+- zip\n\s+- dmg/m);
-  assert.match(builder, /^linux:\n[\s\S]*?^\s+- AppImage/m);
-  assert.match(release, /--win nsis/);
 });
 
 test('руководства и ссылки витрины ведут на существующие документы', () => {

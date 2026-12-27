@@ -1,126 +1,66 @@
 # EnotDesk: сборка клиента
 
-Portable-клиент EnotDesk собирается `electron-builder` из корня репозитория. Артефакты складываются в `dist/` и отдаются сервером на странице `/downloads` (только реально собранные файлы).
+Клиент EnotDesk поставляется **только в виде единых установщиков** — по одному файлу на ОС, без портативных версий (ADR 0043). Артефакты складываются в `dist/` и отдаются сервером на странице `/downloads` (пользователю показываются только 3 установщика; внутренние payload-пакеты и `EnotDesk-install-manifest.json` раздаются по `/api/v1/downloads-files/`).
 
 ## Структура
 
 ```
-build/electron-builder.yml   параметры упаковки (единственное место)
-build/README.md              краткое описание конфигурации
+build/electron-builder.yml   параметры упаковки (единое место)
+build/installer.nsh          хуки Windows NSIS: служба EnotDeskAgent, enotdesk://, обновление/удаление
+build/unified-setup.nsi      единый умный установщик Windows 10/11 (x64 + ia32, SHA-256)
+build/mac-self-sign.cjs      afterPack-подпись финального universal EnotDesk.app (ADR 0037)
+scripts/linux-setup.sh.in    шаблон универсального установщика Linux
+scripts/build-{win,mac,linux}-unified.mjs  оркестраторы сборок по ОС
+scripts/prepare-arch-deps.mjs подготовка cross-arch пакетов @koromix/koffi-*
+scripts/make-install-manifest.mjs генерация EnotDesk-install-manifest.json и latest.yml
 client/                      исходники клиента: main.mjs, preload.cjs, lib/, renderer/, test/
-assets/                      маскоты, иконки (icon.* — для упаковщика), mascot-site.png — для сервера
-dist/                        результат сборки (EnotDesk-mac-arm64.zip и распакованный .app)
+assets/                      маскоты, иконки (icon.* — для упаковщика), шрифты Inter
+dist/                        результаты сборки
 ```
 
-Внутрь приложения (`app.asar`) попадают только `client/**` без `client/test/**`, рантайм-ассеты (`enot-icon.svg`, `enot-mascot.svg`, `mascot-app.png`), `package.json` и продовые зависимости `koffi`/`ws`. `koffi` распакован из asar (`asarUnpack`). Тесты, README, `icon-source.png`, `icon.*` и `mascot-site.png` в рантайме отсутствуют.
+Внутрь `app.asar` попадают только `client/**` без `client/test/**`, рантайм-ассеты, `package.json` и продовые зависимости клиента (`koffi`, `ws`, `electron-updater`). Нативные бинарники `koffi` и `@koromix/**` распакованы (`asarUnpack`).
 
 ## Общие требования
 
-- Node.js ≥ 24.12 и npm (проверка: `node -v`).
+- Node.js ≥ 24.12 и npm (`node -v`).
 - `npm ci` из корня репозитория — ставит `electron` 44.9.3 и `electron-builder` 26.15.3 по lockfile.
-- Сборка идёт на целевой ОС: macOS-артефакты — на macOS, Windows — на Windows, Linux — на Linux.
-- При первой сборке electron-builder скачивает Electron и свои инструменты — нужен интернет.
-- Необязательно, но полезно перед сборкой: `npm test` (84 теста: серверные HTTP/WS + client-швы; фактически зелёные).
-- Иконки уже лежат в `assets/` (`icon.icns`/`icon.ico`/`icon.png`); перегенерировать можно `npm run icons` — скрипт использует macOS-утилиты `sips`/`iconutil` и работает только на macOS.
+- Сборка выполняется на целевой ОС: macOS — на macOS, Windows — на Windows (с Rust `x86_64-pc-windows-msvc` + `i686-pc-windows-msvc` и NSIS `makensis`), Linux — на Linux.
+- Иконки лежат в `assets/` (`icon.icns`/`icon.ico`/`icon.png`); `npm run icons` работает только на macOS.
 
 ## Сборка по ОС
 
-| ОС | Команды | Артефакт | Статус |
+| ОС | Команда | Пользовательский установщик | Внутренние артефакты (для онлайн-установщика) |
 |---|---|---|---|
-| macOS (arm64) | `npm ci && npm run pack:mac` | `dist/EnotDesk-mac-arm64.zip` (внутри portable `EnotDesk.app`) | **Проверено на macOS arm64**: сборка и запуск |
-| macOS (Intel) | `npm ci && npm run pack:mac` | `dist/EnotDesk-mac-x64.zip` | Не прогонялось (та же конфигурация) |
-| Windows (x64) | `npm ci`, затем `npm run pack:win` | `dist/EnotDesk-win-x64.exe` (portable) | **Не прогонялось — нужна Windows-машина** (конфигурация готова) |
-| Linux (x64) | `npm ci && npm run pack:linux` | `dist/EnotDesk-<версия>-linux-x86_64.AppImage` (версия в имени с 0.6.19) | **Проверено CI** (release-воркфлоу собирает на каждый тег; вручную — Linux-машина) |
+| **macOS** (Apple Silicon + Intel) | `npm run pack:mac` | `dist/EnotDesk-mac-universal.dmg` | — (всё внутри одного универсального `.dmg`) |
+| **Windows 10/11** (`x64` + `ia32`) | `npm run pack:win` | `dist/EnotDesk-Setup.exe` (~2 МБ) | `EnotDesk-win-x64-payload.exe` (Electron 44.9.3), `EnotDesk-win-ia32-payload.exe` (Electron 43.10.1), `EnotDesk-install-manifest.json`, `latest.yml` |
+| **Linux** (все дистрибутивы) | `npm run pack:linux` | `dist/EnotDesk-linux-setup.sh` (~12 КБ) | `EnotDesk-linux-x64-payload.tar.gz` (Electron 44.9.3), `EnotDesk-install-manifest.json` |
 
-В PowerShell/cmd команды выполняются по одной (разделитель `;` там тоже работает, но `npm ci` должен завершиться успешно до `pack:win`):
+### Офлайн-установка (air-gapped / без интернета)
 
-```powershell
-npm ci
-npm run pack:win
-```
+- **Windows:** положите `EnotDesk-win-x64-payload.exe` (или `ia32`) и `EnotDesk-install-manifest.json` в ту же папку, где лежит `EnotDesk-Setup.exe`, либо передайте `/LOCAL=<путь>`.
+- **Linux:** положите `EnotDesk-linux-x64-payload.tar.gz` рядом с `EnotDesk-linux-setup.sh` или передайте `--local <путь>`.
+- **macOS:** `EnotDesk-mac-universal.dmg` полностью автономен.
 
-Linux: инструменты сборки AppImage electron-builder скачивает сам (отдельно ставить их не нужно). Для *запуска* AppImage нужен FUSE: на Ubuntu 24.04 — `sudo apt install libfuse2t64`, на 22.04 — `libfuse2`. Без FUSE можно распаковать и запустить:
+## Адрес сервера при сборке (`ENOT_BAKED_SERVER_URL`)
+
+Адрес сервера вшивается в `package.json` внутри `app.asar` и одновременно становится основным источником пакетов для `EnotDesk-Setup.exe` и `EnotDesk-linux-setup.sh` (`<url>/api/v1/downloads-files/` с фолбэком на GitHub Releases):
 
 ```bash
-chmod +x dist/EnotDesk-*-linux-x86_64.AppImage
-./dist/EnotDesk-*-linux-x86_64.AppImage --appimage-extract-and-run
+export ENOT_BAKED_SERVER_URL=https://support.ruenot.site
+npm run pack:mac    # или pack:win / pack:linux
 ```
-
-## Адрес сервера: вшитый или файлом (первый запуск без ручного ввода)
 
 Клиент при старте резолвит адрес сервера в строгом порядке (`client/lib/first-run.mjs`):
-
-1. **Сохранённый** в `settings.json` (то, что пользователь ввёл на экране настроек).
-2. **Файл рядом с exe**: `<папка exe>/enotdesk-server.txt` — первая непустая строка файла.
-3. **Вшитый при сборке** (`baked`).
-4. **Дефолт** `http://127.0.0.1:8080`.
-
-Из файла и из baked принимаются только корректные http/https-адреса (внешний http — допустим: типичный self-host LAN без TLS; мусор отклоняется и источник честно пропускается).
-
-### Вшитый адрес при сборке (ENOT_BAKED_SERVER_URL)
-
-Основной канал — вшивание в `package.json` внутри `app.asar` через `extraMetadata` в `build/electron-builder.yml`. Внимание: макрос `${env.*}` electron-builder в `extraMetadata` **не раскрывает** (он работает только в file patterns / artifactName / publish url — проверено сборкой 26.15.3, литерал попадает в артефакт как есть), поэтому значение задаётся одним из двух способов:
-
-```bash
-# 1) Переопределение при сборке (env остаётся источником значения):
-export ENOT_BAKED_SERVER_URL=https://enot.example.com
-npx electron-builder --config build/electron-builder.yml \
-  -c.extraMetadata.ENOT_BAKED_SERVER_URL="$ENOT_BAKED_SERVER_URL" --dir --mac   # pack:mac вместо --dir --mac для zip
-
-# 2) Статически: прописать адрес прямо в build/electron-builder.yml:
-#    extraMetadata: { ENOT_BAKED_SERVER_URL: https://enot.example.com }
-```
-
-Переменная окружения `ENOT_BAKED_SERVER_URL` в рантайме — только dev-фолбэк для прогонов из исходников (`pkg`-ключ в репо отсутствует); у пользователей собранного артефака ничего в окружении не требуется. Пустая строка/отсутствие = «не задано»: клиент честно уходит в следующий источник резолва. Порядок резолва и валидация от способа вшивания не меняются.
-
-### Файл-конфиг рядом с exe (portable)
-
-Положите рядом с исполняемым файлом текстовый файл `enotdesk-server.txt`, первой непустой строкой — адрес:
-
-```
-https://enot.example.com
-```
-
-- Windows (portable `.exe`): файл кладётся в ту же папку, что и `EnotDesk-win-x64.exe`.
-- macOS (portable `.app`): рядом с бандлом — т.е. в папку, из которой пользователь запускает приложение (резолв идёт от `process.execPath` — бинарника внутри бандла; для скриптов-обёрток кладите файл рядом с ними).
-- Linux (AppImage): рядом с `.AppImage`-файлом (при запуске через `--appimage-extract-and-run` учитывайте, что точка монтирования другая — предпочитайте обычный запуск с FUSE).
-
-Файл читается один раз при старте, ограничен 4 КБ; пробелы и пустые строки игнорируются. Настройки пользователя (пункт 1 порядка) всегда сильнее файла — если клиент уже настроен вручную, файл не перебьёт сохранённый адрес.
-
-## Вес и старт (фактические замеры)
-
-Замеры на macOS arm64, сборка T05 (`compression: maximum`, `electronLanguages: [ru, en]`, рантайм-only `files`):
-
-| Метрика | До (T01) | После (T05) | Δ |
-|---|---|---|---|
-| `stat -f%z dist/EnotDesk-mac-arm64.zip` | 129 691 163 B (123,7 МиБ) | 117 565 087 B (112,1 МиБ) | **−12 126 076 B (−9,35 %)** |
-| `EnotDesk.app` (распакованный) | 291 МиБ | 245 МиБ | −46 МиБ |
-| Языковых ресурсов `*.lproj` (ru/en) | ~55 | 2 | — |
-
-Упёрлось в Electron-ядро: ~112 МиБ zip — это сам рантайм Electron 44.3.0 плюс `koffi`/`ws`; исходники клиента после чистки весят единицы мегабайт. Дальнейшее заметное снижение — только смена рантайма (вне рамок).
-
-Старт (метод: внешний таймер — `node -p Date.now()` до запуска и опрос лог-файла; команда `EDESK_SMOKE=1 npx electron@44.3.0 client/main.mjs --no-sandbox`; 3 прогона, T05):
-
-| Точка | run1 | run2 | run3 | Медиана |
-|---|---|---|---|---|
-| первая строка `SMOKE window:` | 3500 мс | 3662 мс | 4996 мс | **3662 мс** |
-| `SMOKE OK` (после скриншота) | 3782 мс | 3949 мс | 5216 мс | **3949 мс** |
-
-Первая SMOKE-строка печатается не раньше чем через 2500 мс после `app.whenReady()` (фиксированный `setTimeout` в `client/main.mjs`), поэтому время до окна ≈ медиана − 2500 мс ≈ 1,2 с (включая запуск `npx`). Предыдущее значение не зафиксировано до правок; конфигурация упаковки на старт из исходников не влияет, а ленивая загрузка koffi (T03) убирает его загрузку из холодного старта — регрессии не ожидается. Повторить: 3 прогона и взять медиану.
-
-## macOS: разрешения при первом запуске
-
-- **Запись экрана (Screen Recording)** — без разрешения оператор не увидит экран; приложение честно сообщит об отказе. Выдаётся в «Системные настройки → Конфиденциальность и безопасность → Запись экрана».
-- **Универсальный доступ (Accessibility)** — нужен для передачи мыши/клавиатуры; без него приложение показывает статус, но не вводит.
-
-Сборка не подписана сертификатом Apple, поэтому при первом запуске macOS скажет, что не может проверить разработчика. macOS 15 и новее: «Готово» → «Системные настройки» → «Конфиденциальность и безопасность» → внизу «Всё равно открыть». macOS 14 и старше: правая кнопка по EnotDesk → «Открыть».
+1. Сохранённый в `settings.json`.
+2. Файл `enotdesk-server.txt` рядом с установленным исполняемым файлом (до 4 КБ).
+3. Вшитый при сборке (`ENOT_BAKED_SERVER_URL`).
+4. Дефолт `http://127.0.0.1:8080`.
 
 ## Подпись (ADR 0037: без покупных сертификатов)
 
-- **macOS — собственный сертификат проекта.** Если в секретах репозитория заданы `MAC_SELF_SIGN_P12` (сертификат с ключом, .p12 в base64) и `MAC_SELF_SIGN_PASSWORD`, release-workflow создаёт временный keychain, а хук `build/mac-self-sign.cjs` (`afterPack`) подписывает `.app` до упаковки в zip и dmg (hardened runtime, `build/entitlements.mac.plist`); гейт проверяет подпись внутри zip. Предупреждение при первом запуске остаётся (сертификат не от Apple), зато «личность» программы — identifier плюс корень сертификата — одинакова у всех версий: разрешения «Запись экрана» и «Универсальный доступ» не слетают после обновления. Без секретов сборка, как раньше, без подписи. Ключ сертификата хранится вне репозитория; его потеря меняет «личность» программы.
-- **Windows — без подписи** (или бесплатная программа SignPath Foundation для open-source, если заявку одобрят). SmartScreen показывает «Неизвестный издатель»: «Подробнее» → «Выполнить в любом случае».
-- Developer ID Apple и платный Authenticode-сертификат не используются (решение владельца 22.10.2026).
+- **macOS — собственный сертификат проекта.** Если в секретах репозитория заданы `MAC_SELF_SIGN_P12` и `MAC_SELF_SIGN_PASSWORD`, `release.yml` создаёт временный keychain, а хук `build/mac-self-sign.cjs` подписывает финальный объединённый universal `EnotDesk.app` до упаковки в `.dmg`; гейт проверяет `lipo -archs` и подпись внутри смонтированного `.dmg`.
+- **Windows — без подписи** (SmartScreen → «Подробнее» → «Выполнить в любом случае»).
 
 ## CI
 
-Релизы собирает `.github/workflows/release.yml` по тегу `v*` на «родных» раннерах (macOS, Windows, Linux); пре-сборки Windows для лабы — `.github/workflows/build-pre.yml` (только артефакт, без релиза). Секреты в репозитории — только для подписи (см. выше); других не нужно.
+Релизы собирает `.github/workflows/release.yml` по тегу `v*` на раннерах macOS, Windows и Linux, после чего `release` job формирует единый `EnotDesk-install-manifest.json`, `checksums-sha256.txt` и `latest.yml`. Пре-сборка Windows без публикации — `.github/workflows/build-pre.yml`.

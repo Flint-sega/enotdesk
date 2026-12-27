@@ -49,7 +49,7 @@ export function safeName(name) {
 // (NSIS в Program Files) — используем как есть.
 export function setupFeedUrl(repo = UPDATE_REPO) {
   const base = updateFeedUrl(repo);
-  return base ? `${base}EnotDesk-win-x64-setup.exe` : null;
+  return base ? `${base}EnotDesk-Setup.exe` : null;
 }
 
 // Ревью безопасности 22.10 (P2-6): «уже установлено» — только если exe лежит
