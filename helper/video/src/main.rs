@@ -487,8 +487,7 @@ fn run() -> Result<i32, String> {
             let io = io.clone();
             let lock = pipe_lock.clone();
             let input_tx = input_tx.clone();
-            let privacy_sleep = privacy_sleep.clone();
-            std::thread::spawn(move || reader_thread(io, lock, input_tx, token, shared, privacy_sleep))
+            std::thread::spawn(move || reader_thread(io, lock, input_tx, token, shared))
         };
         set_state(&shared, "live");
 
@@ -574,7 +573,6 @@ fn reader_thread(
     input_tx: std::sync::mpsc::Sender<InputJob>,
     token: Arc<String>,
     shared: Arc<Shared>,
-    privacy_sleep: Arc<AtomicBool>,
 ) {
     let mut io = io; // Arc<File> derefs to File for read_exact
     let connected_at = Instant::now();
