@@ -145,8 +145,8 @@ Function DownloadUrl
 done_dl:
   Pop $R3
   Pop $R1
-  Pop $R0
   Pop $R2
+  Pop $R0
 FunctionEnd
 
 ; Check if $0 contains any forbidden URL character (quotes, whitespace, backslash, control).
