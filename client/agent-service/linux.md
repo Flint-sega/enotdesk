@@ -12,10 +12,10 @@ Unit с тем же хардненингом, что у серверного (`s
 
 ```bash
 chmod +x EnotDesk-linux-setup.sh
-sudo ./EnotDesk-linux-setup.sh --system --dir /opt/enotdesk-agent/EnotDesk
+sudo ENOT_INSTALL_DIR=/opt/enotdesk-agent/EnotDesk bash ./EnotDesk-linux-setup.sh --system
 ```
 
-(Или, если уже скачан `EnotDesk-linux-x64-payload.tar.gz` рядом со скриптом, добавьте `--local .` — установщик проверит SHA-256 по `EnotDesk-install-manifest.json` и выставит права на `chrome-sandbox`.)
+(Если рядом уже лежит `EnotDesk-linux-x64-payload.tar.gz`, добавьте `--local ./EnotDesk-linux-x64-payload.tar.gz` — установщик проверит SHA-256 по `EnotDesk-install-manifest.json` и выставит права на `chrome-sandbox`.)
 
 2. Получите одноразовый код машины (программа оператора → «Машины» → «Добавить машину») и сохраните
    его в файл, например `/root/code.txt` (первая строка).
