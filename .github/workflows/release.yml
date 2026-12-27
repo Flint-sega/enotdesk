@@ -132,7 +132,7 @@ jobs:
             macOS) node scripts/smoke-artifact.mjs dist/mac-universal/EnotDesk.app/Contents/MacOS/EnotDesk ;;
             Windows)
               node scripts/smoke-artifact.mjs dist/win-unpacked/EnotDesk.exe
-              node scripts/smoke-artifact.mjs dist/win-ia32-unpacked/EnotDesk.exe
+              node scripts/smoke-artifact.mjs dist/win-ia32-unpacked/EnotDesk.exe --disable-gpu
               ;;
             Linux) xvfb-run -a node scripts/smoke-artifact.mjs dist/linux-unpacked/enotdesk --no-sandbox --disable-gpu ;;
           esac

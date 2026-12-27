@@ -520,6 +520,125 @@ done_fv:
   Pop $R1
 FunctionEnd
 
+; ExtractCliValue: find prefix (e.g. "/SERVER=" or "/LOCAL=") in $RawParams,
+; splitting on whitespace (respecting quotes) so "/" inside URLs is preserved.
+; Stack in: prefix. Output: $0 = value or "".
+Function ExtractCliValue
+  Exch $R0 ; prefix
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  StrCpy $0 ""
+  StrLen $R1 $RawParams
+  StrLen $R2 $R0
+  StrCpy $R3 0
+  loop_cv:
+    IntCmp $R3 $R1 done_cv 0 done_cv
+    StrCpy $R4 $RawParams $R2 $R3
+    StrCmp $R4 $R0 check_prev_cv
+    IntOp $R3 $R3 + 1
+    Goto loop_cv
+  check_prev_cv:
+    ${If} $R3 > 0
+      IntOp $R5 $R3 - 1
+      StrCpy $R4 $RawParams 1 $R5
+      ${If} $R4 != " "
+      ${AndIf} $R4 != "$\t"
+        IntOp $R3 $R3 + 1
+        Goto loop_cv
+      ${EndIf}
+    ${EndIf}
+    IntOp $R3 $R3 + $R2
+    IntCmp $R3 $R1 done_cv 0 done_cv
+    StrCpy $R4 $RawParams 1 $R3
+    ${If} $R4 == '"'
+      IntOp $R3 $R3 + 1
+      StrCpy $R5 $R3
+      loop_cv_q:
+        IntCmp $R3 $R1 end_cv_q 0 end_cv_q
+        StrCpy $R4 $RawParams 1 $R3
+        StrCmp $R4 '"' end_cv_q
+        IntOp $R3 $R3 + 1
+        Goto loop_cv_q
+      end_cv_q:
+      IntOp $R2 $R3 - $R5
+      StrCpy $0 $RawParams $R2 $R5
+      Goto done_cv
+    ${Else}
+      StrCpy $R5 $R3
+      loop_cv_u:
+        IntCmp $R3 $R1 end_cv_u 0 end_cv_u
+        StrCpy $R4 $RawParams 1 $R3
+        ${If} $R4 == " "
+        ${OrIf} $R4 == "$\t"
+          Goto end_cv_u
+        ${EndIf}
+        IntOp $R3 $R3 + 1
+        Goto loop_cv_u
+      end_cv_u:
+      IntOp $R2 $R3 - $R5
+      StrCpy $0 $RawParams $R2 $R5
+      Goto done_cv
+    ${EndIf}
+  done_cv:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
+; HasCliFlag: check for exact whitespace-delimited token (e.g. "--updated") in $RawParams.
+; Stack in: flag. Output: $0 = "1" or "0".
+Function HasCliFlag
+  Exch $R0 ; flag
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  StrCpy $0 "0"
+  StrLen $R1 $RawParams
+  StrLen $R2 $R0
+  StrCpy $R3 0
+  loop_cf:
+    IntCmp $R3 $R1 done_cf 0 done_cf
+    StrCpy $R4 $RawParams $R2 $R3
+    StrCmp $R4 $R0 check_bounds_cf
+    IntOp $R3 $R3 + 1
+    Goto loop_cf
+  check_bounds_cf:
+    ${If} $R3 > 0
+      IntOp $R5 $R3 - 1
+      StrCpy $R4 $RawParams 1 $R5
+      ${If} $R4 != " "
+      ${AndIf} $R4 != "$\t"
+        IntOp $R3 $R3 + 1
+        Goto loop_cf
+      ${EndIf}
+    ${EndIf}
+    IntOp $R5 $R3 + $R2
+    ${If} $R5 < $R1
+      StrCpy $R4 $RawParams 1 $R5
+      ${If} $R4 != " "
+      ${AndIf} $R4 != "$\t"
+        IntOp $R3 $R3 + 1
+        Goto loop_cf
+      ${EndIf}
+    ${EndIf}
+    StrCpy $0 "1"
+  done_cf:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
 Section "Install EnotDesk"
   ; 1. Require Windows 10 or Windows 11 (ADR 0043)
   ${IfNot} ${AtLeastWin10}
@@ -540,19 +659,20 @@ Section "Install EnotDesk"
   DetailPrint "EnotDesk: target=$TargetKey ($ExpectedFile)"
 
   ; 3. Parse CLI options (/LOCAL=..., /SERVER=..., --updated, --force-run)
+  ; Uses whitespace-delimited parser (GetOptions splits on "/" inside URLs).
   ${GetParameters} $RawParams
-  ${GetOptions} $RawParams "/LOCAL=" $LocalPayload
-  ${GetOptions} $RawParams "/SERVER=" $ServerOverride
-  StrCpy $FlagUpdated "0"
-  ClearErrors
-  ${GetOptions} $RawParams "--updated" $0
-  IfErrors +2 0
-    StrCpy $FlagUpdated "1"
-  StrCpy $FlagForceRun "0"
-  ClearErrors
-  ${GetOptions} $RawParams "--force-run" $0
-  IfErrors +2 0
-    StrCpy $FlagForceRun "1"
+  Push "/LOCAL="
+  Call ExtractCliValue
+  StrCpy $LocalPayload $0
+  Push "/SERVER="
+  Call ExtractCliValue
+  StrCpy $ServerOverride $0
+  Push "--updated"
+  Call HasCliFlag
+  StrCpy $FlagUpdated $0
+  Push "--force-run"
+  Call HasCliFlag
+  StrCpy $FlagForceRun $0
 
   ; Normalize relative /LOCAL= against $EXEDIR (P2-9)
   ${If} $LocalPayload != ""

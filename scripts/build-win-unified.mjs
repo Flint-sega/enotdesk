@@ -114,6 +114,7 @@ export function compileUnifiedSetup({
   const makensis = findMakensis();
   const primary = normalizePrimaryBaseUrl(bakedServerUrl);
   const defs = [
+    '/INPUTCHARSET', 'UTF8',
     `/DAPP_VERSION=${version}`,
     `/DVI_VERSION=${toFourPartVersion(version)}`,
     `/DPRIMARY_BASE_URL=${primary}`,

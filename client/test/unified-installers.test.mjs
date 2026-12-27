@@ -146,9 +146,10 @@ test('build/unified-setup.nsi: контракт безопасности, ОС, 
   for (const c of cmds) {
     assert.match(c, /^['"]+"?\$SYSDIR\\(curl|certutil)\.exe/, `команда без $SYSDIR: ${c}`);
   }
-  // P0-2: проброс /S, --updated, --force-run до /D=$INSTDIR
-  assert.match(nsi, /\$\{GetOptions\} \$RawParams "--updated"/);
-  assert.match(nsi, /\$\{GetOptions\} \$RawParams "--force-run"/);
+  // P0-2: проброс /S, --updated, --force-run до /D=$INSTDIR (без GetOptions, чтобы / в URL не резал /SERVER=)
+  assert.match(nsi, /Push "--updated"\s*\r?\n\s*Call HasCliFlag/);
+  assert.match(nsi, /Push "--force-run"\s*\r?\n\s*Call HasCliFlag/);
+  assert.match(nsi, /Push "\/SERVER="\s*\r?\n\s*Call ExtractCliValue/);
   assert.ok(nsi.indexOf('--updated"') < nsi.indexOf('/D=$INSTDIR'), '--updated идёт до /D=');
   assert.ok(nsi.indexOf('--force-run"') < nsi.indexOf('/D=$INSTDIR'), '--force-run идёт до /D=');
   // P1-6: автоподхват локального файла только с манифестом

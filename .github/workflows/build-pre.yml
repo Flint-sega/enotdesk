@@ -51,7 +51,7 @@ jobs:
         shell: bash
         run: |
           node scripts/smoke-artifact.mjs dist/win-unpacked/EnotDesk.exe
-          node scripts/smoke-artifact.mjs dist/win-ia32-unpacked/EnotDesk.exe
+          node scripts/smoke-artifact.mjs dist/win-ia32-unpacked/EnotDesk.exe --disable-gpu
       - uses: actions/upload-artifact@v6
         with:
           name: dist-pre-win
