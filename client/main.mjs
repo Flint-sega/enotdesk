@@ -10,6 +10,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn as nodeSpawn, execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
+import WebSocket from 'ws';
 import { createApi } from './lib/api.mjs';
 import { createSignalClient } from './lib/signal.mjs';
 import { createInputGate } from './lib/protocol.mjs';
@@ -56,6 +57,9 @@ import { protocolTarget } from './lib/protocol-handler.mjs';
 import { WEBRTC_MDNS_FEATURE, withDisabledFeature } from './lib/chromium-features.mjs';
 import { gdmVideoStatus } from './lib/gdm-status.mjs';
 import { applyDesktopEntry } from './lib/desktop-entry.mjs';
+import { createClipEchoGuard } from './lib/clipboard-sync.mjs';
+import { parseAnnotateMessage, createAnnotateRateLimiter } from './lib/annotate.mjs';
+import { formatDiagnosticsReport, tailLogLines } from './lib/diagnostics.mjs';
 
 // Вехи старта (мс от начала процесса, performance.now): смоук печатает их строкой
 // SMOKE timing — замер «до/после» оптимизаций запуска без внешних инструментов.
@@ -863,6 +867,10 @@ function stopSignal() {
 // остаётся чистым: им же перезапускают сигналинг внутри того же сеанса
 // (startSignal), и там запрет сна снимать нельзя.
 function finishSignal() {
+  stopClipWatcher();
+  destroyAnnotateOverlay();
+  annotateLimiter.reset();
+  hostStreamPaused = false;
   keepAwake.release();
   stopSignal();
 }
@@ -1046,7 +1054,21 @@ let listedSources = new Map();
 async function listSources() {
   const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 }, fetchWindowIcons: false });
   listedSources = new Map(isWaylandSession() ? sources.map((s) => [s.id, s]) : []);
-  return sources.map((s) => ({ id: s.id, name: s.name }));
+  const displays = screen.getAllDisplays();
+  const primaryId = displays.length ? String(screen.getPrimaryDisplay().id) : '';
+  return sources.map((s) => {
+    const d = displays.find((item) => String(item.id) === String(s.display_id));
+    return {
+      id: s.id,
+      name: s.name,
+      displayId: String(s.display_id ?? ''),
+      ...(d ? {
+        width: Math.round(d.size.width * (d.scaleFactor || 1)),
+        height: Math.round(d.size.height * (d.scaleFactor || 1)),
+        primary: String(d.id) === primaryId,
+      } : {}),
+    };
+  });
 }
 
 // Масштаб координат ИНЪЕКЦИИ: SendInput (Windows) и XTest (X11) работают в
@@ -1093,6 +1115,12 @@ async function selectSource(id) {
     originX: Math.round(display.bounds.x * k),
     originY: Math.round(display.bounds.y * k),
   };
+  const displayBoundsDip = {
+    x: Math.round(display.bounds.x),
+    y: Math.round(display.bounds.y),
+    width: Math.round(display.bounds.width),
+    height: Math.round(display.bounds.height),
+  };
   // Окно-источник (дефект №5, живой сеанс 28.09): оператор видит окно, а координаты
   // ввода маппились на весь дисплей — клики уезжали мимо. Берём прямоугольник окна
   // по HWND из id ('window:HWND:…'); не удалось — честный откат на границы дисплея.
@@ -1101,11 +1129,13 @@ async function selectSource(id) {
     if (Number.isFinite(hwnd) && hwnd > 0) {
       const wr = nativeInput.windowRect(hwnd);
       if (wr) bounds = { width: wr.w, height: wr.h, originX: wr.x, originY: wr.y };
-      selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, hwnd, source: src, useSystemPicker: false };
+      selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, displayBoundsDip, hwnd, source: src, useSystemPicker: false };
+      syncAnnotateOverlayBounds();
       return { ok: true, name: src.name };
     }
   }
-  selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, hwnd: null, source: src, useSystemPicker: false };
+  selectedSource = { id: src.id, displayId: String(src.display_id ?? ''), name: src.name, bounds, displayBoundsDip, hwnd: null, source: src, useSystemPicker: false };
+  syncAnnotateOverlayBounds();
   return { ok: true, name: src.name };
 }
 
@@ -1130,16 +1160,25 @@ async function selectPrimaryScreen(opts = {}) {
     configureDisplayMediaHandler(false);
     return res;
   }
+  const matchedDisplay = displays.find((d) => String(d.id) === String(res.displayId)) ?? primary ?? displays[0];
+  const displayBoundsDip = matchedDisplay ? {
+    x: Math.round(matchedDisplay.bounds.x),
+    y: Math.round(matchedDisplay.bounds.y),
+    width: Math.round(matchedDisplay.bounds.width),
+    height: Math.round(matchedDisplay.bounds.height),
+  } : null;
   selectedSource = {
     id: res.id,
     displayId: res.displayId,
     name: res.name,
     bounds: res.bounds,
+    displayBoundsDip,
     hwnd: null,
     source: res.source,
     useSystemPicker: res.useSystemPicker,
   };
   configureDisplayMediaHandler(res.useSystemPicker);
+  syncAnnotateOverlayBounds();
   return { ok: true, id: res.id, name: res.name, useSystemPicker: res.useSystemPicker };
 }
 
@@ -1208,6 +1247,14 @@ function createChatWidget() {
     },
   });
   positionChatWidget(chatWidgetWin);
+  // Харденинг чат-виджета (ACCEPTANCE P3): запрет навигации и всплывающих окон,
+  // автоуборка при краше рендерера без утечки зомби-окна.
+  chatWidgetWin.webContents.on('will-navigate', (ev) => ev.preventDefault());
+  chatWidgetWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  chatWidgetWin.webContents.on('render-process-gone', (_ev, details) => {
+    bootLog.write('chat-widget', `render-process-gone ${JSON.stringify(details)}`);
+    destroyChatWidget();
+  });
   chatWidgetWin.on('closed', () => { chatWidgetWin = null; chatWidgetLoaded = false; });
   chatWidgetWin.webContents.once('did-finish-load', () => {
     chatWidgetLoaded = true;
@@ -1225,6 +1272,333 @@ function destroyChatWidget() {
   chatWidgetLoaded = false;
   chatWidgetQueue.length = 0;
   chatWidgetState = { visible: false, collapsed: false, unread: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// Прозрачный click-through оверлей указки и рисования поверх экрана (ADR 0044)
+// Работает даже в режиме «Только смотреть», на Wayland и без Accessibility macOS:
+// ничего не инжектит в ОС, живёт строго внутри gate.isOpen() и гасится при паузе.
+// ---------------------------------------------------------------------------
+const annotateLimiter = createAnnotateRateLimiter();
+let annotateOverlayWin = null;
+let annotateOverlayLoaded = false;
+const annotateOverlayQueue = [];
+let annotateSeq = 0;
+let hostStreamPaused = false;
+let displaysDebounce = null;
+
+function clearDisplaysDebounce() {
+  if (displaysDebounce) {
+    clearTimeout(displaysDebounce);
+    displaysDebounce = null;
+  }
+}
+
+function activeDisplayDipBounds() {
+  if (selectedSource?.displayBoundsDip?.width > 0 && selectedSource?.displayBoundsDip?.height > 0) {
+    return selectedSource.displayBoundsDip;
+  }
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary?.bounds) {
+      return {
+        x: Math.round(primary.bounds.x),
+        y: Math.round(primary.bounds.y),
+        width: Math.round(primary.bounds.width),
+        height: Math.round(primary.bounds.height),
+      };
+    }
+  } catch { /* экран недоступен */ }
+  return null;
+}
+
+function syncAnnotateOverlayBounds() {
+  if (!annotateOverlayWin || annotateOverlayWin.isDestroyed()) return;
+  const b = activeDisplayDipBounds();
+  if (!b) return;
+  try { annotateOverlayWin.setBounds(b, false); } catch { /* окно закрывается */ }
+}
+
+function createAnnotateOverlay() {
+  if (annotateOverlayWin && !annotateOverlayWin.isDestroyed()) return annotateOverlayWin;
+  const b = activeDisplayDipBounds();
+  if (!b) return null;
+  annotateOverlayLoaded = false;
+  annotateOverlayWin = new BrowserWindow({
+    x: b.x,
+    y: b.y,
+    width: b.width,
+    height: b.height,
+    show: false,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    enableLargerThanScreen: true,
+    webPreferences: {
+      preload: path.join(import.meta.dirname, 'renderer', 'annotate-overlay-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  annotateOverlayWin.setIgnoreMouseEvents(true, { forward: false });
+  try { annotateOverlayWin.setAlwaysOnTop(true, 'screen-saver'); } catch { /* платформа */ }
+  if (process.platform === 'darwin') {
+    try { annotateOverlayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* best-effort */ }
+  }
+  annotateOverlayWin.webContents.on('will-navigate', (ev) => ev.preventDefault());
+  annotateOverlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  annotateOverlayWin.webContents.on('render-process-gone', (_ev, details) => {
+    bootLog.write('annotate-overlay', `render-process-gone ${JSON.stringify(details)}`);
+    destroyAnnotateOverlay();
+  });
+  annotateOverlayWin.on('closed', () => {
+    annotateOverlayWin = null;
+    annotateOverlayLoaded = false;
+    annotateOverlayQueue.length = 0;
+  });
+  annotateOverlayWin.webContents.once('did-finish-load', () => {
+    annotateOverlayLoaded = true;
+    const queued = annotateOverlayQueue.splice(0);
+    for (const item of queued) {
+      if (annotateOverlayWin && !annotateOverlayWin.isDestroyed()) {
+        annotateOverlayWin.webContents.send('enot:annotate-event', item);
+      }
+    }
+  });
+  annotateOverlayWin.loadFile(path.join(import.meta.dirname, 'renderer', 'annotate-overlay.html'));
+  return annotateOverlayWin;
+}
+
+function clearAnnotateOverlay() {
+  annotateSeq += 1;
+  annotateOverlayQueue.length = 0;
+  if (!annotateOverlayWin || annotateOverlayWin.isDestroyed()) return;
+  try {
+    if (annotateOverlayLoaded) annotateOverlayWin.webContents.send('enot:annotate-clear');
+    annotateOverlayWin.hide();
+  } catch { /* окно закрывается */ }
+}
+
+function destroyAnnotateOverlay() {
+  annotateOverlayQueue.length = 0;
+  if (annotateOverlayWin && !annotateOverlayWin.isDestroyed()) {
+    try { annotateOverlayWin.destroy(); } catch { /* уже закрыто */ }
+  }
+  annotateOverlayWin = null;
+  annotateOverlayLoaded = false;
+}
+
+// ---------------------------------------------------------------------------
+// Наблюдатель OS-буфера обмена хоста (ADR 0044): активен ТОЛЬКО во время
+// утверждённого сеанса хоста (gate.isOpen()) и при включённой галочке в UI.
+// Защищён от эхо-петли через createClipEchoGuard.
+// ---------------------------------------------------------------------------
+const clipEchoGuard = createClipEchoGuard();
+let clipWatchTimer = null;
+let clipWatchEnabled = false;
+
+function stopClipWatcher() {
+  clipWatchEnabled = false;
+  if (clipWatchTimer) {
+    clearInterval(clipWatchTimer);
+    clipWatchTimer = null;
+  }
+  clipEchoGuard.reset();
+}
+
+function startClipWatcher() {
+  if (clipWatchTimer) return;
+  try { clipEchoGuard.seed(clipboard.readText()); } catch { /* буфер недоступен */ }
+  clipWatchTimer = setInterval(() => {
+    if (!clipWatchEnabled || !gate.isOpen() || signalRole !== 'host') return;
+    let current;
+    try { current = clipboard.readText(); } catch { return; }
+    if (clipEchoGuard.shouldEmit(current)) {
+      sendToRenderer('enot:clip-changed', current);
+    }
+  }, 1000);
+  if (clipWatchTimer.unref) clipWatchTimer.unref();
+}
+
+// ---------------------------------------------------------------------------
+// Самодиагностика подключения (ADR 0044): проверка /health, WS /signal,
+// статуса TURN/RTC, прав ОС и безопасный хвост enotdesk-boot.log (все секреты
+// вырезаются в diagnostics.mjs).
+// ---------------------------------------------------------------------------
+function probeWsSignal(baseUrl, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    let wsUrl;
+    try {
+      wsUrl = new URL('/signal', baseUrl).toString().replace(/^http/, 'ws');
+    } catch (err) {
+      resolve({ ok: false, latencyMs: 0, detail: err?.message ?? 'bad-url' });
+      return;
+    }
+    const started = performance.now();
+    let settled = false;
+    let ws = null;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { ws?.terminate?.(); } catch { /* уже закрыт */ }
+      resolve({ ...result, latencyMs: Math.round(performance.now() - started) });
+    };
+    const timer = setTimeout(() => done({ ok: false, detail: 'timeout' }), timeoutMs);
+    try {
+      ws = new WebSocket(wsUrl, { handshakeTimeout: timeoutMs });
+      ws.once('open', () => {
+        try { ws.close(1000, 'diag'); } catch { /* ok */ }
+        done({ ok: true, detail: 'upgrade 101' });
+      });
+      ws.once('error', (err) => done({ ok: false, detail: String(err?.message ?? err) }));
+      ws.once('unexpected-response', (_req, res) => done({ ok: false, detail: `HTTP ${res?.statusCode ?? '?'}` }));
+    } catch (err) {
+      done({ ok: false, detail: String(err?.message ?? err) });
+    }
+  });
+}
+
+async function runDiagnosticsSnapshot() {
+  const generatedAt = new Date().toISOString();
+  const version = app.isPackaged ? app.getVersion() : (pkg.version ?? '?');
+  const checks = [];
+
+  // 1. HTTP(S) /api/v1/health
+  const hStart = performance.now();
+  let healthOk = false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(new URL('/api/v1/health', settings.serverUrl), { signal: ctrl.signal });
+      const latencyMs = Math.round(performance.now() - hStart);
+      const body = await res.json().catch(() => null);
+      if (res.ok && body?.ok) {
+        healthOk = true;
+        const extras = [`v${body.version ?? '?'}`];
+        if (typeof body.guestHelp === 'boolean') extras.push(`guestHelp=${body.guestHelp}`);
+        if (body.minClientVersion) extras.push(`minClient=${body.minClientVersion}`);
+        checks.push({ id: 'health', label: t('diag.checkHealth'), status: 'ok', latencyMs, detail: extras.join(', ') });
+      } else {
+        checks.push({ id: 'health', label: t('diag.checkHealth'), status: 'fail', latencyMs, detail: `HTTP ${res.status}` });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    checks.push({ id: 'health', label: t('diag.checkHealth'), status: 'fail', latencyMs: Math.round(performance.now() - hStart), detail: String(err?.message ?? err) });
+  }
+
+  // 2. WebSocket /signal
+  const wsRes = await probeWsSignal(settings.serverUrl, 4000);
+  checks.push({
+    id: 'ws',
+    label: t('diag.checkSignal'),
+    status: wsRes.ok ? 'ok' : 'fail',
+    latencyMs: wsRes.latencyMs,
+    detail: wsRes.detail,
+  });
+
+  // 3. ICE / TURN (если есть токен аккаунта ЭТОГО ЖЕ origin или активного хоста — проверяем без раскрытия секретов)
+  const diagUrls = operatorWindowUrls(settings.serverUrl);
+  const rtcToken = (desktopAuth?.token && diagUrls && desktopAuth.origin === diagUrls.origin)
+    ? desktopAuth.token
+    : (api.hostToken || null);
+  if (rtcToken && healthOk) {
+    const rStart = performance.now();
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const res = await fetch(new URL('/api/v1/rtc-config', settings.serverUrl), {
+          headers: { authorization: `Bearer ${rtcToken}` },
+          signal: ctrl.signal,
+        });
+        const latencyMs = Math.round(performance.now() - rStart);
+        const body = await res.json().catch(() => null);
+        if (res.ok && Array.isArray(body?.iceServers)) {
+          let stun = 0;
+          let turn = 0;
+          for (const srv of body.iceServers) {
+            const urls = Array.isArray(srv?.urls) ? srv.urls : [srv?.urls];
+            for (const u of urls) {
+              if (typeof u !== 'string') continue;
+              if (u.startsWith('turn:') || u.startsWith('turns:')) turn += 1;
+              else if (u.startsWith('stun:')) stun += 1;
+            }
+          }
+          checks.push({
+            id: 'rtc',
+            label: t('diag.checkRtc'),
+            status: turn > 0 ? 'ok' : 'warn',
+            latencyMs,
+            detail: `STUN=${stun}, TURN=${turn}, policy=${body.iceTransportPolicy ?? 'all'}`,
+          });
+        } else {
+          checks.push({ id: 'rtc', label: t('diag.checkRtc'), status: 'warn', latencyMs, detail: `HTTP ${res.status}` });
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      checks.push({ id: 'rtc', label: t('diag.checkRtc'), status: 'warn', latencyMs: Math.round(performance.now() - rStart), detail: String(err?.message ?? err) });
+    }
+  } else {
+    checks.push({ id: 'rtc', label: t('diag.checkRtc'), status: 'info', detail: t('diag.rtcNeedsSession') });
+  }
+
+  // 4. Права ОС и нативный ввод
+  const perms = permissionsReport();
+  const permIssues = [];
+  if (perms.platform === 'darwin' && perms.screenCapture !== 'granted') permIssues.push(`screen=${perms.screenCapture}`);
+  if (perms.platform === 'darwin' && perms.accessibility !== true) permIssues.push('accessibility=off');
+  if (perms.wayland) permIssues.push('wayland');
+  if (perms.nativeInput?.checked && !perms.nativeInput.available) permIssues.push(`input=${perms.nativeInput.reason ?? 'unavailable'}`);
+  checks.push({
+    id: 'perms',
+    label: t('diag.checkPerms'),
+    status: permIssues.length ? 'warn' : 'ok',
+    detail: permIssues.length ? permIssues.join(', ') : `${perms.platform} OK`,
+  });
+
+  let bootLogTail = '';
+  try {
+    if (bootLog.logFile) {
+      bootLogTail = tailLogLines(await fs.promises.readFile(bootLog.logFile, 'utf8'));
+    }
+  } catch { /* недоступен — оставим пустым */ }
+
+  const snapshot = {
+    generatedAt,
+    version,
+    electron: process.versions.electron,
+    node: process.versions.node,
+    locale: settings.locale,
+    theme: settings.theme,
+    platform: process.platform,
+    arch: process.arch,
+    osRelease: os.release(),
+    displaysCount: perms.displaysCount,
+    serverUrl: settings.serverUrl,
+    allowInsecureHttp: settings.allowInsecureHttp,
+    checks,
+    permissions: perms,
+    bootLogTail,
+  };
+  const reportText = formatDiagnosticsReport(snapshot, settings.locale);
+  return { ok: true, generatedAt, checks, reportText };
 }
 
 function chatWidgetPushState() {
@@ -1941,6 +2315,10 @@ function registerIpc() {
     if (r.status !== 200 || !r.body?.token || !r.body?.user) {
       return { ok: false, status: r.status, code: r.code ?? 'bad_credentials', message: r.message };
     }
+    const curUrls = operatorWindowUrls(settings.serverUrl);
+    if (!curUrls || curUrls.origin !== urls.origin) {
+      return { ok: false, code: 'server-changed', message: t('common.serverError') };
+    }
     setDesktopAuth({ token: r.body.token, user: r.body.user, origin: urls.origin });
     if (rememberAllowed(urls.origin) && await opCredsAvailable()) {
       if (remember) await opCreds.save({ login, password, origin: urls.origin }).catch(() => {});
@@ -2383,6 +2761,8 @@ function registerIpc() {
     const st = ['connecting', 'running', 'error', 'paused'].includes(status?.state) ? status.state : null;
     const reason = ['wayland-portal', 'capture-denied', 'host-hidden'].includes(status?.reason) ? status.reason : '';
     if (!st || !signal) return false;
+    hostStreamPaused = st === 'paused';
+    if (hostStreamPaused) clearAnnotateOverlay();
     try { signal.sendMachineVideo({ state: st, ...(reason ? { reason } : {}) }); return true; } catch { return false; }
   });
 
@@ -2510,14 +2890,104 @@ function registerIpc() {
     guard(e);
     if (typeof claimId !== 'string' || !claimId) throw new Error('Некорректный оператор');
     inputArbiter.drop(claimId);
+    annotateLimiter.drop(claimId);
     return { ok: true };
   });
 
-  ipcMain.handle('enot:copy', (e, text) => {
+  ipcMain.handle('enot:copy', (e, text, opts) => {
     guard(e);
     if (typeof text !== 'string') return { ok: false, error: 'Некорректный текст' };
-    try { clipboard.writeText(text); return { ok: true }; } catch (err) {
+    try {
+      clipboard.writeText(text);
+      if (opts?.fromRemote) clipEchoGuard.markIncoming(text);
+      else clipEchoGuard.seed(text);
+      return { ok: true };
+    } catch (err) {
       return { ok: false, error: `Буфер обмена недоступен: ${err.message}` };
+    }
+  });
+
+  ipcMain.handle('enot:clipWatch', (e, enabled) => {
+    guard(e);
+    const on = Boolean(enabled);
+    if (!on) {
+      stopClipWatcher();
+      return { ok: true, watching: false };
+    }
+    clipWatchEnabled = true;
+    startClipWatcher();
+    return { ok: true, watching: true };
+  });
+
+  ipcMain.handle('enot:annotate', (e, rawPayload, meta) => {
+    guard(e);
+    if (!gate.isOpen() || signalRole !== 'host') return { ok: false, reason: 'session-not-open' };
+    if (hostStreamPaused) return { ok: false, reason: 'screen-paused' };
+    if (selectedSource?.hwnd) return { ok: false, reason: 'annotate-unsupported' };
+    const msg = parseAnnotateMessage(rawPayload);
+    if (!msg) return { ok: false, reason: 'bad-annotate' };
+    const sender = typeof meta?.sender === 'string' && meta.sender ? meta.sender.slice(0, 64) : 'primary';
+    const author = typeof meta?.author === 'string' ? meta.author.slice(0, 60) : '';
+    if (!annotateLimiter.allow(sender, msg)) return { ok: true, throttled: true };
+    if (msg.action === 'clear') {
+      clearAnnotateOverlay();
+      return { ok: true };
+    }
+    const overlay = createAnnotateOverlay();
+    if (!overlay) return { ok: false, reason: 'no-displays' };
+    annotateSeq += 1;
+    const seq = annotateSeq;
+    syncAnnotateOverlayBounds();
+    if (!overlay.isVisible()) {
+      try { overlay.showInactive(); } catch { /* best-effort */ }
+    }
+    const packet = { msg, sender, author, seq };
+    if (annotateOverlayLoaded && !overlay.isDestroyed()) {
+      overlay.webContents.send('enot:annotate-event', packet);
+    } else {
+      if (annotateOverlayQueue.length > 64) annotateOverlayQueue.shift();
+      annotateOverlayQueue.push(packet);
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('enot:annotateClear', (e) => {
+    guard(e);
+    clearAnnotateOverlay();
+    return { ok: true };
+  });
+
+  ipcMain.on('enot:annotate-idle', (e, seq) => {
+    if (!annotateOverlayWin || annotateOverlayWin.isDestroyed() || e.sender !== annotateOverlayWin.webContents) return;
+    if (typeof seq !== 'number' || seq !== annotateSeq) return;
+    try { annotateOverlayWin.hide(); } catch { /* уже скрыто */ }
+  });
+
+  ipcMain.handle('enot:runDiagnostics', async (e) => {
+    guard(e);
+    return runDiagnosticsSnapshot();
+  });
+
+  ipcMain.handle('enot:exportDiagnostics', async (e, reportText) => {
+    guard(e);
+    const body = typeof reportText === 'string' ? reportText.slice(0, 256 * 1024) : '';
+    if (!body) return { ok: false, error: 'empty-report' };
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+    const parent = win && !win.isDestroyed() ? win : undefined;
+    const picked = await dialog.showSaveDialog(parent, {
+      title: t('diag.exportTitle'),
+      defaultPath: path.join(app.getPath('desktop'), `enotdesk-diagnostics-${stamp}.txt`),
+      filters: [{ name: 'Text', extensions: ['txt', 'log'] }],
+    });
+    if (picked.canceled || !picked.filePath) return { ok: false, canceled: true };
+    const tmp = `${picked.filePath}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, picked.filePath);
+      return { ok: true, savedPath: picked.filePath };
+    } catch (err) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ok */ }
+      return { ok: false, error: String(err?.message ?? err) };
     }
   });
 
@@ -2655,7 +3125,7 @@ function createWindow() {
 
   win.on('minimize', () => { svcDiag.write('win', 'minimize'); });
   win.on('restore', () => { svcDiag.write('win', 'restore'); });
-  win.on('closed', () => { clearTimeout(loadWatch); win = null; winLoaded = false; desktopAuth = null; closeOperatorWindow({ closeSessions: true }); });
+  win.on('closed', () => { clearTimeout(loadWatch); clearDisplaysDebounce(); win = null; winLoaded = false; desktopAuth = null; stopClipWatcher(); destroyAnnotateOverlay(); closeOperatorWindow({ closeSessions: true }); });
   // A-6: сервер узнаёт о закрытии сразу, не дожидаясь разбора окон (startHostRevoke)
   win.on('close', () => { void startHostRevoke(); });
   // «Окно не молчит» (лаба 05.10): packaged-отказ рендерера раньше был немым —
@@ -2871,7 +3341,15 @@ function startAgentMode() {
     },
     save(token) {
       fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
-      fs.writeFileSync(tokenPath, JSON.stringify({ token }, null, 2), { mode: 0o600 });
+      // Атомарная запись (ACCEPTANCE P3): temp-файл 0600 + rename, чтобы сбой питания не обнулил токен.
+      const tmp = `${tokenPath}.tmp.${process.pid}`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ token }, null, 2), { mode: 0o600 });
+        fs.renameSync(tmp, tokenPath);
+      } catch (err) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* ok */ }
+        throw err;
+      }
     },
     clear() {
       try { fs.rmSync(tokenPath, { force: true }); } catch { /* не было — не страшно */ }
@@ -3046,6 +3524,11 @@ function startAgentMode() {
           reply({ type: 'action-result', action: 'quality', ok, quality: ev.quality, ...(ok ? {} : { reason: 'helper-not-ready' }) });
           return;
         }
+        // Интерактивный оверлей указки работает только в attended-клиенте (ADR 0044)
+        if (ev?.type === 'annotate') {
+          reply({ type: 'action-result', action: 'annotate', ok: false, reason: 'annotate-unsupported' });
+          return;
+        }
         // v0.6 fix (ревью GLM-5.3): протокольное событие → словарь команд
         // хелпера (mouse/key/wheel) — хелпер не знает конверта 'input'.
         for (const cmd of inputEventToCommands(ev)) videoHost.sendCommand(cmd);
@@ -3215,6 +3698,9 @@ function startHostRevoke() {
 // Закрытие окна = реальный выход, без фонового процесса (R16.1)
 function cleanupAndQuit() {
   bootLog.write('main', 'выход: окно закрыто');
+  clearDisplaysDebounce();
+  stopClipWatcher();
+  destroyAnnotateOverlay();
   closeAllSessionWindows();
   keepAwake.release();
   // Best-effort revoke (обычно уже в пути с 'close' окна): локальное завершение от сервера не зависит
@@ -3310,6 +3796,41 @@ app.whenReady().then(() => {
   }
   registerIpc();
   createWindow();
+  // Hotplug мониторов (ADR 0044): обновляем кэш источников, границы оверлея и список дисплеев у операторов.
+  const onDisplaysChanged = () => {
+    listedSources = new Map();
+    if (selectedSource?.displayId) {
+      const matched = screen.getAllDisplays().find((d) => String(d.id) === String(selectedSource.displayId));
+      if (matched) {
+        const k = coordScale(matched);
+        if (!selectedSource.hwnd) {
+          selectedSource.bounds = {
+            width: Math.round(matched.size.width * k),
+            height: Math.round(matched.size.height * k),
+            originX: Math.round(matched.bounds.x * k),
+            originY: Math.round(matched.bounds.y * k),
+          };
+        }
+        selectedSource.displayBoundsDip = {
+          x: Math.round(matched.bounds.x),
+          y: Math.round(matched.bounds.y),
+          width: Math.round(matched.bounds.width),
+          height: Math.round(matched.bounds.height),
+        };
+      } else {
+        selectedSource.displayBoundsDip = null;
+      }
+    }
+    syncAnnotateOverlayBounds();
+    clearDisplaysDebounce();
+    displaysDebounce = setTimeout(() => {
+      displaysDebounce = null;
+      sendToRenderer('enot:displays-changed', {});
+    }, 250);
+  };
+  screen.on('display-added', onDisplaysChanged);
+  screen.on('display-removed', onDisplaysChanged);
+  screen.on('display-metrics-changed', onDisplaysChanged);
   flushPendingInvite(); // гард в flush не съест токен до did-finish-load (ревью GLM-5.3)
   startUpdater();
   if (SMOKE) {

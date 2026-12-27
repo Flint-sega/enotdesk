@@ -40,10 +40,22 @@ jobs:
         shell: bash
         run: |
           case "$RUNNER_OS" in
-            macOS) npx electron-builder --config build/electron-builder.yml --mac dir --publish never ;;
+            macOS)
+              node scripts/prepare-arch-deps.mjs mac-universal
+              npx electron-builder --config build/electron-builder.yml --mac dir --universal --publish never
+              ;;
             Windows) npx electron-builder --config build/electron-builder.yml --win dir --publish never ;;
             Linux) npx electron-builder --config build/electron-builder.yml --linux dir --publish never ;;
           esac
+      - name: Проверка universal macOS (lipo + koffi arm64/x64)
+        if: runner.os == 'macOS'
+        run: |
+          ARCHS=$(lipo -archs dist/mac-universal/EnotDesk.app/Contents/MacOS/EnotDesk)
+          echo "Universal archs: $ARCHS"
+          echo "$ARCHS" | grep -q "arm64"
+          echo "$ARCHS" | grep -q "x86_64"
+          test -f dist/mac-universal/EnotDesk.app/Contents/Resources/app.asar.unpacked/node_modules/@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node
+          test -f dist/mac-universal/EnotDesk.app/Contents/Resources/app.asar.unpacked/node_modules/@koromix/koffi-darwin-x64/darwin_x64/koffi.node
       - name: Xvfb (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -y -q xvfb
@@ -53,8 +65,8 @@ jobs:
           SMOKE_KEEP_SHOT: smoke-${{ matrix.os }}.png
         run: |
           case "$RUNNER_OS" in
-            macOS) node scripts/smoke-artifact.mjs dist/mac-arm64/EnotDesk.app/Contents/MacOS/EnotDesk ;;
-            Windows) node scripts/smoke-artifact.mjs dist/win-unpacked/EnotDesk.exe ;;
+            macOS) node scripts/smoke-artifact.mjs dist/mac-universal/EnotDesk.app/Contents/MacOS/EnotDesk ;;
+            Windows) node scripts/smoke-artifact.mjs dist/win-unpacked/EnotDesk.exe --disable-gpu ;;
             Linux) xvfb-run -a node scripts/smoke-artifact.mjs dist/linux-unpacked/enotdesk --no-sandbox --disable-gpu ;;
           esac
       - uses: actions/upload-artifact@v6

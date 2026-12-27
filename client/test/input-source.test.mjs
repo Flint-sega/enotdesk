@@ -260,13 +260,60 @@ test('клавиша, зажатая над видео и отпущенная �
   wire.detach();
 });
 
-test('detach отпускает незакрытые клавиши — пересборка pc не залипает на хосте', () => {
+test('detach отпускает незакрытые клавиши и кнопки мыши — пересборка pc не залипает на хосте', () => {
   const video = fakeVideo();
   const sent = [];
   const w = wireBrowserInput(video, (m) => sent.push(m), { keys: new Set(['a']) });
   video.dispatch(ev('pointerenter'));
   document.dispatch(ev('keydown', { code: 'KeyA', key: 'a' }));
+  video.dispatch(ev('pointerdown', { button: 0, clientX: 10, clientY: 10, pointerId: 1 }));
   sent.length = 0;
   w.detach();
-  assert.deepEqual(sent, [{ type: 'key', key: 'a', down: false }]);
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'a', down: false },
+    { type: 'button', button: 'left', down: false },
+  ]);
+});
+
+test('window.blur и document.visibilitychange=hidden сбрасывают зажатые клавиши и кнопки (ACCEPTANCE P3)', () => {
+  const winListeners = new Map();
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    addEventListener(type, fn) { winListeners.set(type, fn); },
+    removeEventListener(type) { winListeners.delete(type); },
+    dispatch(type) { winListeners.get(type)?.(); },
+  };
+  try {
+    const video = fakeVideo();
+    const sent = [];
+    const routes = [];
+    const w = wireBrowserInput(video, (m) => sent.push(m), {
+      keys: new Set(['a', 'control']),
+      onKeyboardRoute: (r) => routes.push(r),
+    });
+    video.dispatch(ev('pointerenter'));
+    document.dispatch(ev('keydown', { code: 'ControlLeft', key: 'Control' }));
+    video.dispatch(ev('pointerdown', { button: 2, clientX: 20, clientY: 20, pointerId: 3 }));
+    sent.length = 0;
+
+    globalThis.window.dispatch('blur');
+    assert.deepEqual(sent, [
+      { type: 'key', key: 'control', down: false },
+      { type: 'button', button: 'right', down: false },
+    ]);
+    assert.equal(routes[routes.length - 1], 'local');
+
+    // Повторное зажатие + сворачивание вкладки (visibilitychange -> hidden)
+    video.dispatch(ev('pointerenter'));
+    document.dispatch(ev('keydown', { code: 'KeyA', key: 'a' }));
+    sent.length = 0;
+    globalThis.document.visibilityState = 'hidden';
+    globalThis.document.dispatch({ type: 'visibilitychange' });
+    assert.deepEqual(sent, [{ type: 'key', key: 'a', down: false }]);
+
+    w.detach();
+    assert.equal(winListeners.has('blur'), false, 'blur-слушатель снят при detach');
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });

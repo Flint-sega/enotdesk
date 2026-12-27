@@ -36,6 +36,10 @@ export function createAgentInputSink({ nativeInput, getBounds, log } = {}) {
           reply({ type: 'action-result', action: 'quality', ok: false, reason: 'platform-unsupported' });
           return;
         }
+        if (ev?.type === 'annotate') {
+          reply({ type: 'action-result', action: 'annotate', ok: false, reason: 'annotate-unsupported' });
+          return;
+        }
         const bounds = getBounds?.() ?? null;
         // Как в attended-пайплайне (input-pipeline.mjs): move без реальных
         // границ уехал бы в угол (0,0) с ответом ok:true — честный отказ вместо

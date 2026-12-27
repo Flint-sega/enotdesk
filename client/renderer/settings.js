@@ -176,6 +176,7 @@ export async function openSettings() {
   text($('settings-status'), s.firstRun ? t('settings.firstRun') : '');
   text($('settings-error'), '');
   text($('perm-report'), '');
+  text($('diag-status'), '');
   openOverlay($('settings-overlay'));
   $('settings-url').focus();
 }
@@ -420,4 +421,66 @@ $('btn-firstrun-settings').addEventListener('click', async () => {
   closeOverlay($('firstrun-overlay'));
   enot.firstRunDone().catch(() => {});
   await openSettings();
+});
+
+// ---------- самодиагностика и безопасный экспорт отчёта (ADR 0044) ----------
+
+let lastDiagReport = '';
+
+function renderDiagChecks(checks) {
+  const box = $('diag-list');
+  if (!box) return;
+  box.replaceChildren();
+  for (const c of checks ?? []) {
+    const row = document.createElement('div');
+    row.className = 'diag-row';
+    const main = document.createElement('div');
+    main.className = 'diag-row-main';
+    const label = document.createElement('span');
+    label.className = 'diag-row-label';
+    label.textContent = c.label || c.id || '';
+    const detail = document.createElement('span');
+    detail.className = 'diag-row-detail';
+    const ms = Number.isFinite(c.latencyMs) ? `${Math.round(c.latencyMs)} ms` : '';
+    detail.textContent = [ms, c.detail].filter(Boolean).join(' · ');
+    main.append(label, detail);
+    const pill = document.createElement('span');
+    const st = ['ok', 'warn', 'fail', 'info'].includes(c.status) ? c.status : 'info';
+    pill.className = `diag-pill diag-pill--${st}`;
+    pill.textContent = t(`diag.status.${st}`);
+    row.append(main, pill);
+    box.appendChild(row);
+  }
+  show(box);
+  show($('diag-actions'));
+}
+
+$('btn-diag-run')?.addEventListener('click', async () => {
+  const btn = $('btn-diag-run');
+  setBusy(btn, true, t('diag.running'));
+  text($('diag-status'), '');
+  try {
+    const res = await enot.runDiagnostics();
+    if (!res?.ok) throw new Error(res?.error || t('common.serverError'));
+    lastDiagReport = res.reportText || '';
+    renderDiagChecks(res.checks);
+    text($('diag-status'), t('diag.ready'));
+  } catch (err) {
+    text($('diag-status'), t('diag.failed', { message: err?.message ?? '?' }));
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+$('btn-diag-copy')?.addEventListener('click', async () => {
+  if (!lastDiagReport) return;
+  const r = await enot.copy(lastDiagReport).catch(() => ({ ok: false }));
+  text($('diag-status'), r?.ok ? t('diag.copied') : t('diag.copyFail'));
+});
+
+$('btn-diag-export')?.addEventListener('click', async () => {
+  if (!lastDiagReport) return;
+  const r = await enot.exportDiagnostics(lastDiagReport).catch((e) => ({ ok: false, error: e?.message }));
+  if (r?.canceled) return;
+  text($('diag-status'), r?.ok ? t('diag.exported') : t('diag.exportFail', { message: r?.error ?? '?' }));
 });

@@ -379,6 +379,18 @@
           </div>
           <p id="agent-install-status" class="note" role="status"></p>
         </div>
+        <div class="field diag-box" id="diag-box">
+          <div class="diag-head">
+            <label data-i18n="diag.title">Диагностика подключения</label>
+            <button id="btn-diag-run" class="btn btn-xs" type="button" data-i18n="diag.run">Проверить систему</button>
+          </div>
+          <div id="diag-list" class="diag-list hidden" aria-live="polite"></div>
+          <div id="diag-actions" class="row gap hidden">
+            <button id="btn-diag-copy" class="btn btn-xs ghost-btn" type="button" data-i18n="diag.copy">Копировать отчёт</button>
+            <button id="btn-diag-export" class="btn btn-xs ghost-btn" type="button" data-i18n="diag.export">Сохранить .txt</button>
+          </div>
+          <p id="diag-status" class="note" role="status"></p>
+        </div>
         <p id="settings-status" class="note" role="status"></p>
         <p id="settings-error" class="err-text" role="alert"></p>
         <div class="row gap">

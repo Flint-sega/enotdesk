@@ -105,17 +105,14 @@ echo [предупреждение] служба не остановилась �
 :ensure-started
 sc.exe start "%SVC_NAME%"
 if errorlevel 1 (
-  REM 1056 = служба уже работает (гонка STOP_PENDING) — это не ошибка установки
-  sc.exe query "%SVC_NAME%" 2>nul | find.exe /i "RUNNING" >nul
+  REM 1056 = служба уже работает (гонка STOP_PENDING) — это не ошибка установки;
+  REM проверяем через PowerShell .Status (локаль-независимо: на русской Windows sc.exe пишет «РАБОТАЕТ»).
+  powershell.exe -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
   if errorlevel 1 (
     echo [ошибка] служба создана, но не запустилась - см. Event Viewer ^(System^) и "sc query %SVC_NAME%".
     exit /b 1
   )
   echo [информация] служба уже запущена - продолжаем.
-)
-if errorlevel 1 (
-  echo [ошибка] служба создана, но не запустилась - см. Event Viewer ^(System^) и "sc query %SVC_NAME%".
-  exit /b 1
 )
 echo.
 echo Готово. Служба %SVC_NAME% создана/обновлена и запущена (start= delayed-auto).

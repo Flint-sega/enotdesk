@@ -118,3 +118,26 @@ test('отправитель: файл уходит чанками и завер
   assert.equal((await rx.complete()).size, 150_000);
   void listeners;
 });
+
+test('отправитель: сбой dc.send или закрытый канал вызывает onError, а не onSent (ADR 0044)', async () => {
+  let sentCalled = 0;
+  let errorCalled = 0;
+  const dc = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    bufferedAmountLowThreshold: 0,
+    send: () => { throw new Error('dc-broken'); },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const file = new Blob([Buffer.alloc(16, 1)]);
+  const sender = createFileSender({
+    file, dc, id: 'f-err',
+    onSent: () => { sentCalled += 1; },
+    onError: () => { errorCalled += 1; },
+  });
+  sender.start();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentCalled, 0);
+  assert.equal(errorCalled, 1);
+});

@@ -13,8 +13,11 @@ import { parseChatMessage, chatMessage } from '../client/lib/chat.mjs';
 import { parseClipMessage, clipMessage } from '../client/lib/clipboard-sync.mjs';
 import {
   parseFileControl, createFileReceiver, createFileSender, createAcceptGate,
-  fileMeta, fileAccept, makeFileId,
+  fileMeta, fileAccept, makeFileId, FILE_MAX,
 } from '../client/lib/file-transfer.mjs';
+import {
+  ANNOTATE_DEFAULT_COLOR, createAnnotateStore, parseAnnotateMessage,
+} from '../client/lib/annotate.mjs';
 import { summarizeStats, formatQuality } from '../client/lib/rtc-stats.mjs';
 import { wireBrowserInput } from './input-source.mjs';
 import { createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS } from './machine-resume.mjs';
@@ -401,6 +404,10 @@ function showConnectForm(message) {
   pendingClip = null;
   hide($('btn-op-clip-paste')); // текст сеанса не переживает сеанс
   hide($('clip-ready-dot'));
+  hide($('op-clip-incoming'));
+  hide($('btn-hud-clip-grab'));
+  text($('op-clip-preview'), '');
+  text($('op-clip-status'), '');
   hideJoinCard(); // G1: пароль сеанса для коллег не переживает сеанс
   if (isChildSessionWindow) {
     text($('op-ended-reason'), message || t('op.end.ended'));
@@ -460,6 +467,9 @@ function stopMedia() {
   typeTextEpoch += 1;
   typeTextRunning = false;
   lastMachineMonitorsKey = '';
+  clearMonitorSwitchBusy();
+  resetFileQueue();
+  resetAnnotateState();
   stopRecordingIfActive();
   releaseAllSoftModifiers();
   closeAllPopovers();
@@ -494,6 +504,12 @@ function stopMedia() {
   unreadChatCount = 0;
   updateChatBadge();
   hide($('clip-ready-dot'));
+  hide($('op-clip-incoming'));
+  hide($('btn-hud-clip-grab'));
+  text($('op-clip-preview'), '');
+  text($('op-clip-status'), '');
+  hide($('file-drop-overlay'));
+  dropDragDepth = 0;
   prevStatsSample = null;
   resetDetailedStats();
   const qp = $('quality-preset'); // пресет качества тоже не переживает сеанс
@@ -882,7 +898,19 @@ function setRemoteInputBlocked(blocked) {
 }
 
 function handleActionResult(msg) {
+  if (msg.action === 'select-display' || msg.action === 'monitor') {
+    clearMonitorSwitchBusy();
+  }
   if (msg.ok === false) {
+    if (msg.action === 'annotate') {
+      if (msg.reason === 'screen-paused') {
+        showActionToast(t('web.video.hidden'));
+        return;
+      }
+      setAnnotateMode('off');
+      showActionToast(t('web.tools.annotateUnsupported'));
+      return;
+    }
     showActionToast(t('web.tools.actionUnsupported', { reason: msg.reason || '?' }));
     return;
   }
@@ -916,6 +944,7 @@ const POPOVER_PAIRS = [
   ['btn-stats-popover', 'stats-popover'],
   ['btn-menu-display', 'menu-display'],
   ['btn-menu-actions', 'menu-actions'],
+  ['btn-annotate', 'menu-annotate'],
 ];
 
 function closeAllPopovers() {
@@ -983,7 +1012,28 @@ function openDrawer(tab) {
   }
 }
 
+let monitorSwitchBusy = false;
+let monitorSwitchTimer = null;
+
+function setMonitorSwitchBusy(busy) {
+  monitorSwitchBusy = busy;
+  clearTimeout(monitorSwitchTimer);
+  monitorSwitchTimer = null;
+  const bar = $('monitor-bar');
+  if (bar) {
+    for (const btn of bar.querySelectorAll('.monitor-pill')) btn.disabled = busy;
+  }
+  if (busy) {
+    monitorSwitchTimer = setTimeout(() => clearMonitorSwitchBusy(), 4000);
+  }
+}
+
+function clearMonitorSwitchBusy() {
+  setMonitorSwitchBusy(false);
+}
+
 function renderAttendedMonitors(msg) {
+  clearMonitorSwitchBusy();
   const list = Array.isArray(msg?.displays) ? msg.displays : [];
   const bar = $('monitor-bar');
   if (!bar) return;
@@ -992,10 +1042,14 @@ function renderAttendedMonitors(msg) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `monitor-pill${d.active ? ' active' : ''}`;
+    btn.setAttribute('aria-pressed', d.active ? 'true' : 'false');
     btn.textContent = String(idx + 1);
-    btn.title = typeof d.name === 'string' && d.name ? d.name : t('web.tools.monitorN', { n: idx + 1 });
+    const label = typeof d.name === 'string' && d.name ? d.name : t('web.tools.monitorN', { n: idx + 1 });
+    const res = Number.isFinite(d.width) && Number.isFinite(d.height) ? ` · ${d.width}×${d.height}` : '';
+    btn.title = `${label}${res} (Alt+${idx + 1})`;
     btn.addEventListener('click', () => {
-      sendControl({ type: 'select-display', id: d.id });
+      if (d.active || monitorSwitchBusy) return;
+      if (sendControl({ type: 'select-display', id: d.id })) setMonitorSwitchBusy(true);
     });
     return btn;
   }));
@@ -1003,6 +1057,7 @@ function renderAttendedMonitors(msg) {
 }
 
 function renderMachineMonitors(count, activeIdx) {
+  clearMonitorSwitchBusy();
   const bar = $('monitor-bar');
   if (!bar) return;
   const key = `${count}:${activeIdx}`;
@@ -1013,14 +1068,210 @@ function renderMachineMonitors(count, activeIdx) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `monitor-pill${idx === activeIdx ? ' active' : ''}`;
+    btn.setAttribute('aria-pressed', idx === activeIdx ? 'true' : 'false');
     btn.textContent = String(idx + 1);
-    btn.title = t('web.tools.monitorN', { n: idx + 1 });
+    btn.title = `${t('web.tools.monitorN', { n: idx + 1 })} (Alt+${idx + 1})`;
     btn.addEventListener('click', () => {
-      sendControl({ monitor: idx });
+      if (idx === activeIdx || monitorSwitchBusy) return;
+      if (sendControl({ monitor: idx })) setMonitorSwitchBusy(true);
     });
     return btn;
   }));
   show(bar);
+}
+
+// ---- Интерактивная указка и рисование поверх экрана (ADR 0044) ----
+const annotateStore = createAnnotateStore();
+let annotateMode = 'off'; // 'off' | 'laser' | 'draw'
+let annotateColor = ANNOTATE_DEFAULT_COLOR;
+let annotateRafId = 0;
+let annotateDrawingId = null;
+let annotateLastPt = null;
+let annotateStrokeSeq = 0;
+let annotateLastSentAt = 0;
+
+function videoContentRect(video) {
+  const r = video.getBoundingClientRect();
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh || !r.width || !r.height) {
+    return { left: r.left, top: r.top, ox: 0, oy: 0, dw: r.width || 1, dh: r.height || 1 };
+  }
+  const scale = video.classList.contains('fit-cover')
+    ? Math.max(r.width / vw, r.height / vh)
+    : Math.min(r.width / vw, r.height / vh);
+  const dw = vw * scale;
+  const dh = vh * scale;
+  const ox = (r.width - dw) / 2;
+  const oy = (r.height - dh) / 2;
+  return { left: r.left, top: r.top, ox, oy, dw, dh };
+}
+
+function normVideoPoint(e) {
+  const video = $('remote-video');
+  if (!video) return { x: 0, y: 0 };
+  const m = videoContentRect(video);
+  return {
+    x: Math.min(1, Math.max(0, (e.clientX - m.left - m.ox) / m.dw)),
+    y: Math.min(1, Math.max(0, (e.clientY - m.top - m.oy) / m.dh)),
+  };
+}
+
+function renderAnnotateFrame() {
+  annotateRafId = 0;
+  const canvas = $('annotate-canvas');
+  const video = $('remote-video');
+  if (!canvas || !video) return;
+  const box = $('video-box');
+  const rect = (box || video).getBoundingClientRect();
+  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  const cw = Math.max(1, Math.round(rect.width));
+  const ch = Math.max(1, Math.round(rect.height));
+  if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+    canvas.width = Math.round(cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+
+  const m = videoContentRect(video);
+  const offX = (m.left - rect.left) + m.ox;
+  const offY = (m.top - rect.top) + m.oy;
+  const { strokes, lasers } = annotateStore.snapshot(Date.now());
+
+  for (const s of strokes) {
+    if (!s.points.length) continue;
+    ctx.save();
+    ctx.globalAlpha = s.alpha;
+    ctx.strokeStyle = s.hex;
+    ctx.fillStyle = s.hex;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 4;
+    ctx.shadowColor = s.hex;
+    ctx.shadowBlur = 12;
+    if (s.points.length === 1) {
+      ctx.beginPath();
+      ctx.arc(offX + s.points[0].x * m.dw, offY + s.points[0].y * m.dh, 4, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(offX + s.points[0].x * m.dw, offY + s.points[0].y * m.dh);
+      for (let i = 1; i < s.points.length; i += 1) {
+        ctx.lineTo(offX + s.points[i].x * m.dw, offY + s.points[i].y * m.dh);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  for (const l of lasers) {
+    const px = offX + l.x * m.dw;
+    const py = offY + l.y * m.dh;
+    ctx.save();
+    ctx.globalAlpha = l.alpha;
+    ctx.beginPath();
+    ctx.arc(px, py, 14, 0, Math.PI * 2);
+    ctx.strokeStyle = l.hex;
+    ctx.lineWidth = 2.2;
+    ctx.shadowColor = l.hex;
+    ctx.shadowBlur = 16;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.fillStyle = l.hex;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (strokes.length || lasers.length) {
+    annotateRafId = window.requestAnimationFrame(renderAnnotateFrame);
+  } else if (annotateMode === 'off') {
+    hide(canvas);
+  }
+}
+
+function scheduleAnnotateRender() {
+  const canvas = $('annotate-canvas');
+  if (canvas) show(canvas);
+  if (!annotateRafId) annotateRafId = window.requestAnimationFrame(renderAnnotateFrame);
+}
+
+function emitAnnotate(payload, { force = false } = {}) {
+  const parsed = parseAnnotateMessage(payload);
+  if (!parsed) return;
+  const now = Date.now();
+  if (!force && now - annotateLastSentAt < 35) return;
+  annotateLastSentAt = now;
+  annotateStore.apply(parsed, { sender: 'self', now });
+  scheduleAnnotateRender();
+  sendInputObject(parsed);
+}
+
+function setAnnotateMode(mode) {
+  annotateMode = ['off', 'laser', 'draw'].includes(mode) ? mode : 'off';
+  annotateDrawingId = null;
+  annotateLastPt = null;
+  const active = annotateMode !== 'off';
+  const btn = $('btn-annotate');
+  if (btn) {
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  $('btn-annotate-off')?.classList.toggle('active', annotateMode === 'off');
+  $('btn-annotate-laser')?.classList.toggle('active', annotateMode === 'laser');
+  $('btn-annotate-draw')?.classList.toggle('active', annotateMode === 'draw');
+  const canvas = $('annotate-canvas');
+  if (canvas) {
+    canvas.classList.toggle('active', active);
+    if (active) show(canvas);
+    else if (!annotateStore.prune(Date.now())) hide(canvas);
+  }
+  if (active) showActionToast(t(annotateMode === 'laser' ? 'web.tools.annotateLaserOn' : 'web.tools.annotateDrawOn'));
+}
+
+function setAnnotateColor(color) {
+  annotateColor = ['emerald', 'amber', 'coral', 'sky'].includes(color) ? color : ANNOTATE_DEFAULT_COLOR;
+  const box = $('annotate-colors');
+  if (!box) return;
+  for (const sw of box.querySelectorAll('.color-swatch')) {
+    sw.classList.toggle('active', sw.dataset.color === annotateColor);
+  }
+}
+
+function clearAnnotations() {
+  annotateStore.clear();
+  annotateDrawingId = null;
+  sendInputObject({ type: 'annotate', action: 'clear' });
+  scheduleAnnotateRender();
+}
+
+function resetAnnotateState() {
+  annotateMode = 'off';
+  annotateDrawingId = null;
+  annotateLastPt = null;
+  annotateStore.clear();
+  if (annotateRafId) {
+    window.cancelAnimationFrame(annotateRafId);
+    annotateRafId = 0;
+  }
+  const canvas = $('annotate-canvas');
+  if (canvas) {
+    canvas.classList.remove('active');
+    hide(canvas);
+    const ctx = canvas.getContext('2d');
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  const btn = $('btn-annotate');
+  if (btn) {
+    btn.classList.remove('active');
+    btn.setAttribute('aria-pressed', 'false');
+  }
+  $('btn-annotate-off')?.classList.add('active');
+  $('btn-annotate-laser')?.classList.remove('active');
+  $('btn-annotate-draw')?.classList.remove('active');
 }
 
 function sendInputObject(obj) {
@@ -1336,8 +1587,8 @@ function resetParticipants() {
 
 function sendControl(obj) {
   const dc = state.dcs?.input;
-  if (!dc || dc.readyState !== 'open') return;
-  try { dc.send(JSON.stringify(obj)); } catch { /* канал закрывается */ }
+  if (!dc || dc.readyState !== 'open') return false;
+  try { dc.send(JSON.stringify(obj)); return true; } catch { return false; }
 }
 $('op-participants-list')?.addEventListener('click', (e) => {
   const id = e.target instanceof Element ? e.target.closest('[data-pass]')?.getAttribute('data-pass') : null;
@@ -1601,8 +1852,34 @@ let pendingClip = null;
 
 function incomingClip(value) {
   pendingClip = value;
+  const preview = value.length > 240 ? `${value.slice(0, 240)}…` : value;
+  text($('op-clip-preview'), preview);
+  show($('op-clip-incoming'));
   show($('btn-op-clip-paste'));
   show($('clip-ready-dot'));
+  show($('btn-hud-clip-grab'));
+}
+
+function sendClipTextToHost(raw) {
+  const dc = state.dcs?.clip;
+  if (!dc || dc.readyState !== 'open') {
+    text($('op-clip-status'), t('web.clip.noChannel'));
+    return false;
+  }
+  const wire = clipMessage(raw);
+  if (!wire) {
+    text($('op-clip-status'), t('web.clip.emptyOrTooLong'));
+    return false;
+  }
+  try {
+    dc.send(wire);
+    text($('op-clip-status'), t('web.clip.sent'));
+    showActionToast(t('web.clip.sent'));
+    return true;
+  } catch {
+    text($('op-clip-status'), t('web.clip.noChannel'));
+    return false;
+  }
 }
 
 function saveReceivedBlob(blob, name) {
@@ -1636,7 +1913,11 @@ function fileMessage(ch, data) {
       saveReceivedBlob(blob, name);
     } else if (ctl.kind === 'accept' || ctl.kind === 'reject') {
       // ответ на наш файл: «Принять» запускает передачу, «Отклонить» снимает ожидание
-      if (fileTx.onControl(ctl) === 'rejected') text($('file-op-status'), t('files.clientRejected'));
+      if (fileTx.onControl(ctl) === 'rejected') {
+        text($('file-op-status'), t('files.clientRejected'));
+        fileTx.onRejectOnce?.(ctl.id);
+        fileTx.onRejectOnce = null;
+      }
     }
     return;
   }
@@ -1649,8 +1930,75 @@ function fileMessage(ch, data) {
   }
 }
 
-async function sendFile(file) {
-  if (!file) return;
+const MAX_DROP_FILES = 10;
+const fileSendQueue = [];
+let fileQueueRunning = false;
+let fileQueueEpoch = 0;
+let activeFileTransferCancel = null;
+let dropDragDepth = 0;
+
+function resetFileQueue() {
+  fileQueueEpoch += 1;
+  fileSendQueue.length = 0;
+  fileQueueRunning = false;
+  const cancel = activeFileTransferCancel;
+  activeFileTransferCancel = null;
+  cancel?.();
+}
+
+function hasFilesTransfer(e) {
+  const types = e?.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).includes('Files');
+}
+
+function enqueueFilesToSend(fileList) {
+  const all = Array.from(fileList ?? []).filter((f) => f && typeof f.size === 'number');
+  if (!all.length) return;
+  const valid = [];
+  let skippedBig = 0;
+  for (const f of all) {
+    if (f.size < 1 || f.size > FILE_MAX) {
+      skippedBig += 1;
+      continue;
+    }
+    valid.push(f);
+  }
+  if (skippedBig > 0) showActionToast(t('web.files.tooBig'));
+  if (!valid.length) return;
+  const room = Math.max(0, MAX_DROP_FILES - fileSendQueue.length);
+  const picked = valid.slice(0, room);
+  if (valid.length > picked.length) showActionToast(t('web.files.queueLimit', { max: MAX_DROP_FILES }));
+  fileSendQueue.push(...picked);
+  if (!fileQueueRunning) void drainFileQueue();
+}
+
+async function drainFileQueue() {
+  if (fileQueueRunning) return;
+  const myEpoch = fileQueueEpoch;
+  fileQueueRunning = true;
+  let idx = 0;
+  const totalStart = fileSendQueue.length;
+  try {
+    while (myEpoch === fileQueueEpoch && fileSendQueue.length > 0) {
+      const next = fileSendQueue.shift();
+      idx += 1;
+      const total = Math.max(totalStart, idx + fileSendQueue.length);
+      const prefix = total > 1 ? `[${idx}/${total}] ` : '';
+      await sendFile(next, prefix, myEpoch);
+    }
+  } finally {
+    if (myEpoch === fileQueueEpoch) fileQueueRunning = false;
+  }
+}
+
+async function sendFile(file, prefix = '', myEpoch = fileQueueEpoch) {
+  if (!file || myEpoch !== fileQueueEpoch) return;
+  if (file.size < 1 || file.size > FILE_MAX) {
+    text($('file-op-status'), t('web.files.tooBig'));
+    showActionToast(t('web.files.tooBig'));
+    return;
+  }
   const dc = state.dcs?.file;
   if (!dc || dc.readyState !== 'open') {
     if (state.connect?.guest) {
@@ -1660,6 +2008,7 @@ async function sendFile(file) {
     // фолбэк: резервный релей сервера (TTL 3 суток), ссылка уходит хосту file-link'ом
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
+      if (myEpoch !== fileQueueEpoch) return;
       const res = await fetch('/api/v1/relay', {
         method: 'POST',
         headers: {
@@ -1672,25 +2021,80 @@ async function sendFile(file) {
         body: buf,
       });
       const body = await res.json().catch(() => null);
+      if (myEpoch !== fileQueueEpoch) return;
       if (res.status !== 201 || !body?.url) throw new Error('relay');
       ws?.send(JSON.stringify({ type: 'file-link', name: body.name, size: body.size, url: body.url }));
-      text($('file-op-status'), t('files.relayLink', { name: body.name }));
+      const msg = `${prefix}${t('files.relayLink', { name: body.name })}`;
+      text($('file-op-status'), msg);
+      showActionToast(msg);
     } catch {
-      text($('file-op-status'), t('files.noChannel'));
+      if (myEpoch === fileQueueEpoch) text($('file-op-status'), t('files.noChannel'));
     }
     return;
   }
   const id = makeFileId();
-  try { dc.send(fileMeta(id, file.name, file.size)); } catch { return; }
-  fileTx.wait(id, () => {
-    text($('file-op-status'), t('files.sending', { name: file.name }));
-    createFileSender({
-      file, dc, id,
-      onProgress: (sent) => text($('file-op-status'), t('files.sendingProgress', { name: file.name, pct: Math.round((sent / file.size) * 100) })),
-      onSent: () => text($('file-op-status'), t('files.sent', { name: file.name })), // получатель уже нажал «Принять»
-    }).start();
+  try {
+    dc.send(fileMeta(id, file.name, file.size));
+  } catch {
+    text($('file-op-status'), t('files.noChannel'));
+    return;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    let sender = null;
+    const onDcClosed = () => {
+      if (myEpoch === fileQueueEpoch) text($('file-op-status'), t('files.noChannel'));
+      done();
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      sender?.abort?.();
+      dc.removeEventListener?.('close', onDcClosed);
+      dc.removeEventListener?.('error', onDcClosed);
+      if (fileTx.onRejectOnce === onReject) fileTx.onRejectOnce = null;
+      if (activeFileTransferCancel === done) activeFileTransferCancel = null;
+      resolve();
+    };
+    const timeout = setTimeout(done, 180_000);
+    const onReject = (rejId) => { if (rejId === id) done(); };
+    fileTx.onRejectOnce = onReject;
+    activeFileTransferCancel = done;
+    dc.addEventListener?.('close', onDcClosed);
+    dc.addEventListener?.('error', onDcClosed);
+    fileTx.wait(id, () => {
+      if (settled || myEpoch !== fileQueueEpoch || dc !== state.dcs?.file || dc.readyState !== 'open') {
+        done();
+        return;
+      }
+      text($('file-op-status'), `${prefix}${t('files.sending', { name: file.name })}`);
+      sender = createFileSender({
+        file, dc, id,
+        onProgress: (sent) => {
+          if (myEpoch === fileQueueEpoch) {
+            text($('file-op-status'), `${prefix}${t('files.sendingProgress', { name: file.name, pct: Math.round((sent / file.size) * 100) })}`);
+          }
+        },
+        onSent: () => {
+          if (myEpoch === fileQueueEpoch) {
+            const msg = `${prefix}${t('files.sent', { name: file.name })}`;
+            text($('file-op-status'), msg);
+            showActionToast(msg);
+          }
+          done();
+        },
+        onError: () => {
+          if (myEpoch === fileQueueEpoch) text($('file-op-status'), t('files.noChannel'));
+          done();
+        },
+      });
+      sender.start();
+    });
+    const waitMsg = `${prefix}${t('files.waitingAccept', { name: file.name })}`;
+    text($('file-op-status'), waitMsg);
+    showActionToast(waitMsg);
   });
-  text($('file-op-status'), t('files.waitingAccept', { name: file.name }));
 }
 
 // ---- терминал машины (R09): DC-канал `term`, только внутри сеанса с машиной ----
@@ -2566,14 +2970,44 @@ function wire() {
       pendingClip = null;
       hide($('btn-op-clip-paste'));
       hide($('clip-ready-dot'));
+      hide($('op-clip-incoming'));
+      hide($('btn-hud-clip-grab'));
+      text($('op-clip-preview'), '');
+      showActionToast(t('web.clip.copied'));
     } catch { /* нет разрешения — текст остаётся доступен кнопке */ }
+  });
+
+  $('btn-hud-clip-grab')?.addEventListener('click', () => {
+    $('btn-op-clip-paste')?.click();
+  });
+
+  $('btn-op-clip-send')?.addEventListener('click', async () => {
+    text($('op-clip-status'), '');
+    if (!navigator.clipboard?.readText) {
+      text($('op-clip-status'), t('web.clip.readBlocked'));
+      $('op-clip-send-input')?.focus();
+      return;
+    }
+    try {
+      const clipText = await navigator.clipboard.readText();
+      sendClipTextToHost(clipText);
+    } catch {
+      text($('op-clip-status'), t('web.clip.readBlocked'));
+      $('op-clip-send-input')?.focus();
+    }
+  });
+
+  $('btn-op-clip-send-text')?.addEventListener('click', () => {
+    const inp = $('op-clip-send-input');
+    if (!inp) return;
+    if (sendClipTextToHost(inp.value)) inp.value = '';
   });
 
   $('btn-op-file')?.addEventListener('click', () => $('op-file-input').click());
   $('op-file-input')?.addEventListener('change', () => {
-    const file = $('op-file-input').files?.[0];
+    const files = Array.from($('op-file-input').files ?? []);
     $('op-file-input').value = '';
-    sendFile(file);
+    enqueueFilesToSend(files);
   });
 
   $('btn-term-send')?.addEventListener('click', () => sendTermLine());
@@ -2690,14 +3124,32 @@ function wire() {
   $('btn-history-back')?.addEventListener('click', () => showConnectForm());
   $('btn-audit-back')?.addEventListener('click', () => showConnectForm());
 
-  // Drag&drop файла на экран сеанса, как в desktop.
+  // Drag&drop файлов на экран сеанса: оверлей без мерцания (dragDepth) + очередь до 10 файлов (ADR 0044).
   const zone = $('op-remote');
-  zone?.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('drop-hover'); });
-  zone?.addEventListener('dragleave', () => zone.classList.remove('drop-hover'));
-  zone?.addEventListener('drop', (e) => {
+  const dropOverlay = $('file-drop-overlay');
+  zone?.addEventListener('dragenter', (e) => {
+    if (!hasFilesTransfer(e)) return;
     e.preventDefault();
-    zone.classList.remove('drop-hover');
-    sendFile(e.dataTransfer?.files?.[0]);
+    dropDragDepth += 1;
+    show(dropOverlay);
+  });
+  zone?.addEventListener('dragover', (e) => {
+    if (!hasFilesTransfer(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    show(dropOverlay);
+  });
+  zone?.addEventListener('dragleave', (e) => {
+    if (!hasFilesTransfer(e)) return;
+    dropDragDepth = Math.max(0, dropDragDepth - 1);
+    if (dropDragDepth === 0) hide(dropOverlay);
+  });
+  zone?.addEventListener('drop', (e) => {
+    if (!hasFilesTransfer(e)) return;
+    e.preventDefault();
+    dropDragDepth = 0;
+    hide(dropOverlay);
+    enqueueFilesToSend(e.dataTransfer?.files);
   });
 
   $('btn-fullscreen')?.addEventListener('click', () => {
@@ -2725,6 +3177,85 @@ function wire() {
   $('btn-stats-popover')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-stats-popover', 'stats-popover'); });
   $('btn-menu-display')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-menu-display', 'menu-display'); });
   $('btn-menu-actions')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-menu-actions', 'menu-actions'); });
+  $('btn-annotate')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-annotate', 'menu-annotate'); });
+  $('btn-annotate-off')?.addEventListener('click', () => { setAnnotateMode('off'); closeAllPopovers(); });
+  $('btn-annotate-laser')?.addEventListener('click', () => { setAnnotateMode('laser'); closeAllPopovers(); });
+  $('btn-annotate-draw')?.addEventListener('click', () => { setAnnotateMode('draw'); closeAllPopovers(); });
+  $('btn-annotate-clear')?.addEventListener('click', () => { clearAnnotations(); closeAllPopovers(); });
+  $('annotate-colors')?.addEventListener('click', (e) => {
+    const sw = e.target instanceof Element ? e.target.closest('.color-swatch[data-color]') : null;
+    if (sw) setAnnotateColor(sw.dataset.color);
+  });
+
+  // Слой указки и маркера поверх удалённого экрана (ADR 0044)
+  const annCanvas = $('annotate-canvas');
+  annCanvas?.addEventListener('pointerdown', (e) => {
+    if (annotateMode === 'off') return;
+    e.preventDefault();
+    const { x, y } = normVideoPoint(e);
+    try { annCanvas.setPointerCapture?.(e.pointerId); } catch { /* ok */ }
+    if (annotateMode === 'laser') {
+      emitAnnotate({ type: 'annotate', action: 'laser', x, y, color: annotateColor }, { force: true });
+      return;
+    }
+    annotateStrokeSeq += 1;
+    annotateDrawingId = `s${annotateStrokeSeq}`;
+    annotateLastPt = { x, y };
+    emitAnnotate({ type: 'annotate', action: 'draw', strokeId: annotateDrawingId, phase: 'start', x, y, color: annotateColor }, { force: true });
+  });
+  annCanvas?.addEventListener('pointermove', (e) => {
+    if (annotateMode === 'off') return;
+    const { x, y } = normVideoPoint(e);
+    if (annotateMode === 'laser') {
+      emitAnnotate({ type: 'annotate', action: 'laser', x, y, color: annotateColor });
+    } else if (annotateMode === 'draw' && annotateDrawingId) {
+      annotateLastPt = { x, y };
+      emitAnnotate({ type: 'annotate', action: 'draw', strokeId: annotateDrawingId, phase: 'point', x, y, color: annotateColor });
+    }
+  });
+  const finishAnnotateStroke = (e) => {
+    if (!annotateDrawingId) return;
+    const { x, y } = normVideoPoint(e);
+    const id = annotateDrawingId;
+    annotateDrawingId = null;
+    annotateLastPt = null;
+    emitAnnotate({ type: 'annotate', action: 'draw', strokeId: id, phase: 'end', x, y, color: annotateColor }, { force: true });
+  };
+  annCanvas?.addEventListener('pointerup', finishAnnotateStroke);
+  annCanvas?.addEventListener('pointercancel', finishAnnotateStroke);
+
+  // Горячие клавиши окна сеанса: Esc выключает указку, Alt+1..9 переключает мониторы (ADR 0044)
+  // stopImmediatePropagation гарантирует, что перехваченные клавиши не пробьют в wireBrowserInput.
+  document.addEventListener('keydown', (e) => {
+    if ($('op-remote')?.classList.contains('hidden')) return;
+    if (e.key === 'Escape' && annotateMode !== 'off') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (annotateDrawingId) {
+        const id = annotateDrawingId;
+        const pt = annotateLastPt;
+        annotateDrawingId = null;
+        annotateLastPt = null;
+        if (pt) {
+          emitAnnotate({ type: 'annotate', action: 'draw', strokeId: id, phase: 'end', x: pt.x, y: pt.y, color: annotateColor }, { force: true });
+        }
+      }
+      setAnnotateMode('off');
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
+      const tag = e.target?.tagName?.toUpperCase?.() ?? '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const idx = Number(e.code.slice(5)) - 1;
+      const pills = $('monitor-bar')?.querySelectorAll?.('.monitor-pill');
+      if (pills && pills.length > 1 && pills[idx]) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        pills[idx].click();
+      }
+    }
+  });
+
   document.addEventListener('click', (e) => {
     if (!(e.target instanceof Element) || !e.target.closest('.tb-menu-wrap')) closeAllPopovers();
   });

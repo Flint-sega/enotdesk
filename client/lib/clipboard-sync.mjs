@@ -15,3 +15,41 @@ export function clipMessage(text) {
   if (typeof text !== 'string' || text.length === 0 || text.length > CLIP_MAX) return null;
   return JSON.stringify({ type: 'clip', text });
 }
+
+// Защита от эхо-петли при OS-наблюдении за буфером обмена (ADR 0044):
+// текст, записанный нами из входящего clip-канала, не должен уходить обратно
+// на следующем тике опроса — включая нормализацию CRLF ↔ LF на Windows.
+function normalizeEol(s) {
+  return String(s).replace(/\r\n/g, '\n');
+}
+
+export function createClipEchoGuard({ maxChars = CLIP_MAX } = {}) {
+  let lastSeen = '';
+  let lastIncoming = '';
+  return {
+    seed(text) {
+      if (typeof text === 'string' && text.length <= maxChars) {
+        lastSeen = normalizeEol(text);
+      }
+    },
+    markIncoming(text) {
+      if (typeof text === 'string' && text.length > 0 && text.length <= maxChars) {
+        const norm = normalizeEol(text);
+        lastIncoming = norm;
+        lastSeen = norm;
+      }
+    },
+    shouldEmit(text) {
+      if (typeof text !== 'string' || text.length === 0 || text.length > maxChars) return false;
+      const norm = normalizeEol(text);
+      if (norm === lastSeen || norm === lastIncoming) return false;
+      lastSeen = norm;
+      lastIncoming = '';
+      return true;
+    },
+    reset() {
+      lastSeen = '';
+      lastIncoming = '';
+    },
+  };
+}

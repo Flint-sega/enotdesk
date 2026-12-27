@@ -97,35 +97,67 @@ export function createAcceptGate() {
 // Отправитель: читает файл чанками, держит буфер DC в границах (backpressure).
 // onProgress(sentBytes) — для индикатора у отправителя; onSent() — после отправки
 // всех чанков (до подтверждения file-done получателем).
-export function createFileSender({ file, dc, id, chunkSize = FILE_CHUNK, highWater = 1024 * 1024, onProgress = null, onSent = null }) {
+export function createFileSender({ file, dc, id, chunkSize = FILE_CHUNK, highWater = 1024 * 1024, onProgress = null, onSent = null, onError = null }) {
   let offset = 0;
   let reading = false;
   let doneSent = false;
+  let finished = false;
+
+  function cleanup() {
+    dc.removeEventListener?.('bufferedamountlow', onLow);
+  }
+
+  function fail(err) {
+    if (finished) return;
+    finished = true;
+    reading = false;
+    cleanup();
+    onError?.(err);
+  }
 
   function pump() {
-    if (reading || offset >= file.size) return;
-    if (dc.readyState !== 'open') return;
+    if (finished || reading || offset >= file.size) return;
+    if (dc.readyState !== 'open') { fail(new Error('channel-closed')); return; }
     if (dc.bufferedAmount > highWater) return; // ждём bufferedamountlow
     reading = true;
     const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
     slice.arrayBuffer().then((buf) => {
+      if (finished) return;
+      if (dc.readyState !== 'open') { fail(new Error('channel-closed')); return; }
+      try {
+        dc.send(buf);
+      } catch (err) {
+        fail(err);
+        return;
+      }
       offset += buf.byteLength;
-      try { dc.send(buf); } catch { /* канал закрыт — отправка прекращена */ }
       onProgress?.(offset);
       reading = false;
       if (offset >= file.size) {
-        if (!doneSent) { doneSent = true; try { dc.send(fileDone(id)); } catch { /* закрыт */ } }
+        if (!doneSent) {
+          doneSent = true;
+          try {
+            dc.send(fileDone(id));
+          } catch (err) {
+            fail(err);
+            return;
+          }
+        }
+        finished = true;
+        cleanup();
         onSent?.();
         return;
       }
       pump();
-    }).catch(() => { reading = false; });
+    }).catch((err) => { fail(err); });
   }
 
+  const onLow = () => pump();
   dc.bufferedAmountLowThreshold = Math.floor(highWater / 2);
-  dc.addEventListener('bufferedamountlow', () => pump());
+  dc.addEventListener('bufferedamountlow', onLow);
   return {
     get offset() { return offset; },
     start() { pump(); },
+    abort() { finished = true; cleanup(); },
   };
 }

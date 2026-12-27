@@ -915,7 +915,7 @@ impl Wic {
             // inside windowscodecs.dll during Initialize, and shlwapi's
             // SHCreateMemStream came back EMPTY after a successful Commit —
             // the OS stream removes both variables at once.
-            let stream: IStream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }
+            let stream: IStream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
                 .map_err(|e| format!("jpeg: hglobal stream: {e}"))?;
             enc.Initialize(&stream, WICBitmapEncoderNoCache)
                 .map_err(|e| format!("jpeg: enc init: {e}"))?;
@@ -1610,11 +1610,6 @@ pub fn attach_input_desktop() -> Result<(), String> {
         let _ = CloseDesktop(h);
         attached.map_err(|e| format!("SetThreadDesktop: {e}"))
     }
-}
-
-/// Virtual-desktop metrics for diagnostics (same numbers SendInput uses).
-pub fn virtual_desktop_metrics_pub() -> (i32, i32, i32, i32) {
-    virtual_desktop_metrics()
 }
 
 /// Cursor position as THIS process sees it (GetCursorPos on its own desktop).

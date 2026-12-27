@@ -158,6 +158,28 @@ export function wireBrowserInput(video, send, { keys, onUnsupported, throttleMs 
   };
   const onEnter = () => { overVideo = true; };
   const onLeave = () => { overVideo = false; };
+  // Потеря фокуса окна или сворачивание вкладки (Alt+Tab, клик в другое окно):
+  // браузер не шлёт keyup/pointerup — без принудительного сброса зажатые
+  // клавиши (Ctrl/Shift/Alt/буквы) и кнопки мыши залипают на удалённом ПК.
+  const releaseAll = () => {
+    overVideo = false;
+    let released = false;
+    for (const key of sentKeys) {
+      raw({ type: 'key', key, down: false });
+      released = true;
+    }
+    sentKeys.clear();
+    for (const btn of downByPointer.values()) {
+      raw({ type: 'button', button: btn, down: false });
+      released = true;
+    }
+    downByPointer.clear();
+    if (released) onKeyboardRoute?.('local');
+  };
+  const onWindowBlur = () => releaseAll();
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') releaseAll();
+  };
 
   const bindings = [
     ['pointermove', onMove], ['pointerdown', onDown], ['pointerup', onUp],
@@ -165,17 +187,19 @@ export function wireBrowserInput(video, send, { keys, onUnsupported, throttleMs 
     ['contextmenu', onContext], ['wheel', onWheel], ['pointerenter', onEnter], ['pointerleave', onLeave],
   ];
   for (const [type, fn] of bindings) video.addEventListener(type, fn);
-  const docBindings = [['keydown', onKeyDown], ['keyup', onKeyUp]];
+  const docBindings = [['keydown', onKeyDown], ['keyup', onKeyUp], ['visibilitychange', onVisibilityChange]];
   for (const [type, fn] of docBindings) document.addEventListener(type, fn);
+  const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+  if (hasWindow) window.addEventListener('blur', onWindowBlur);
   return {
+    releaseAll,
     detach: () => {
       for (const [type, fn] of bindings) video.removeEventListener(type, fn);
       for (const [type, fn] of docBindings) document.removeEventListener(type, fn);
+      if (hasWindow) window.removeEventListener('blur', onWindowBlur);
       // Пересборка pc (ренеготиация) создаёт новый wire с пустым sentKeys:
-      // отпускаем всё зажатое, иначе клавиша залипала бы на хосте до конца
-      // сеанса (ревью GLM-5.3).
-      for (const key of sentKeys) raw({ type: 'key', key, down: false });
-      sentKeys.clear();
+      // отпускаем всё зажатое, иначе клавиша/кнопка залипала бы на хосте до конца сеанса.
+      releaseAll();
     },
   };
 }

@@ -40,9 +40,10 @@ TURN/TLS на 443 через `ENOT_TURN_TLS_*`; если Caddy уже заним
 
 ## 3. Сборки для клиентов
 
-Страница `/downloads` показывает только реально загруженные файлы. Положите сборки нужной версии с
+Страница `/downloads` показывает только реально загруженные единые установщики (ADR 0043). Положите комплект файлов релиза с
 [GitHub Releases](https://github.com/Flint-sega/enotdesk/releases) в каталог `/var/lib/enotdesk/dist`
-(имена `EnotDesk*.exe`, `EnotDesk*.zip`, `EnotDesk*.dmg`, `EnotDesk*.AppImage`) и сверьте их с `checksums-sha256.txt`
+(`EnotDesk-Setup.exe`, `EnotDesk-win-x64-payload.exe`, `EnotDesk-win-ia32-payload.exe`, `EnotDesk-mac-universal.dmg`,
+`EnotDesk-linux-setup.sh`, `EnotDesk-linux-x64-payload.tar.gz`, `EnotDesk-install-manifest.json`, `latest.yml`) и сверьте их с `SHA256SUMS`
 релиза. Если нужно заставить клиентов обновиться, задайте в `/etc/enotdesk/enotdesk.env`
 `ENOT_MIN_CLIENT_VERSION=x.y.z` и перезапустите сервер — старые клиенты покажут «обновите программу».
 

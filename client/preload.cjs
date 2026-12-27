@@ -15,6 +15,12 @@ contextBridge.exposeInMainWorld('enot', {
   captureStatus: (state, reason) => ipcRenderer.invoke('enot:captureStatus', { state, reason }),
   closeSignal: () => ipcRenderer.invoke('enot:closeSignal'),
   sources: () => ipcRenderer.invoke('enot:sources'),
+  onDisplaysChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = () => callback();
+    ipcRenderer.on('enot:displays-changed', listener);
+    return () => ipcRenderer.removeListener('enot:displays-changed', listener);
+  },
   selectSource: (id) => ipcRenderer.invoke('enot:selectSource', id),
   selectPrimaryScreen: (opts) => ipcRenderer.invoke('enot:selectPrimaryScreen', opts),
   openSystemSettings: (kind) => ipcRenderer.invoke('enot:openSystemSettings', String(kind ?? '')),
@@ -81,7 +87,20 @@ contextBridge.exposeInMainWorld('enot', {
     ipcRenderer.on('enot:input-active', listener);
     return () => ipcRenderer.removeListener('enot:input-active', listener);
   },
-  copy: (text) => ipcRenderer.invoke('enot:copy', text),
+  copy: (text, opts) => ipcRenderer.invoke('enot:copy', text, opts),
+  clipWatch: (enabled) => ipcRenderer.invoke('enot:clipWatch', Boolean(enabled)),
+  onClipChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, text) => callback(text);
+    ipcRenderer.on('enot:clip-changed', listener);
+    return () => ipcRenderer.removeListener('enot:clip-changed', listener);
+  },
+  // Интерактивная указка и рисование на экране хоста (ADR 0044)
+  annotate: (payload, meta) => ipcRenderer.invoke('enot:annotate', payload, meta),
+  annotateClear: () => ipcRenderer.invoke('enot:annotateClear'),
+  // Самодиагностика подключения и безопасный экспорт отчёта (ADR 0044)
+  runDiagnostics: () => ipcRenderer.invoke('enot:runDiagnostics'),
+  exportDiagnostics: (reportText) => ipcRenderer.invoke('enot:exportDiagnostics', String(reportText ?? '')),
   // Установка машины (службы агента) из клиента (ADR 0029): main скачивает
   // setup и запускает install-скрипт с UAC; ответ {ok, reason?, log?}
   installAgentService: (code) => ipcRenderer.invoke('enot:installAgentService', { code }),

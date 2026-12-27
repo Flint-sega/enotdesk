@@ -11,6 +11,7 @@ import { participantsMessage, parseControlMessage } from '../lib/input-arbiter.m
 // который в sandbox-рендерере блокируется CSP и роняет весь модульный граф.
 import { rejectTermChannel } from '../lib/term-protocol.mjs';
 import { parseClipMessage, clipMessage } from '../lib/clipboard-sync.mjs';
+import { parseAnnotateMessage, createAnnotateRateLimiter } from '../lib/annotate.mjs';
 import {
   parseFileControl, createFileReceiver, createFileSender,
   fileMeta, fileAccept, fileReject, makeFileId,
@@ -27,6 +28,8 @@ export function registerMediaControls(hooks) {
   mediaControls = { ...mediaControls, ...hooks };
 }
 
+const rendererAnnotateLimiter = createAnnotateRateLimiter();
+
 function handleHostInputAction(ch, raw, opKey) {
   if (typeof raw !== 'string') return false;
   let ev = null;
@@ -35,6 +38,23 @@ function handleHostInputAction(ch, raw, opKey) {
   const reply = (obj) => {
     try { if (ch.readyState === 'open') ch.send(JSON.stringify(obj)); } catch { /* канал закрывается */ }
   };
+  if (ev.type === 'annotate') {
+    if (typeof enot.annotate !== 'function') {
+      reply({ type: 'action-result', action: 'annotate', ok: false, reason: 'annotate-unsupported' });
+      return true;
+    }
+    const parsed = parseAnnotateMessage(ev);
+    if (!parsed) return true;
+    if (!rendererAnnotateLimiter.allow(opKey, parsed)) return true;
+    enot.annotate(parsed, { sender: opKey, author: operatorName(opKey) })
+      .then((r) => {
+        if (r && !r.ok && r.reason) {
+          reply({ type: 'action-result', action: 'annotate', ok: false, reason: r.reason });
+        }
+      })
+      .catch(() => {});
+    return true;
+  }
   if (ev.type === 'select-display' && typeof ev.id === 'string') {
     mediaControls.switchToDisplayId(ev.id, opKey)
       .then((r) => reply({ type: 'action-result', action: 'select-display', ok: !!r?.ok, ...(r?.ok ? { id: ev.id } : { reason: r?.reason || 'switch-failed' }) }))
@@ -177,9 +197,12 @@ export function wireHostChannel(ch, opKey = 'primary') {
       }
     };
   } else if (ch.label === 'clip') {
+    ch.onopen = () => {
+      if (state.role === 'client' && state.clip.client) enot.clipWatch?.(true).catch(() => {});
+    };
     ch.onmessage = (m) => {
       const msg = parseClipMessage(m.data);
-      if (msg && state.clip.client) enot.copy(msg.text).catch(() => { /* буфер недоступен */ });
+      if (msg && state.clip.client) enot.copy(msg.text, { fromRemote: true }).catch(() => { /* буфер недоступен */ });
     };
   } else if (ch.label === 'file') {
     ch.binaryType = 'arraybuffer';
@@ -219,18 +242,27 @@ export function listenChatWidgetOut() {
   enot.onChatWidgetOut?.((text) => sendWidgetChat(String(text ?? '').slice(0, 2000)));
 }
 
-// Исходящий буфер: событие copy на вкладке клиента уходит всем присоединённым
-// операторам, только если синхронизация включена.
-document.addEventListener('copy', () => {
+function pushHostClipboard(rawText) {
   if (state.role !== 'client' || !state.clip.client) return;
-  const selected = String(document.getSelection?.() ?? '');
-  const wire = clipMessage(selected);
+  const wire = clipMessage(rawText);
   if (!wire) return;
   for (const dc of hostOperatorChannels('clip')) {
     try { dc.send(wire); } catch { /* канал закрывается */ }
   }
+}
+
+// Исходящий буфер: событие copy на вкладке клиента и системный OS-наблюдатель
+// (ADR 0044) уходят всем присоединённым операторам, только если синхронизация включена.
+document.addEventListener('copy', () => {
+  pushHostClipboard(String(document.getSelection?.() ?? ''));
 });
-$('clip-client-toggle').addEventListener('change', (e) => { state.clip.client = e.target.checked; });
+enot.onClipChanged?.((txt) => {
+  pushHostClipboard(String(txt ?? ''));
+});
+$('clip-client-toggle').addEventListener('change', (e) => {
+  state.clip.client = e.target.checked;
+  enot.clipWatch?.(state.clip.client && state.operators.size > 0).catch(() => {});
+});
 
 // Приём файлов per-оператор (key = claimId): файловые каналы независимы.
 const fileRxs = new Map(); // opKey → {rx, dc, prog}
@@ -240,9 +272,11 @@ const fileRxs = new Map(); // opKey → {rx, dc, prog}
 export function resetFileReceivers(opKey) {
   const box = $('client-file-prompt');
   if (opKey === undefined) {
+    rendererAnnotateLimiter.reset();
     fileRxs.clear();
     if (box) box.textContent = '';
   } else {
+    rendererAnnotateLimiter.drop(opKey);
     fileRxs.delete(opKey);
     if (box && Array.isArray(box.children) || box?.children?.length) {
       const slot = [...box.children].find((el) => el.dataset?.opKey === String(opKey));

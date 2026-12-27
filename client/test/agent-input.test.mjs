@@ -113,3 +113,18 @@ test('button/scroll/key без границ проходят: кнопка жм�
   ch.emit(JSON.stringify({ type: 'key', key: 'a', down: true }));
   assert.equal(calls.length, 2);
 });
+
+test('annotate в unattended-агенте честно отвечает annotate-unsupported и не уходит в dispatch', () => {
+  const calls = [];
+  const replies = [];
+  const sink = createAgentInputSink({ nativeInput: spyInput(calls), getBounds: () => ({ width: 1000, height: 1000 }) });
+  const ch = {
+    readyState: 'open',
+    send(data) { replies.push(JSON.parse(data)); },
+    emit(data) { this.onmessage?.({ data }); },
+  };
+  sink.handleChannel(ch);
+  ch.emit(JSON.stringify({ type: 'annotate', action: 'laser', x: 0.5, y: 0.5, color: 'emerald' }));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(replies, [{ type: 'action-result', action: 'annotate', ok: false, reason: 'annotate-unsupported' }]);
+});

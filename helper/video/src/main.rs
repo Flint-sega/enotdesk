@@ -650,7 +650,7 @@ fn reader_thread(
             shared.authenticated.store(true, Ordering::SeqCst);
             EVER_AUTHENTICATED.store(true, Ordering::SeqCst);
         } else {
-            handle_command(&shared, &privacy_sleep, &String::from_utf8_lossy(&payload), &input_tx);
+            handle_command(&shared, &String::from_utf8_lossy(&payload), &input_tx);
         }
     }
     shared.broken.store(true, Ordering::SeqCst);
@@ -684,7 +684,6 @@ fn valid_pipe_name(name: &str) -> bool {
 
 fn handle_command(
     shared: &Shared,
-    privacy_sleep: &AtomicBool,
     text: &str,
     input_tx: &std::sync::mpsc::Sender<InputJob>,
 ) {

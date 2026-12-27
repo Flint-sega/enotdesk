@@ -27,8 +27,12 @@ COPY assets ./assets
 # Оболочка запуска: вычисляет ENOT_PUBLIC_URL и TURN-креденшелы из DOMAIN/TURN_SECRET
 COPY docker/enotdesk/entrypoint.sh /entrypoint.sh
 
-# Данные (БД + каталог сборок) живут в volume'ах, смонтированных на /data
+# Данные (БД + каталог сборок) живут в volume'ах, смонтированных на /data.
+# chmod -R a+rX гарантирует читаемость для пользователя node даже если образ
+# собирали на хосте со строгим umask 077.
 RUN mkdir -p /data/dist \
+    && chmod -R a+rX /app \
+    && chmod a+rx /entrypoint.sh \
     && chown -R node:node /data /app
 USER node
 

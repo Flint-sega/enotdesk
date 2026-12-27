@@ -177,6 +177,7 @@ const OPERATOR_ASSETS = {
       'media-toggle.mjs': 'text/javascript', 'rtc-stats.mjs': 'text/javascript',
       'csv.mjs': 'text/javascript', // экспорт CSV истории/журнала (web/records.js)
       'connect-input.mjs': 'text/javascript', 'operator-window.mjs': 'text/javascript',
+      'annotate.mjs': 'text/javascript',
     },
   },
   'client/renderer': {

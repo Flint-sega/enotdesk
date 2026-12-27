@@ -496,3 +496,22 @@ test('отдельное окно управления ПК и панель ин
   assert.match(operatorJs, /document\.body\.classList\.toggle\('session-window', sessionActive\)/, 'полноразмерный режим окна управления');
   assert.match(operatorJs, /window\.confirm\(t\(confirmKey\)\)/, 'команды питания машины требуют подтверждения');
 });
+
+test('ADR 0044: указка/рисование, multi-file drop overlay, буфер с превью и Alt+1..9 мониторы', () => {
+  for (const id of [
+    'btn-annotate', 'menu-annotate', 'btn-annotate-off', 'btn-annotate-laser', 'btn-annotate-draw',
+    'annotate-colors', 'btn-annotate-clear', 'annotate-canvas',
+    'file-drop-overlay', 'btn-hud-clip-grab',
+    'op-clip-incoming', 'op-clip-preview', 'btn-op-clip-send', 'op-clip-send-input', 'btn-op-clip-send-text', 'op-clip-status',
+  ]) {
+    assert.ok(new RegExp(`id="${id}"`).test(html), `ADR 0044: нет id «${id}» в operator.html`);
+  }
+  assert.match(html, /id="op-file-input"[^>]*multiple/, 'op-file-input поддерживает множественный выбор');
+  assert.match(operatorJs, /createAnnotateStore/, 'operator.mjs использует чистый client/lib/annotate.mjs');
+  assert.match(operatorJs, /enqueueFilesToSend/, 'operator.mjs поддерживает очередь multi-file drop');
+  assert.match(operatorJs, /dragenter/, 'dragDepth без мерцания на дочерних элементах');
+  assert.match(operatorJs, /Digit\[1-9\]/, 'горячие клавиши Alt+1..9 для переключения мониторов');
+  // Инвариант OPERATOR_ASSETS в server/app.mjs
+  const appSrc = readFileSync(path.join(import.meta.dirname, '..', '..', 'server', 'app.mjs'), 'utf8');
+  assert.match(appSrc, /'annotate\.mjs':\s*'text\/javascript'/, 'annotate.mjs добавлен в OPERATOR_ASSETS');
+});

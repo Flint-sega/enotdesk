@@ -8,15 +8,14 @@ Unit с тем же хардненингом, что у серверного (`s
 
 ## Установка
 
-1. Распакуйте AppImage в каталог службы:
+1. Установите EnotDesk в системный каталог через единый установщик (ADR 0043):
 
 ```bash
-chmod +x EnotDesk-<версия>-linux-x86_64.AppImage
-./EnotDesk-<версия>-linux-x86_64.AppImage --appimage-extract
-sudo mv squashfs-root /opt/enotdesk-agent/EnotDesk
-sudo chown -R root:root /opt/enotdesk-agent/EnotDesk && sudo chmod -R a+rX /opt/enotdesk-agent/EnotDesk
-sudo chmod 4755 /opt/enotdesk-agent/EnotDesk/chrome-sandbox
+chmod +x EnotDesk-linux-setup.sh
+sudo ./EnotDesk-linux-setup.sh --system --dir /opt/enotdesk-agent/EnotDesk
 ```
+
+(Или, если уже скачан `EnotDesk-linux-x64-payload.tar.gz` рядом со скриптом, добавьте `--local .` — установщик проверит SHA-256 по `EnotDesk-install-manifest.json` и выставит права на `chrome-sandbox`.)
 
 2. Получите одноразовый код машины (программа оператора → «Машины» → «Добавить машину») и сохраните
    его в файл, например `/root/code.txt` (первая строка).

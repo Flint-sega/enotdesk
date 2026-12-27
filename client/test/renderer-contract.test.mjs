@@ -21,12 +21,12 @@ function listJs(dirPath) {
 }
 
 const html = readFileSync(path.join(dir, 'index.html'), 'utf8');
-// chat-widget.html — отдельный документ со своими id (окно-виджет, main создаёт
-// отдельный BrowserWindow): проверяется собственным контрактом ниже.
-const WIDGET_JS = 'chat-widget.js';
+// chat-widget.html и annotate-overlay.html — отдельные документы со своими id
+// (отдельные BrowserWindow в main): проверяются собственными контрактами ниже.
+const STANDALONE_JS = new Set(['chat-widget.js', 'annotate-overlay.js']);
 const jsFiles = listJs(dir);
 const allJs = jsFiles
-  .filter((f) => path.basename(f) !== WIDGET_JS)
+  .filter((f) => !STANDALONE_JS.has(path.basename(f)))
   .map((f) => readFileSync(f, 'utf8')).join('\n');
 const mainJs = readFileSync(path.join(import.meta.dirname, '..', 'main.mjs'), 'utf8');
 
@@ -55,6 +55,17 @@ test('чат-виджет: все id из chat-widget.js есть в chat-widget
   const referenced = [...widgetJs.matchAll(/getElementById\('([^']+)'\)/g)].map((m) => m[1]);
   for (const id of new Set(referenced)) {
     assert.ok(ids.has(id), `id «${id}» отсутствует в chat-widget.html`);
+  }
+});
+
+test('оверлей указки: все id из annotate-overlay.js есть в annotate-overlay.html', () => {
+  const ovlHtml = readFileSync(path.join(dir, 'annotate-overlay.html'), 'utf8');
+  const ovlJs = readFileSync(path.join(dir, 'annotate-overlay.js'), 'utf8');
+  const ids = new Set([...ovlHtml.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
+  const referenced = [...ovlJs.matchAll(/getElementById\('([^']+)'\)/g)].map((m) => m[1]);
+  assert.ok(referenced.length > 0);
+  for (const id of new Set(referenced)) {
+    assert.ok(ids.has(id), `id «${id}» отсутствует в annotate-overlay.html`);
   }
 });
 
@@ -561,4 +572,24 @@ test('main: все вызовы api.<метод>() есть у createApi', async
   const called = new Set([...mainJs.matchAll(/\b(?:api|old)\.([a-zA-Z]+)\(/g)].map((m) => m[1]));
   assert.ok(called.has('request') && called.has('clearSessionTokens'), 'main зовёт api.request/clearSessionTokens');
   for (const m of called) assert.equal(typeof api[m], 'function', `api.${m} вызывается в main, но его нет в createApi`);
+});
+
+test('ADR 0044: диагностика в настройках, оверлей указки (sandbox/CSP), харденинг chatWidgetWin и P3-фиксы', () => {
+  for (const id of ['diag-box', 'btn-diag-run', 'diag-list', 'diag-actions', 'btn-diag-copy', 'btn-diag-export', 'diag-status']) {
+    assert.ok(html.includes(`id="${id}"`), `index.html: нет элемента диагностики «${id}»`);
+  }
+  const ovlHtml = readFileSync(path.join(dir, 'annotate-overlay.html'), 'utf8');
+  assert.match(ovlHtml, /default-src 'none'; script-src 'self'; style-src 'self'/, 'CSP оверлея строгий и без unsafe-inline');
+  assert.match(mainJs, /setIgnoreMouseEvents\(true/, 'оверлей кликабельно-прозрачный (click-through)');
+  assert.match(mainJs, /if \(!gate\.isOpen\(\) \|\| signalRole !== 'host'\) return \{ ok: false, reason: 'session-not-open' \}/, 'аннотации закрыты воротами сеанса');
+  assert.match(mainJs, /if \(hostStreamPaused\) return \{ ok: false, reason: 'screen-paused' \}/, 'аннотации не рисуют поверх скрытого экрана');
+  assert.match(mainJs, /chatWidgetWin\.webContents\.on\('will-navigate'/, 'chatWidgetWin запрещает навигацию');
+  assert.match(mainJs, /chatWidgetWin\.webContents\.on\('render-process-gone'/, 'chatWidgetWin убирается при краше рендерера');
+  assert.match(mainJs, /const tmp = `\$\{tokenPath\}\.tmp\.\$\{process\.pid\}`;/, 'agent-token.json пишется атомарно');
+
+  const root = path.join(dir, '..', '..');
+  const winBat = readFileSync(path.join(root, 'client', 'agent-service', 'windows-install.bat'), 'utf8');
+  assert.ok(!/find\.exe\s+\/i\s+"RUNNING"/i.test(winBat), 'windows-install.bat больше не зависит от английского вывода sc.exe');
+  const dockerfile = readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /chmod -R a\+rX \/app/, 'Dockerfile защищён от строгого umask 077');
 });

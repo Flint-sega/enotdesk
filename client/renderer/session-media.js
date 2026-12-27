@@ -26,6 +26,7 @@ $('btn-pause-stream').addEventListener('click', () => {
   // Помощнику — пояснение вместо немого чёрного поля (приёмка 21.12): тем же
   // статусом, что сбой захвата; снова показывает — running.
   enot.captureStatus(streamPaused ? 'paused' : 'running', streamPaused ? 'host-hidden' : '').catch(() => {});
+  if (streamPaused) enot.annotateClear?.().catch(() => {});
 });
 
 // Адаптивный битрейт (A3): решение по тем же rtc-stats принимает чистая
@@ -73,6 +74,8 @@ function stopAdaptive() {
 export function cleanupSession() {
   stopMedia();
   enot.chatWidgetEnd?.(); // чат-виджет сессионный — закрываем вместе с сеансом
+  enot.clipWatch?.(false).catch(() => {});
+  enot.annotateClear?.().catch(() => {});
   removeCaptureCard(); // карточка ретрая не переживает сеанс (ревью GLM-5.3 v0.3.0)
   removeSourcePicker();
   enot.closeSignal().catch(() => {});
@@ -491,7 +494,10 @@ export function dropOperator(claimId) {
   state.operators.delete(claimId);
   updateSeenStatus();
   resetFileReceivers(claimId); // недокачанный файл этого оператора — вместе с каналом
-  if (!state.operators.size) stopAdaptive(); // подписчиков нет — захват не крутится вхолостую (аналог has_subscribes у RustDesk)
+  if (!state.operators.size) {
+    stopAdaptive(); // подписчиков нет — захват не крутится вхолостую (аналог has_subscribes у RustDesk)
+    enot.clipWatch?.(false).catch(() => {});
+  }
 }
 
 export function clearPendingOperators() {
@@ -669,18 +675,29 @@ export async function broadcastDisplaysList(targetCh = null) {
   if (srcs?.systemPicked) return;
   const screens = (srcs?.items ?? []).filter((s) => typeof s?.id === 'string' && s.id.startsWith('screen:'));
   if (!screens.length) return;
-  if (!activeSourceId && screens.length === 1) activeSourceId = screens[0].id;
+  if (!activeSourceId || !screens.some((s) => s.id === activeSourceId)) {
+    const primary = screens.find((s) => s.primary) ?? screens[0];
+    activeSourceId = primary.id;
+  }
   const payload = JSON.stringify({
     type: 'displays-list',
     displays: screens.map((s, idx) => ({
       id: s.id,
       name: s.name || String(idx + 1),
+      ...(Number.isFinite(s.width) && Number.isFinite(s.height) ? { width: s.width, height: s.height } : {}),
+      ...(s.primary ? { primary: true } : {}),
       active: s.id === activeSourceId,
     })),
     activeId: activeSourceId,
   });
   sendDisplaysPayload(payload, targetCh);
 }
+
+enot.onDisplaysChanged?.(() => {
+  if (state.session && state.localStream && state.operators.size) {
+    broadcastDisplaysList().catch(() => {});
+  }
+});
 
 // Запрос оператора переключить экран в attended-сеансе (только активный вводчик,
 // сериализованно, с откатом selectedSource при сбое и запретом при шаринге окна/Wayland).
