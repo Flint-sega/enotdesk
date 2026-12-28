@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ensureKoffiPackages } from './prepare-arch-deps.mjs';
-import { writeInstallMetadata } from './make-install-manifest.mjs';
+import { hashFile, writeInstallMetadata } from './make-install-manifest.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DEFAULT_FALLBACK = 'https://github.com/Flint-sega/enotdesk/releases/latest/download';
@@ -104,15 +104,28 @@ function packPayload({ arch, electronVersion, bakedServerUrl, feedUrl, electronC
   });
 }
 
+export function normalizeSha256Arg(value, label = 'sha256') {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (!s) return '';
+  if (!/^[0-9a-f]{64}$/.test(s)) {
+    throw new Error(`build-win-unified: некорректный ${label} (ожидается 64 hex-символа): ${value}`);
+  }
+  return s;
+}
+
 export function compileUnifiedSetup({
   version,
   bakedServerUrl = '',
   fallbackBaseUrl = DEFAULT_FALLBACK,
   outFile = path.join(ROOT, 'dist', 'EnotDesk-Setup.exe'),
   allowHttp = false,
+  sha256X64 = '',
+  sha256Ia32 = '',
 }) {
   const makensis = findMakensis();
   const primary = normalizePrimaryBaseUrl(bakedServerUrl);
+  const normX64 = normalizeSha256Arg(sha256X64, 'sha256-x64');
+  const normIa32 = normalizeSha256Arg(sha256Ia32, 'sha256-ia32');
   const defs = [
     '/INPUTCHARSET', 'UTF8',
     `/DAPP_VERSION=${version}`,
@@ -120,6 +133,8 @@ export function compileUnifiedSetup({
     `/DPRIMARY_BASE_URL=${primary}`,
     `/DFALLBACK_BASE_URL=${fallbackBaseUrl}`,
     `/DOUT_FILE=${outFile}`,
+    `/DEXPECTED_SHA256_X64=${normX64}`,
+    `/DEXPECTED_SHA256_IA32=${normIa32}`,
   ];
   if (allowHttp || primary.startsWith('http://')) defs.push('/DALLOW_HTTP_PRIMARY=1');
   execFileSync(makensis, [...defs, path.join(ROOT, 'build', 'unified-setup.nsi')], {
@@ -135,6 +150,8 @@ export async function buildWinUnified({
   skipHelper = process.env.ENOT_SKIP_HELPER === '1',
   skipPayloads = false,
   arches = ['x64', 'ia32'],
+  sha256X64 = '',
+  sha256Ia32 = '',
 } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const distDir = path.join(ROOT, 'dist');
@@ -172,10 +189,19 @@ export async function buildWinUnified({
     }
   }
 
+  let resolvedShaX64 = normalizeSha256Arg(sha256X64, 'sha256-x64');
+  let resolvedShaIa32 = normalizeSha256Arg(sha256Ia32, 'sha256-ia32');
+  const x64Payload = path.join(distDir, 'EnotDesk-win-x64-payload.exe');
+  const ia32Payload = path.join(distDir, 'EnotDesk-win-ia32-payload.exe');
+  if (!resolvedShaX64 && fs.existsSync(x64Payload)) resolvedShaX64 = hashFile(x64Payload, 'sha256', 'hex');
+  if (!resolvedShaIa32 && fs.existsSync(ia32Payload)) resolvedShaIa32 = hashFile(ia32Payload, 'sha256', 'hex');
+
   const setupPath = compileUnifiedSetup({
     version: pkg.version,
     bakedServerUrl,
     allowHttp: process.env.ENOT_ALLOW_HTTP_INSTALLER === '1',
+    sha256X64: resolvedShaX64,
+    sha256Ia32: resolvedShaIa32,
   });
   const meta = writeInstallMetadata({ distDir, version: pkg.version, writeLatestYml: true });
   return { setupPath, ...meta };
@@ -184,6 +210,10 @@ export async function buildWinUnified({
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   const skipPayloads = process.argv.includes('--setup-only');
   const skipHelper = process.argv.includes('--skip-helper') || process.env.ENOT_SKIP_HELPER === '1';
-  const res = await buildWinUnified({ skipPayloads, skipHelper });
+  const shaX64Arg = process.argv.find((a) => a.startsWith('--sha256-x64='));
+  const shaIa32Arg = process.argv.find((a) => a.startsWith('--sha256-ia32='));
+  const sha256X64 = shaX64Arg ? shaX64Arg.slice('--sha256-x64='.length) : '';
+  const sha256Ia32 = shaIa32Arg ? shaIa32Arg.slice('--sha256-ia32='.length) : '';
+  const res = await buildWinUnified({ skipPayloads, skipHelper, sha256X64, sha256Ia32 });
   console.log(`• Windows unified installer: ${res.setupPath}`);
 }

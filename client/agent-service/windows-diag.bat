@@ -6,10 +6,18 @@ rem  Run AS ADMINISTRATOR. Then send svc-diag.log to support.
 rem  To DISABLE diag collection later, run:  windows-diag.bat off
 rem ================================================================
 setlocal EnableExtensions
+set "SYS32=%SystemRoot%\System32"
+set "PS_EXE=%SYS32%\WindowsPowerShell\v1.0\powershell.exe"
 set "ENOT_DIR=%ProgramData%\EnotDesk"
 
 rem "off" turns diag collection off (marker removed, log stays for support)
 if /i "%~1"=="off" (
+  "%PS_EXE%" -NoProfile -Command "$d=$env:ProgramData+'\EnotDesk'; $f=$d+'\svc-diag.enabled'; foreach ($p in @($d,$f)) { if (Test-Path -LiteralPath $p) { $it=Get-Item -LiteralPath $p -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 2 } } }"
+  if errorlevel 2 (
+    echo [error] %ENOT_DIR% or marker is a reparse point - refusing to touch.
+    pause
+    exit /b 1
+  )
   if exist "%ENOT_DIR%\svc-diag.enabled" (
     del "%ENOT_DIR%\svc-diag.enabled"
     if errorlevel 1 (
@@ -29,7 +37,7 @@ rem Administrator rights are REQUIRED (service restart + marker in ProgramData):
 rem without them every step below fails silently and the report misleads support.
 rem fltmc, not "net session": the latter false-negatives an admin when the
 rem Server (LanmanServer) service is stopped on hardened machines.
-fltmc >nul 2>&1
+"%SYS32%\fltmc.exe" >nul 2>&1
 if errorlevel 1 (
   echo [error] Run this script AS ADMINISTRATOR - nothing was changed.
   echo         To just disable diag: run as admin:  windows-diag.bat off
@@ -37,7 +45,21 @@ if errorlevel 1 (
   exit /b 1
 )
 
+rem Verify %ProgramData%\EnotDesk and marker are not junctions/symlinks before writing.
+"%PS_EXE%" -NoProfile -Command "$d=$env:ProgramData+'\EnotDesk'; $f=$d+'\svc-diag.enabled'; if (Test-Path -LiteralPath $d) { $it=Get-Item -LiteralPath $d -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $it.PSIsContainer) { exit 2 } }; if (Test-Path -LiteralPath $f) { $fit=Get-Item -LiteralPath $f -Force; if (($fit.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $fit.PSIsContainer) { exit 3 } }"
+if errorlevel 2 (
+  echo [error] %ENOT_DIR% is a reparse point or invalid - refusing to write.
+  pause
+  exit /b 1
+)
+
 if not exist "%ENOT_DIR%" mkdir "%ENOT_DIR%"
+"%SYS32%\icacls.exe" "%ENOT_DIR%" /L /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(RX)" /Q >nul 2>&1
+if errorlevel 1 (
+  echo [error] cannot secure %ENOT_DIR% - check permissions.
+  pause
+  exit /b 1
+)
 
 echo [1/4] Enabling diag log marker...
 type nul > "%ENOT_DIR%\svc-diag.enabled"
@@ -46,29 +68,30 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+"%SYS32%\icacls.exe" "%ENOT_DIR%\svc-diag.enabled" /L /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" /Q >nul 2>&1
 echo       marker: %ENOT_DIR%\svc-diag.enabled
 
 echo [2/4] Restarting EnotDeskAgent service...
-net stop EnotDeskAgent >nul 2>&1
-timeout /t 2 /nobreak >nul
-net start EnotDeskAgent
+"%SYS32%\net.exe" stop EnotDeskAgent >nul 2>&1
+"%SYS32%\timeout.exe" /t 2 /nobreak >nul
+"%SYS32%\net.exe" start EnotDeskAgent
 if errorlevel 1 echo [warn] service did not start - see the error above, state is collected below anyway
 echo       waiting 12 s for the service to settle...
-timeout /t 12 /nobreak >nul
+"%SYS32%\timeout.exe" /t 12 /nobreak >nul
 
 echo [3/4] Service state:
 rem no findstr on sc qc field labels: they are localized on non-English Windows
 rem and the filter silently produced an empty section (review v0.4.6)
-sc query EnotDeskAgent
-sc qc EnotDeskAgent
+"%SYS32%\sc.exe" query EnotDeskAgent
+"%SYS32%\sc.exe" qc EnotDeskAgent
 
 echo [4/4] Recent Service Control Manager events:
-wevtutil qe System /q:"*[System[Provider[@Name='Service Control Manager']]]" /c:8 /rd:true /f:text 2>nul
+"%SYS32%\wevtutil.exe" qe System /q:"*[System[Provider[@Name='Service Control Manager']]]" /c:8 /rd:true /f:text 2>nul
 
 echo.
 echo ------- diag log tail (%ENOT_DIR%\svc-diag.log) -------
 if exist "%ENOT_DIR%\svc-diag.log" (
-  powershell -NoProfile -Command "Get-Content -LiteralPath $env:ProgramData'\EnotDesk\svc-diag.log' -Tail 60"
+  "%PS_EXE%" -NoProfile -Command "$p=$env:ProgramData+'\EnotDesk\svc-diag.log'; $it=Get-Item -LiteralPath $p -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { Get-Content -LiteralPath $p -Tail 60 }"
   echo.
   echo Done. Send this file to support: %ENOT_DIR%\svc-diag.log
 ) else (

@@ -2,13 +2,15 @@
 ; Single compact executable for Windows 10/11 (x64 and ia32 / 32-bit):
 ;   1. Verifies Windows 10 or Windows 11 (honest error on Windows 7/8/8.1).
 ;   2. Detects CPU architecture (RunningX64 -> win-x64, else -> win-ia32).
-;   3. Supports offline mode (/LOCAL=<file> or verified payload+manifest next to exe).
+;   3. Supports offline mode (/LOCAL=<file> verified against embedded SHA-256 or manifest).
 ;   4. Online mode downloads EnotDesk-install-manifest.json from the baked server
 ;      (/api/v1/downloads-files/) with full fallback to GitHub Releases (re-fetching
-;      the manifest from fallback on any error so manifest & payload never skew),
-;      validates strict filename allowlist & 64-hex SHA-256, verifies payload via
-;      $SYSDIR\certutil.exe (fail-closed), and launches the inner NSIS payload
-;      forwarding /S, --updated, --force-run, and /D=<dir> (P0-2).
+;      the manifest from fallback on any error or SHA-256 mismatch so stale mirrors
+;      do not abort before fallback), validates strict filename allowlist,
+;      manifest.version === APP_VERSION, and 64-hex SHA-256 (against embedded
+;      build-time digest when baked), verifies payload via $SYSDIR\certutil.exe
+;      (fail-closed), and launches the inner NSIS payload forwarding /S,
+;      --updated, --force-run, and /D=<dir> (P0-2).
 ;
 ; Security invariants:
 ;   - External tools are invoked strictly by absolute $SYSDIR\... path.
@@ -16,8 +18,8 @@
 ;   - SHA-256 mismatch deletes the downloaded file and aborts with exit code 12.
 ;   - HTTPS-only (--proto =https --proto-redir =https) for fallback always, and for
 ;     primary unless -DALLOW_HTTP_PRIMARY=1 is explicitly baked for local lab.
-;   - Auto-pickup of a local payload in $EXEDIR requires a valid sibling manifest
-;     with matching SHA-256 (never executes an unverified binary in Downloads).
+;   - Unauthenticated sibling payload+manifest auto-pickup in $EXEDIR is disabled
+;     (offline installation requires explicit /LOCAL= and fails closed).
 
 Unicode True
 SetCompressor /SOLID lzma
@@ -41,6 +43,12 @@ SetCompressor /SOLID lzma
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\dist\EnotDesk-Setup.exe"
+!endif
+!ifndef EXPECTED_SHA256_X64
+  !define EXPECTED_SHA256_X64 ""
+!endif
+!ifndef EXPECTED_SHA256_IA32
+  !define EXPECTED_SHA256_IA32 ""
 !endif
 
 Name "EnotDesk ${APP_VERSION}"
@@ -66,12 +74,15 @@ Page instfiles
 
 Var TargetKey
 Var ExpectedFile
+Var ExpectedSha
 Var RawParams
 Var LocalPayload
 Var LocalManifest
 Var ServerOverride
 Var PrimaryBase
+Var PrimaryRc
 Var ManifestPath
+Var ManifestVer
 Var ManifestFile
 Var ManifestSha
 Var PayloadPath
@@ -334,12 +345,13 @@ Function IsValidSha256
 FunctionEnd
 
 ; Parse EnotDesk-install-manifest.json at $ManifestPath for $TargetKey.
-; Populates $ManifestFile and $ManifestSha (and handles both multi-line and single-line objects).
+; Populates $ManifestVer, $ManifestFile and $ManifestSha (handles multi-line and single-line objects).
 Function ParseManifest
   Push $R0
   Push $R1
   Push $R2
   Push $R3
+  StrCpy $ManifestVer ""
   StrCpy $ManifestFile ""
   StrCpy $ManifestSha ""
   StrCpy $R2 "0"
@@ -350,6 +362,13 @@ Function ParseManifest
     FileRead $R3 $R0
     IfErrors close_pm
     ${If} $R2 == "0"
+      ${If} $ManifestVer == ""
+        StrCpy $R1 '"version"'
+        Call ExtractJsonString
+        ${If} $0 != ""
+          StrCpy $ManifestVer $0
+        ${EndIf}
+      ${EndIf}
       StrCpy $R1 '"$TargetKey":'
       StrLen $1 $R1
       StrLen $2 $R0
@@ -486,10 +505,18 @@ Function FetchAndVerifyFromBase
   Call ParseManifest
   StrCpy $0 $ManifestSha
   Call IsValidSha256
+  StrCmpS $ManifestVer "${APP_VERSION}" +3 0
+    StrCpy $0 11
+    Goto done_fv
   ${If} $ManifestFile != $ExpectedFile
   ${OrIf} $1 != "1"
     StrCpy $0 11
     Goto done_fv
+  ${EndIf}
+  ${If} $ExpectedSha != ""
+    StrCmp $ManifestSha $ExpectedSha +3 0
+      StrCpy $0 12
+      Goto done_fv
   ${EndIf}
 
   StrCpy $PayloadPath "$PLUGINSDIR\$ExpectedFile"
@@ -506,12 +533,17 @@ Function FetchAndVerifyFromBase
 
   DetailPrint "EnotDesk: verifying SHA-256..."
   Call ComputeFileSha256
-  StrCmp $ComputedSha $ManifestSha fv_sha_ok
-  Delete "$PayloadPath"
-  StrCpy $0 12
-  Goto done_fv
+  StrCmp $ComputedSha $ManifestSha +4 0
+    Delete "$PayloadPath"
+    StrCpy $0 12
+    Goto done_fv
+  ${If} $ExpectedSha != ""
+    StrCmp $ComputedSha $ExpectedSha +4 0
+      Delete "$PayloadPath"
+      StrCpy $0 12
+      Goto done_fv
+  ${EndIf}
 
-fv_sha_ok:
   DetailPrint "EnotDesk: SHA-256 OK"
   StrCpy $0 0
 
@@ -648,13 +680,25 @@ Section "Install EnotDesk"
     Call FailInstall
   ${EndIf}
 
-  ; 2. Detect CPU architecture
+  ; 2. Detect CPU architecture and bind embedded SHA-256
   ${If} ${RunningX64}
     StrCpy $TargetKey "win-x64"
     StrCpy $ExpectedFile "EnotDesk-win-x64-payload.exe"
+    StrCpy $ExpectedSha "${EXPECTED_SHA256_X64}"
   ${Else}
     StrCpy $TargetKey "win-ia32"
     StrCpy $ExpectedFile "EnotDesk-win-ia32-payload.exe"
+    StrCpy $ExpectedSha "${EXPECTED_SHA256_IA32}"
+  ${EndIf}
+  ${If} $ExpectedSha != ""
+    StrCpy $0 $ExpectedSha
+    Call IsValidSha256
+    ${If} $1 != "1"
+      Push 12
+      Push "Installer has invalid embedded SHA-256 metadata."
+      Push "Установщик содержит некорректную встроенную контрольную сумму SHA-256."
+      Call FailInstall
+    ${EndIf}
   ${EndIf}
   DetailPrint "EnotDesk: target=$TargetKey ($ExpectedFile)"
 
@@ -684,14 +728,8 @@ Section "Install EnotDesk"
     ${EndIf}
   ${EndIf}
 
-  ; P1-6: Auto-pickup in $EXEDIR ONLY when BOTH payload AND manifest sit side-by-side
-  ; (prevents executing an unverified planted binary in Downloads).
-  ${If} $LocalPayload == ""
-  ${AndIf} ${FileExists} "$EXEDIR\$ExpectedFile"
-  ${AndIf} ${FileExists} "$EXEDIR\EnotDesk-install-manifest.json"
-    StrCpy $LocalPayload "$EXEDIR\$ExpectedFile"
-  ${EndIf}
-
+  ; 0E-12: Unauthenticated sibling auto-pickup in $EXEDIR is disabled;
+  ; offline installation requires explicit /LOCAL=<file>.
   ${If} $LocalPayload != ""
     ${IfNot} ${FileExists} "$LocalPayload"
       Push 14
@@ -713,11 +751,39 @@ Section "Install EnotDesk"
       Call ParseManifest
       StrCpy $0 $ManifestSha
       Call IsValidSha256
+      StrCmpS $ManifestVer "${APP_VERSION}" +5 0
+        Push 11
+        Push "Local manifest version mismatch for $TargetKey."
+        Push "Версия локального манифеста не совпадает с $TargetKey."
+        Call FailInstall
       ${If} $ManifestFile != $ExpectedFile
       ${OrIf} $1 != "1"
         Push 11
         Push "Local manifest is invalid for $TargetKey."
         Push "Локальный манифест повреждён для $TargetKey."
+        Call FailInstall
+      ${EndIf}
+    ${EndIf}
+    ${If} $ExpectedSha != ""
+      ${If} $LocalManifest != ""
+        StrCmp $ManifestSha $ExpectedSha +5 0
+          Push 12
+          Push "Local manifest SHA-256 does not match installer digest."
+          Push "SHA-256 локального манифеста не совпадает со встроенным хешем установщика."
+          Call FailInstall
+      ${EndIf}
+      DetailPrint "EnotDesk: verifying local package SHA-256 (embedded)..."
+      Call ComputeFileSha256
+      StrCmp $ComputedSha $ExpectedSha sha_local_ok
+      Push 12
+      Push "SHA-256 verification failed for local package."
+      Push "Ошибка проверки целостности (SHA-256) локального пакета."
+      Call FailInstall
+    ${Else}
+      ${If} $LocalManifest == ""
+        Push 11
+        Push "Local manifest is required when installer has no embedded SHA-256."
+        Push "Для проверки локального пакета требуется EnotDesk-install-manifest.json."
         Call FailInstall
       ${EndIf}
       DetailPrint "EnotDesk: verifying local package SHA-256..."
@@ -727,15 +793,16 @@ Section "Install EnotDesk"
       Push "SHA-256 verification failed for local package."
       Push "Ошибка проверки целостности (SHA-256) локального пакета."
       Call FailInstall
-      sha_local_ok:
     ${EndIf}
+    sha_local_ok:
     Goto run_payload
   ${EndIf}
 
   ; 4. Online download: try primary server first (manifest+payload+SHA256 from same source),
-  ;    then strictly HTTPS fallback GitHub Releases (never mixes manifest from one with payload from another).
+  ;    then strictly HTTPS fallback GitHub Releases on any error or SHA-256 mismatch
+  ;    (never mixes manifest from one with payload from another).
   Call ResolvePrimaryBase
-  StrCpy $0 11
+  StrCpy $PrimaryRc 11
   ${If} $PrimaryBase != ""
     Push "$PrimaryBase"
     !ifdef ALLOW_HTTP_PRIMARY
@@ -747,30 +814,28 @@ Section "Install EnotDesk"
     ${If} $0 == 0
       Goto run_payload
     ${EndIf}
-    ${If} $0 == 12
-      Push 12
-      Push "Downloaded package failed SHA-256 integrity verification and was removed."
-      Push "Скачанный пакет не прошёл проверку целостности SHA-256 и был удалён."
-      Call FailInstall
-    ${EndIf}
+    StrCpy $PrimaryRc $0
+    DetailPrint "EnotDesk: primary source failed (code $PrimaryRc), trying HTTPS fallback..."
   ${EndIf}
 
   ; Fallback to GitHub Releases — ALWAYS strict HTTPS ("0")
   Push "${FALLBACK_BASE_URL}"
   Push "0"
   Call FetchAndVerifyFromBase
+  ${If} $0 == 0
+    Goto run_payload
+  ${EndIf}
   ${If} $0 == 12
+  ${OrIf} $PrimaryRc == 12
     Push 12
     Push "Downloaded package failed SHA-256 integrity verification and was removed."
     Push "Скачанный пакет не прошёл проверку целостности SHA-256 и был удалён."
     Call FailInstall
   ${EndIf}
-  ${If} $0 != 0
-    Push 11
-    Push "Could not download EnotDesk ($ExpectedFile). Check your internet connection."
-    Push "Не удалось скачать EnotDesk ($ExpectedFile). Проверьте подключение к интернету."
-    Call FailInstall
-  ${EndIf}
+  Push 11
+  Push "Could not download EnotDesk ($ExpectedFile). Check your internet connection."
+  Push "Не удалось скачать EnotDesk ($ExpectedFile). Проверьте подключение к интернету."
+  Call FailInstall
 
 run_payload:
   ; 5. Run inner NSIS payload forwarding /S, --updated, --force-run, and /D=... (P0-2: /D= MUST be last)

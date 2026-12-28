@@ -118,6 +118,24 @@ async function renderSecurity({ api }) {
   box.classList.remove('hidden');
 }
 
+export function resetTeam() {
+  teamLoaded = false;
+  for (const id of ['team-error', 'team-invite-link']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '';
+  }
+  document.getElementById('team-invite-link')?.classList.add('hidden');
+  for (const id of ['team-members', 'team-invites', 'team-archive-list']) {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  }
+  const count = document.getElementById('team-archive-count');
+  if (count) count.textContent = '0';
+  const purge = document.getElementById('team-archive-purge');
+  if (purge) purge.disabled = true;
+  document.getElementById('team-security')?.classList.add('hidden');
+}
+
 export function teamRoute({ api, t, getMe, getLocale } = {}) {
   void renderTeam({ api, t, getMe, getLocale });
 }

@@ -20,7 +20,7 @@ import {
   sessionPassword, newSessionId, newClaimId,
 } from './crypto.mjs';
 import {
-  generateSecret, verifyCode, matchCounter, backupCodes, normalizeBackupCode,
+  generateSecret, matchCounter, backupCodes, normalizeBackupCode,
   secretKeyBytes, encryptSecret, decryptSecret,
 } from './totp.mjs';
 
@@ -226,10 +226,12 @@ function parseTrustedProxyList(value) {
   return String(value ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 }
 
-// '::ffff:1.2.3.4' (двойной стек) → '1.2.3.4'
+// '::ffff:1.2.3.4' (двойной стек) и чистый '1.2.3.4' → '1.2.3.4' (Волна 0B-3)
 function ipv4Of(addr) {
-  const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(addr);
-  return m ? m[1] : null;
+  const s = String(addr ?? '').trim().toLowerCase();
+  const m = /^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (!m) return null;
+  return v4ToInt(m[1]) != null ? m[1] : null;
 }
 
 function v4ToInt(ip) {
@@ -240,11 +242,13 @@ function v4ToInt(ip) {
 
 function addrTrusted(addr, entry) {
   const slash = entry.indexOf('/');
-  if (slash === -1) return (ipv4Of(addr) ?? addr).toLowerCase() === (ipv4Of(entry) ?? entry);
+  if (slash === -1) return (ipv4Of(addr) ?? String(addr ?? '').trim()).toLowerCase() === (ipv4Of(entry) ?? entry);
   const base = ipv4Of(entry.slice(0, slash));
   if (!base) return false; // IPv6-CIDR не поддержан (см. выше)
   const addrV4 = ipv4Of(addr);
-  const len = parseInt(entry.slice(slash + 1), 10);
+  const lenStr = entry.slice(slash + 1);
+  if (!/^\d+$/.test(lenStr)) return false;
+  const len = Number(lenStr);
   const ai = addrV4 ? v4ToInt(addrV4) : null;
   const bi = v4ToInt(base);
   if (ai == null || bi == null || !Number.isInteger(len) || len < 0 || len > 32) return false;
@@ -449,8 +453,11 @@ export function createServer(opts = {}) {
     relayTtlDays: opts.relayTtlDays ?? Number(process.env.ENOT_RELAY_TTL_DAYS ?? 3),
     relayDir: opts.relayDir ?? process.env.ENOT_RELAY_DIR ?? null, // null = <db dir>/relay
     relayMax: opts.relayMax ?? 200 * 1024 * 1024,
+    relayUploadTimeoutMs: opts.relayUploadTimeoutMs ?? 120_000,
     // потолок живых (WS) сеансов — защита памяти публичного сервера
     maxSessions: opts.maxSessions ?? 200,
+    maxActiveSessionsPerIp: opts.maxActiveSessionsPerIp ?? 5,
+    webhookAllowHosts: opts.webhookAllowHosts ?? process.env.ENOT_WEBHOOK_ALLOW_HOSTS ?? '',
     // ADR 0037: минимальная поддерживаемая версия клиента (x.y.z) — клиенты
     // старше видят «обновите программу»; пусто — поле в health не отдаётся
     minClientVersion: /^\d+\.\d+\.\d+$/.test(String(opts.minClientVersion ?? '')) ? String(opts.minClientVersion) : null,
@@ -494,12 +501,20 @@ export function createServer(opts = {}) {
       // аутентифицированный держатель токена не должен уметь крутить им event loop
       // (ревью v0.4.6: sync-проверка + отсутствие лимита)
       totp: opts.limits?.totp ?? new RateLimiter(10, 60_000),
+      passwordChange: opts.limits?.passwordChange ?? new RateLimiter(10, 60_000),
+      sessionPolicy: opts.limits?.sessionPolicy ?? new RateLimiter(10, 60_000),
+      rtcConfig: opts.limits?.rtcConfig ?? new RateLimiter(30, 60_000),
     },
   };
   const db = openDb(cfg.dbPath);
   endLiveSessions(db, 'server-restart'); // рестарт инвалидирует живые регистрации
   const machinesStore = createMachinesStore(db);
-  const webhooks = createWebhooks(db, { secretKey: cfg.secretKey });
+  const webhooks = createWebhooks(db, {
+    secretKey: cfg.secretKey,
+    allowHosts: cfg.webhookAllowHosts,
+    ...(opts.webhookLookupImpl ? { lookupImpl: opts.webhookLookupImpl } : {}),
+    ...(opts.webhookFetchImpl ? { fetchImpl: opts.webhookFetchImpl } : {}),
+  });
   // байты ключа шифрования секретов; null — ключ не задан (включение 2FA честно отказывает)
   const secretKey = secretKeyBytes(cfg.secretKey);
   // Фиктивный хеш anti-enumeration (P2-5): ленивая генерация при первом
@@ -509,6 +524,7 @@ export function createServer(opts = {}) {
   // Коды ошибок настройки webhooks → честные тексты маршрута
   const WEBHOOK_ERR_TEXT = {
     bad_url: 'URL должен быть http(s)-адресом',
+    blocked_host: 'Адрес webhook указывает на запрещённый локальный или внутренний узел',
     url_too_long: 'URL слишком длинный (до 2048 символов)',
     bad_key: 'Не задан ENOT_SECRET_KEY (например, в .env сервера) — им шифруется секрет webhooks',
     secret_required: 'Укажите секрет подписи',
@@ -596,99 +612,125 @@ export function createServer(opts = {}) {
   // ---- файловый релей (v0.4.x): резервный канал, файлы хранятся TTL дней ----
   const relayDir = cfg.relayDir ?? path.join(path.dirname(cfg.dbPath), 'relay');
   fs.mkdirSync(relayDir, { recursive: true });
+  let relayInFlightBytes = 0;
 
   function relayTotalBytes() {
     return db.prepare('SELECT COALESCE(SUM(size), 0) AS total FROM relay_files').get().total;
   }
 
-  // Загрузка в релей: оператор (Bearer) или хост сеанса (hostToken). Тело — сырые
-  // байты стримом в файл (лимит relayMax); в ответе одноразовая ссылка с токеном.
+  // Загрузка в релей: оператор (Bearer) или хост утверждённого сеанса (hostToken).
+  // Тело — сырые байты стримом в файл (лимит relayMax); синхронный резерв
+  // relayInFlightBytes закрывает TOCTOU-гонку квоты при параллельных загрузках (0B-9/0B-10).
   async function handleRelayUpload(req, res) {
     const token = bearer(req);
     if (!token) return err(res, 401, 'unauthorized', 'Требуется авторизация');
     let actor = null;
     const u = authUser(req);
-    if (u && ['admin', 'operator'].includes(u.role)) actor = u.id;
+    if (u) {
+      if (adminTotpBlocked(u)) {
+        return err(res, 403, 'totp_setup_required', t('err.totp_setup_required', {}, pickLocale(req.headers['accept-language'])));
+      }
+      if (['admin', 'operator'].includes(u.role)) actor = u.id;
+    }
     if (!actor) {
-      const hs = db.prepare('SELECT id FROM sessions WHERE host_token_hash = ? AND state != ?')
-        .get(sha256(token), 'ended');
+      const nowIso = new Date().toISOString();
+      const hs = db.prepare(
+        "SELECT id, machine_id FROM sessions WHERE host_token_hash = ? AND state = 'approved' AND lease_expires_at > ?"
+      ).get(sha256(token), nowIso);
       if (!hs) return err(res, 401, 'unauthorized', 'Требуется авторизация');
+      if (hs.machine_id) {
+        const mach = machinesStore.get(hs.machine_id);
+        if (!mach || mach.revoked_at) return err(res, 401, 'unauthorized', 'Требуется авторизация');
+      }
       actor = `host:${hs.id}`;
     }
     if (!cfg.limits.relayUpload.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много загрузок');
-    // Глобальный потолок ниже считается по декларации; chunked-запрос без
-    // Content-Length обнулял declared и обходил его — неаутентифицированный
-    // disk-fill через анонимный hostToken (ревью 10.10). Продуктовый клиент
-    // всегда шлёт Content-Length; кривую декларацию («100, 100», мусор)
-    // тоже отклоняем — иначе NaN → 0 тем же путём.
     const declaredRaw = req.headers['content-length'];
     if (declaredRaw === undefined) return err(res, 411, 'length_required', 'Требуется Content-Length');
     const declared = Number(declaredRaw);
     if (!Number.isFinite(declared) || declared < 0) return err(res, 400, 'bad_request', 'Некорректный Content-Length');
     if (declared > cfg.relayMax) return err(res, 413, 'too_large', `Файл больше ${Math.round(cfg.relayMax / 1048576)} МБ`);
-    if (relayTotalBytes() + declared > cfg.relayMax * 10) {
+    const quotaLimit = cfg.relayMax * 10;
+    if (relayTotalBytes() + relayInFlightBytes + declared > quotaLimit) {
       return err(res, 507, 'insufficient_storage', 'Хранилище релея переполнено — повторите позже');
     }
+    relayInFlightBytes += declared;
     let name;
     try { name = sanitizeFileName(decodeURIComponent(String(req.headers['x-file-name'] ?? 'file'))) || 'file'; }
     catch { name = 'file'; }
     const id = `r-${crypto.randomBytes(12).toString('base64url')}`;
     const dlToken = crypto.randomBytes(24).toString('base64url');
     const filePath = path.join(relayDir, `${id}.bin`);
-    const out = fs.createWriteStream(filePath);
-    let total = 0;
-    let aborted = false;
-    let failed = false;
-    await new Promise((resolve) => {
-      req.on('data', (chunk) => {
-        total += chunk.length;
-        if (total > cfg.relayMax) {
-          aborted = true;
-          out.destroy();
-          req.removeAllListeners('data');
-          try { fs.unlinkSync(filePath); } catch { /* ещё не создан */ }
+    try {
+      const out = fs.createWriteStream(filePath);
+      let total = 0;
+      let aborted = false;
+      let failed = false;
+      let timedOut = false;
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(uploadTimer);
           resolve();
-          return;
-        }
-        // backpressure: без drain медленный диск буферизует до relayMax в ОЗУ
-        // на каждый запрос (аудит 12.10, P3)
-        if (!out.write(chunk)) {
-          req.pause();
-          out.once('drain', () => req.resume());
-        }
+        };
+        const uploadTimer = setTimeout(() => {
+          timedOut = true;
+          req.removeAllListeners('data');
+          try { out.destroy(); } catch { /* уже уничтожен */ }
+          try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
+          finish();
+        }, cfg.relayUploadTimeoutMs);
+        uploadTimer.unref?.();
+
+        req.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > cfg.relayMax) {
+            aborted = true;
+            out.destroy();
+            req.removeAllListeners('data');
+            try { fs.unlinkSync(filePath); } catch { /* ещё не создан */ }
+            finish();
+            return;
+          }
+          if (!out.write(chunk)) {
+            req.pause();
+            out.once('drain', () => req.resume());
+          }
+        });
+        req.on('end', () => out.end());
+        req.on('error', () => { failed = true; out.destroy(); });
+        out.on('error', () => {
+          failed = true;
+          try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
+          try { out.destroy(); } catch { /* уже уничтожен */ }
+          finish();
+        });
+        out.on('close', () => finish());
       });
-      // 201 отдаём только когда данные ДОШЛИ до диска: resolve по 'end' запроса
-      // гонял флаш стрима с ответом — мгновенный download ловил 410/частичный
-      // файл (флейк relay-теста, найден 30.09); честная точка — 'close' стрима
-      req.on('end', () => out.end());
-      req.on('error', () => { failed = true; out.destroy(); });
-      // ошибка записи (ENOSPC/EACCES/ENOTDIR) без слушателя — uncaughtException
-      // и крах всего сервера со всеми сеансами (аудит 12.10, P1)
-      out.on('error', () => {
-        failed = true;
-        try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
-        try { out.destroy(); } catch { /* уже уничтожен */ }
-        resolve();
-      });
-      out.on('close', () => resolve());
-    });
-    if (aborted || failed || total === 0) {
-      try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
-      // ошибка записи (ENOSPC/EACCES/ENOTDIR из out.on('error')) — отдельный
-      // честный код, не «пустой файл» (аудит 12.10 P3 / ревью Рината)
-      if (failed) return err(res, 507, 'write_failed', 'Не удалось записать файл на диск сервера');
-      return err(res, aborted ? 413 : 400, aborted ? 'too_large' : 'bad_request', aborted ? `Файл больше ${Math.round(cfg.relayMax / 1024 / 1024)} МБ` : 'Пустой файл');
+      if (timedOut) {
+        try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
+        return err(res, 408, 'request_timeout', 'Превышено время загрузки файла');
+      }
+      if (aborted || failed || total === 0) {
+        try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
+        if (failed) return err(res, 507, 'write_failed', 'Не удалось записать файл на диск сервера');
+        return err(res, aborted ? 413 : 400, aborted ? 'too_large' : 'bad_request', aborted ? `Файл больше ${Math.round(cfg.relayMax / 1024 / 1024)} МБ` : 'Пустой файл');
+      }
+      if (relayTotalBytes() + total > quotaLimit) {
+        try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
+        return err(res, 507, 'insufficient_storage', 'Хранилище релея переполнено — повторите позже');
+      }
+      const expiresAt = new Date(cfg.nowMs() + cfg.relayTtlDays * 86_400_000).toISOString();
+      db.prepare(`INSERT INTO relay_files (id, name, size, path, token_hash, created_by, created_at, expires_at)
+                  VALUES (?,?,?,?,?,?,?,?)`)
+        .run(id, name, total, filePath, sha256(dlToken), actor, new Date(cfg.nowMs()).toISOString(), expiresAt);
+      const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
+      return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `${relayBase}/api/v1/relay/${id}?token=${dlToken}` });
+    } finally {
+      relayInFlightBytes = Math.max(0, relayInFlightBytes - declared);
     }
-    const expiresAt = new Date(cfg.nowMs() + cfg.relayTtlDays * 86_400_000).toISOString();
-    db.prepare(`INSERT INTO relay_files (id, name, size, path, token_hash, created_by, created_at, expires_at)
-                VALUES (?,?,?,?,?,?,?,?)`)
-      .run(id, name, total, filePath, sha256(dlToken), actor, new Date(cfg.nowMs()).toISOString(), expiresAt);
-    // Ссылка получателю: страница клиента помощи живёт на file:// — относительный
-    // /api/... там становился file:///api/... и файл был мёртв. publicUrl задан —
-    // абсолютный (как у инвайтов); нет — относительный (веб-оператор same-origin
-    // и так работает). Формат и токен не меняются, только base.
-    const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
-    return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `${relayBase}/api/v1/relay/${id}?token=${dlToken}` });
   }
 
   function endSession(sessionId, reason) {
@@ -783,10 +825,31 @@ export function createServer(opts = {}) {
   }
 
   function endOperatorSessions(userId, reason) {
-    for (const [sid, rt] of live) {
-      const joined = [...(rt.opSockets?.values() ?? [])].some((m) => m.userId === userId);
-      if (rt.operatorUserId === userId || joined) endSession(sid, reason);
+    // Волна 0B-13: первичные сеансы пользователя в БД (в т.ч. pending-claim и grace)
+    // завершаем целиком; в чужих multi-op сеансах отключаем только сокеты этого
+    // пользователя (operator-left хосту), завершая сеанс лишь если никого не осталось.
+    const owned = db.prepare("SELECT id FROM sessions WHERE operator_id = ? AND state != 'ended'").all(userId);
+    db.prepare('DELETE FROM session_operators WHERE user_id = ?').run(userId);
+    const toEnd = new Set(owned.map((r) => r.id));
+    for (const [sid, rt] of [...live]) {
+      if (toEnd.has(sid)) continue;
+      if (rt.operatorUserId === userId || rt.opLostUser === userId) {
+        toEnd.add(sid);
+        continue;
+      }
+      let detached = false;
+      for (const [opWs, meta] of [...rt.opSockets]) {
+        if (meta.userId !== userId) continue;
+        detached = true;
+        rt.opSockets.delete(opWs);
+        if (rt.hostWs) send(rt.hostWs, { type: 'operator-left', claimId: meta.claimId ?? null });
+        try { opWs.close(4003, reason); } catch { /* уже закрыт */ }
+        const killTimer = setTimeout(() => { try { opWs.terminate(); } catch { /* уже закрыт */ } }, 1000);
+        killTimer.unref?.();
+      }
+      if (detached && rt.opSockets.size === 0) toEnd.add(sid);
     }
+    for (const sid of toEnd) endSession(sid, reason);
   }
 
   // Обрыв участника: до согласия и при graceMs=0 — fail-closed; в approved даём
@@ -829,10 +892,19 @@ export function createServer(opts = {}) {
     return !!row && ['admin', 'operator'].includes(row.role) && !adminTotpBlocked({ role: row.role, totpEnabled: !!row.totp_enabled });
   }
   function closeRevokedOperators() {
-    for (const rt of live.values()) {
-      for (const [opWs, meta] of rt.opSockets) {
+    for (const [sid, rt] of [...live]) {
+      for (const [opWs, meta] of [...rt.opSockets]) {
         if (meta.guest || !meta.tokenHash || opSocketAuthorized(meta)) continue;
+        // Волна 0B-14: немедленная изоляция сокета без ожидания TCP FIN
+        rt.opSockets.delete(opWs);
+        if (rt.hostWs) send(rt.hostWs, { type: 'operator-left', claimId: meta.claimId ?? null });
         try { opWs.close(4003, 'auth-revoked'); } catch { /* уже закрыт */ }
+        const killTimer = setTimeout(() => { try { opWs.terminate(); } catch { /* уже закрыт */ } }, 1000);
+        killTimer.unref?.();
+        if (rt.opSockets.size === 0) {
+          rt.opLostUser = meta.userId ?? null;
+          participantLost(sid, rt, 'operator');
+        }
       }
     }
   }
@@ -1140,22 +1212,23 @@ export function createServer(opts = {}) {
       }
       let loginDetail = {};
       if (twoFactor) {
-        // код из аутентификатора с replay-защитой (P2-7): шаг 30 с принимается
-        // один раз, повтор (counter <= totp_last_counter) — отказ
+        // код из аутентификатора с атомарной replay-защитой (0B-8): шаг 30 с принимается
+        // ровно один раз даже при параллельных login-запросах
         const given = body.totp.trim();
         const secret = user.totp_secret_enc ? decryptSecret(secretKey, user.totp_secret_enc) : null;
         let codeOk = false;
         if (secret) {
           const counter = matchCounter(secret, given);
           if (counter != null) {
-            if (user.totp_last_counter != null && counter <= user.totp_last_counter) return fail();
-            db.prepare('UPDATE users SET totp_last_counter = ? WHERE id = ?').run(counter, user.id);
+            const upd = db.prepare(
+              'UPDATE users SET totp_last_counter = ? WHERE id = ? AND active = 1 AND totp_enabled = 1 AND (totp_last_counter IS NULL OR totp_last_counter < ?)'
+            ).run(counter, user.id, counter);
+            if (upd.changes !== 1) return fail();
             codeOk = true;
           }
         }
         if (!codeOk) {
-          // иначе — одноразовый резервный код: потребляется только при верном
-          // пароле; хеши — scrypt (P2-6), проверка перебором кодов пользователя
+          // иначе — одноразовый резервный код: потребляется атомарным DELETE (changes === 1)
           const normalized = normalizeBackupCode(given);
           if (normalized) {
             const rows = db.prepare(
@@ -1171,13 +1244,13 @@ export function createServer(opts = {}) {
               }
             }
             if (matchedHash) {
-              db.prepare('DELETE FROM totp_backup_codes WHERE user_id = ? AND code_hash = ?')
+              const del = db.prepare('DELETE FROM totp_backup_codes WHERE user_id = ? AND code_hash = ?')
                 .run(user.id, matchedHash);
-              codeOk = true;
-              // вход по резервному коду видно в журнале: потерян аутентификатор или
-              // утёк пароль вместе с кодом — и сколько кодов осталось (сам код не пишем)
-              const left = db.prepare('SELECT count(*) AS c FROM totp_backup_codes WHERE user_id = ?').get(user.id).c;
-              loginDetail = { backupCode: true, backupLeft: left };
+              if (del.changes === 1) {
+                codeOk = true;
+                const left = db.prepare('SELECT count(*) AS c FROM totp_backup_codes WHERE user_id = ?').get(user.id).c;
+                loginDetail = { backupCode: true, backupLeft: left };
+              }
             } else if (legacy) {
               // честный отказ: старые несолёные коды обесценены; вход по TOTP-коду
               // и перевыпуск (disable → enable) восстанавливают резервные коды
@@ -1220,18 +1293,28 @@ export function createServer(opts = {}) {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       const token = bearer(req);
       if (token) db.prepare('DELETE FROM auth_tokens WHERE token_hash = ?').run(sha256(token));
+      closeRevokedOperators();
       auditLog(db, user.id, 'logout', user.id, {});
       return ok(res, 200, { ok: true });
     }
     if (p === '/auth/password' && req.method === 'PATCH') {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       const locale = pickLocale(req.headers['accept-language']);
+      const clientIp = ip(req);
+      const loginKey = `login:${user.login.trim().toLowerCase()}`;
+      if (!cfg.limits.passwordChange.take(`ip:${clientIp}`) || !cfg.limits.passwordChange.take(`u:${user.id}`) || cfg.limits.loginId.exceeded(loginKey)) {
+        return err(res, 429, 'rate_limited', 'Слишком много попыток смены пароля, попробуйте позже');
+      }
       const { oldPassword, newPassword } = body || {};
-      if (typeof oldPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 8) {
-        return err(res, 400, 'bad_request', 'Проверьте данные: новый пароль — от 8 символов');
+      if (typeof oldPassword !== 'string' || typeof newPassword !== 'string'
+        || !oldPassword || oldPassword.length > 128
+        || newPassword.length < 8 || newPassword.length > 128) {
+        return err(res, 400, 'bad_request', 'Проверьте данные: новый пароль — от 8 до 128 символов');
       }
       const row = db.prepare('SELECT password FROM users WHERE id = ?').get(user.id);
       if (!row || !(await verifyPasswordAsync(oldPassword, row.password))) {
+        cfg.limits.loginId.take(loginKey);
+        auditLog(db, user.id, 'auth.password.deny', user.id, {});
         return err(res, 403, 'wrong_password', t('err.wrong_password', {}, locale));
       }
       db.prepare('UPDATE users SET password = ? WHERE id = ?').run(await hashPasswordAsync(newPassword), user.id);
@@ -1240,6 +1323,7 @@ export function createServer(opts = {}) {
       const current = sha256(bearer(req) ?? '');
       db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND token_hash != ?').run(user.id, current);
       endOperatorSessions(user.id, 'password-changed');
+      closeRevokedOperators();
       auditLog(db, user.id, 'password.change', user.id, {});
       return ok(res, 200, { ok: true });
     }
@@ -1264,12 +1348,21 @@ export function createServer(opts = {}) {
       if (row.totp_enabled) return err(res, 409, 'totp_already', t('err.totp_already', {}, locale));
       const code = typeof body?.code === 'string' ? body.code.trim() : '';
       if (code) {
-        // подтверждение включения первым успешным кодом из аутентификатора
+        // подтверждение включения первым успешным кодом с записью totp_last_counter
+        // и отзывом всех прочих pre-2FA токенов (0B-5, 0B-6)
         const secret = row.totp_secret_enc ? decryptSecret(secretKey, row.totp_secret_enc) : null;
-        if (!secret || !verifyCode(secret, code)) {
+        const counter = secret ? matchCounter(secret, code) : null;
+        if (counter == null) {
           return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
         }
-        db.prepare('UPDATE users SET totp_enabled = 1 WHERE id = ?').run(user.id);
+        const upd = db.prepare(
+          'UPDATE users SET totp_enabled = 1, totp_last_counter = ? WHERE id = ? AND totp_enabled = 0'
+        ).run(counter, user.id);
+        if (upd.changes !== 1) return err(res, 409, 'totp_already', t('err.totp_already', {}, locale));
+        const current = sha256(bearer(req) ?? '');
+        db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND token_hash != ?').run(user.id, current);
+        endOperatorSessions(user.id, 'totp-enabled');
+        closeRevokedOperators();
         auditLog(db, user.id, 'totp.enable', user.id, {});
         return ok(res, 200, { ok: true, enabled: true });
       }
@@ -1295,21 +1388,53 @@ export function createServer(opts = {}) {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       const locale = pickLocale(req.headers['accept-language']);
       const password = body?.password;
-      if (typeof password !== 'string' || !password) {
+      if (typeof password !== 'string' || !password || password.length > 128) {
         return err(res, 400, 'bad_request', t('totp.passwordRequired', {}, locale));
       }
       if (!cfg.limits.totp.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много попыток');
-      const row = db.prepare('SELECT password, totp_enabled FROM users WHERE id = ?').get(user.id);
+      const row = db.prepare('SELECT password, totp_enabled, totp_secret_enc FROM users WHERE id = ?').get(user.id);
       if (!row || !(await verifyPasswordAsync(password, row.password))) {
         return err(res, 403, 'wrong_password', t('err.wrong_password', {}, locale));
       }
       if (!row.totp_enabled) return err(res, 409, 'totp_not_enabled', t('err.totp_not_enabled', {}, locale));
+      // 0B-7: снятие 2FA требует второй фактор (свежий TOTP или одноразовый резервный код)
+      const given = typeof body?.code === 'string'
+        ? body.code.trim()
+        : (typeof body?.totp === 'string' ? body.totp.trim() : '');
+      if (!given) return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
+      let secondOk = false;
+      const secret = row.totp_secret_enc ? decryptSecret(secretKey, row.totp_secret_enc) : null;
+      if (secret) {
+        const counter = matchCounter(secret, given);
+        if (counter != null) {
+          const upd = db.prepare(
+            'UPDATE users SET totp_last_counter = ? WHERE id = ? AND active = 1 AND totp_enabled = 1 AND (totp_last_counter IS NULL OR totp_last_counter < ?)'
+          ).run(counter, user.id, counter);
+          if (upd.changes === 1) secondOk = true;
+        }
+      }
+      if (!secondOk) {
+        const normalized = normalizeBackupCode(given);
+        if (normalized) {
+          const rows = db.prepare('SELECT code_hash FROM totp_backup_codes WHERE user_id = ?').all(user.id);
+          let matchedHash = null;
+          for (const { code_hash: h } of rows) {
+            if (h.startsWith('s1$') && await verifyPasswordAsync(normalized, h)) { matchedHash = h; break; }
+          }
+          if (matchedHash) {
+            const del = db.prepare('DELETE FROM totp_backup_codes WHERE user_id = ? AND code_hash = ?').run(user.id, matchedHash);
+            if (del.changes === 1) secondOk = true;
+          }
+        }
+      }
+      if (!secondOk) return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
       db.prepare('UPDATE users SET totp_secret_enc = NULL, totp_enabled = 0, totp_last_counter = NULL WHERE id = ?').run(user.id);
       db.prepare('DELETE FROM totp_backup_codes WHERE user_id = ?').run(user.id);
       // второй фактор снят: прочие токены умирают (как при смене пароля), текущий остаётся
       const current = sha256(bearer(req) ?? '');
       db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND token_hash != ?').run(user.id, current);
       endOperatorSessions(user.id, 'totp-disabled');
+      closeRevokedOperators();
       auditLog(db, user.id, 'totp.disable', user.id, {});
       return ok(res, 200, { ok: true, enabled: false });
     }
@@ -1345,6 +1470,9 @@ export function createServer(opts = {}) {
       if (role !== undefined && role !== target.role) {
         db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
         auditLog(db, user.id, 'member.role', target.id, { role });
+        // 0B-14: понижение до auditor или смена роли немедленно вытесняет активные WS
+        if (role === 'auditor') endOperatorSessions(target.id, 'operator-revoked');
+        closeRevokedOperators();
       }
       if (active !== undefined && !!active !== !!target.active) {
         db.prepare('UPDATE users SET active = ? WHERE id = ?').run(active ? 1 : 0, target.id);
@@ -1352,6 +1480,7 @@ export function createServer(opts = {}) {
         if (!active) {
           db.prepare('DELETE FROM auth_tokens WHERE user_id = ?').run(target.id);
           endOperatorSessions(target.id, 'operator-revoked');
+          closeRevokedOperators();
         }
       }
       const u = db.prepare('SELECT id, login, name, role, active FROM users WHERE id = ?').get(target.id);
@@ -1674,13 +1803,15 @@ export function createServer(opts = {}) {
       // обходила потолок и выедала живые слоты сервера (ревью 11.12 SRV-03)
       const waiting = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state IN ('waiting','pending-consent')").get(clientIp).c;
       if (waiting >= 3) return err(res, 429, 'rate_limited', 'Слишком много активных запросов, попробуйте позже');
-      // Закреплённый ID ПК (просьба владельца, приёмка 02.10): клиент один раз
-      // генерирует 9-значный hostId (settings.json) и шлёт его с каждым сеансом;
-      // пароль клиент тоже генерирует сам — на запуск приложения (ротация при
-      // перезапуске). Без hostId — прежнее поведение (серверные генерации).
+      // Закреплённый ID ПК (0B-2): защищён host_identities (hostSecret) и/или previousHostToken.
       const hostIdRaw = typeof body?.hostId === 'string' ? body.hostId.trim() : '';
       const hostId = /^\d{9}$/.test(hostIdRaw) ? hostIdRaw : null;
       if (hostIdRaw && !hostId) return err(res, 400, 'bad_host_id', 'hostId должен быть 9-значным числом');
+      const hostSecret = typeof body?.hostSecret === 'string' ? body.hostSecret : '';
+      if (hostSecret && (hostSecret.length < 16 || hostSecret.length > 256)) {
+        return err(res, 400, 'bad_request', 'Некорректный секрет идентификатора');
+      }
+      const previousHostToken = typeof body?.previousHostToken === 'string' ? body.previousHostToken : '';
       const clientPassword = typeof body?.password === 'string' ? body.password : '';
       if (clientPassword && (clientPassword.length < 8 || clientPassword.length > 128)) {
         return err(res, 400, 'bad_password', 'Пароль должен быть от 8 до 128 символов');
@@ -1689,13 +1820,41 @@ export function createServer(opts = {}) {
       // ADR 0042: ровно 2 пути — по ссылке (с подтверждением) и по ID+паролю
       // (вход сразу при autoApprovePassword: true). Голый ID без пароля отключён.
       const autoApprovePassword = body?.autoApprovePassword === true;
-      // Живой сеанс этого же ПК (прошлый запуск без корректного завершения):
-      // честно завершаем с причиной superseded — закреплённый ID один, сеанс один.
-      const stale = db.prepare("SELECT id FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC").all(hostId ?? '\u0000');
+      let stale = [];
+      let bindHostSecret = false;
+      if (hostId) {
+        const ident = db.prepare('SELECT owner_hash FROM host_identities WHERE host_id = ?').get(hostId);
+        stale = db.prepare("SELECT id, host_token_hash FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC").all(hostId);
+        if (ident) {
+          if (!hostSecret || !hashEq(ident.owner_hash, hostSecret)) {
+            return err(res, 403, 'host_id_mismatch', 'Идентификатор закреплён за другим компьютером');
+          }
+          bindHostSecret = true;
+        } else {
+          if (stale.length > 0) {
+            const proved = Boolean(previousHostToken && stale.some((row) => hashEq(row.host_token_hash, previousHostToken)));
+            if (!proved) {
+              return err(res, 409, 'host_id_active', 'Идентификатор уже используется активным сеансом');
+            }
+          }
+          if (hostSecret) bindHostSecret = true;
+        }
+      }
+      // 0B-4: учитываем и waiting/pending-consent (<=3), и все не-ended (вкл. approved, <=maxActiveSessionsPerIp)
+      const activeFromIp = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state != 'ended'").get(clientIp).c;
+      const netActiveFromIp = Math.max(0, activeFromIp - stale.length);
+      if (netActiveFromIp >= cfg.maxActiveSessionsPerIp) {
+        return err(res, 429, 'rate_limited', 'Слишком много активных сеансов с вашего адреса, попробуйте позже');
+      }
       for (const row of stale) endSession(row.id, 'superseded');
       const id = newSessionId(db);
       const hostToken = newToken();
       const now = new Date().toISOString();
+      if (hostId && bindHostSecret) {
+        db.prepare(`INSERT INTO host_identities (host_id, owner_hash, updated_at) VALUES (?,?,?)
+                    ON CONFLICT(host_id) DO UPDATE SET owner_hash = excluded.owner_hash, updated_at = excluded.updated_at`)
+          .run(hostId, sha256(hostSecret), now);
+      }
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
       db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id, allow_id_only, auto_approve_password)
                   VALUES (?,?,?,'waiting',?,?,?,?,0,?)`)
@@ -1713,6 +1872,10 @@ export function createServer(opts = {}) {
     if (m && req.method === 'PATCH') {
       const s = hostTokenSession(req);
       if (!s || s.id !== m[1] || s.machine_id) return err(res, 403, 'forbidden', 'Менять политику может только владелец сеанса');
+      // 0B-16: лимит до scrypt hashPasswordAsync по IP и сеансу
+      if (!cfg.limits.sessionPolicy.take(`ip:${ip(req)}`) || !cfg.limits.sessionPolicy.take(`sid:${s.id}`)) {
+        return err(res, 429, 'rate_limited', 'Слишком много запросов на смену политики');
+      }
       const hasAllow = body?.allowIdOnly !== undefined;
       const hasPassword = body?.password !== undefined;
       if (!hasAllow && !hasPassword) return err(res, 400, 'bad_request', 'Не переданы поля для обновления');
@@ -2024,7 +2187,15 @@ export function createServer(opts = {}) {
       return ok(res, 200, { ok: true });
     }
     if (p === '/rtc-config' && req.method === 'GET') {
-      const s = hostTokenSession(req);
+      if (!cfg.limits.rtcConfig.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много запросов');
+      // 0B-11: hostToken принимается только для approved-сеанса с живым lease (не waiting!)
+      const rawHost = hostTokenSession(req);
+      const nowIso = new Date().toISOString();
+      let s = rawHost && rawHost.state === 'approved' && rawHost.lease_expires_at > nowIso ? rawHost : null;
+      if (s?.machine_id) {
+        const mach = machinesStore.get(s.machine_id);
+        if (!mach || mach.revoked_at) s = null;
+      }
       const u = s ? null : authUser(req);
       const guest = !s && !u && guestSession(bearer(req))?.state === 'approved';
       if (!s && !u && !guest) return err(res, 401, 'unauthorized', 'Требуется авторизация');
@@ -2033,8 +2204,9 @@ export function createServer(opts = {}) {
       // куда auditor тоже не допущен, и не раздаёт ему TURN-креденшелы.
       if (u && u.role === 'auditor') return err(res, 403, 'forbidden', 'Недостаточно прав');
       const iceServers = [];
-      // Guests only receive ephemeral TURN credentials.
-      if (cfg.turnUrls && (!guest || cfg.turnSecret)) {
+      const isGuestSide = guest || Boolean(s && guestGrants.has(s.id));
+      // Гостевой стороне и анонимам статический turnPassword никогда не отдаём — только эфемерный HMAC.
+      if (cfg.turnUrls && (!isGuestSide || cfg.turnSecret)) {
         // + IP-вариант каждого hostname-адреса (см. turnUrlVariants): клиентский
         // DNS при старте WebRTC флапает — ICE не должен зависеть от резолва
         const urls = (await Promise.all(
@@ -2049,7 +2221,7 @@ export function createServer(opts = {}) {
           const credential = crypto.createHmac('sha1', cfg.turnSecret).update(username).digest('base64');
           iceServers.push({ urls, username, credential });
         } else {
-          // без ENOT_TURN_SECRET — прежнее статическое поведение
+          // без ENOT_TURN_SECRET — прежнее статическое поведение только для авторизованных сеансов/операторов
           iceServers.push({ urls, username: cfg.turnUsername, credential: cfg.turnPassword });
         }
       }
@@ -2071,6 +2243,16 @@ export function createServer(opts = {}) {
       }
       if (events !== undefined && events !== null && events.some((e) => typeof e !== 'string')) {
         return err(res, 400, 'bad_request', 'Список событий должен быть массивом строк');
+      }
+      const rawUrl = String(url ?? '').trim();
+      if (rawUrl && secretKey && String(secret ?? '')) {
+        let parsed = null;
+        try { parsed = new URL(rawUrl); } catch { /* configure вернёт bad_url */ }
+        if (parsed && ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) {
+          if (!(await webhooks.verifyUrl(rawUrl))) {
+            return err(res, 400, 'blocked_host', WEBHOOK_ERR_TEXT.blocked_host);
+          }
+        }
       }
       const r = webhooks.configure(url, secret, events ?? null);
       if (!r.ok) return err(res, 400, r.error, WEBHOOK_ERR_TEXT[r.error] || 'Некорректные настройки');
@@ -2785,6 +2967,15 @@ export function createServer(opts = {}) {
     let role = null;
     let authed = false;
     let userId = null; // id оператора после успешной аутентификации
+    // 0B-15: per-socket счётчики сигналинга (флуд от opB не отключает hostWs и opA)
+    let sigCount = 0;
+    let sigReset = 0;
+    const takeSignalSlot = () => {
+      const nowSig = Date.now();
+      if (nowSig > sigReset) { sigReset = nowSig + SIGNAL_WINDOW_MS; sigCount = 0; }
+      sigCount += 1;
+      return sigCount <= SIGNAL_MAX;
+    };
     // превышение maxPayload и сетевые сбои приходят ошибкой; ws сам закрывает 1009
     ws.on('error', () => {});
     const authTimer = setTimeout(() => { if (!authed) ws.close(4001, 'auth-timeout'); }, cfg.authTimeoutMs);
@@ -2814,208 +3005,191 @@ export function createServer(opts = {}) {
     });
 
     ws.on('message', (raw) => {
-      if (authed) return handleMessage(ws, raw);
-      let msg;
-      try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
-      if (!msg || msg.type !== 'auth') return ws.close(4002, 'auth-first');
-      const now = new Date().toISOString();
-      const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(String(msg.sessionId ?? ''));
-      if (!s || s.state === 'ended') {
-        return ws.close(4003, 'invalid-session');
-      }
-      if (msg.role === 'host') {
-        // оба — hex-дайджесты sha256 равной длины; timingSafe как в релее (замечание 10.10)
-        const digest = typeof msg.token === 'string' ? Buffer.from(sha256(msg.token)) : null;
-        const stored = Buffer.from(s.host_token_hash);
-        if (!digest || digest.length !== stored.length || !crypto.timingSafeEqual(digest, stored)) {
+      try {
+        if (authed) return handleMessage(ws, raw);
+        let msg;
+        try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
+        if (!msg || typeof msg !== 'object' || msg.type !== 'auth') return ws.close(4002, 'auth-first');
+        // 0B-1: строгая проверка типов до String()/шаблона — {toString:null} не роняет процесс
+        if (typeof msg.sessionId !== 'string' || !msg.sessionId || msg.sessionId.length > 64) {
+          return ws.close(4002, 'bad-message');
+        }
+        if (typeof msg.token !== 'string' || !msg.token || msg.token.length > 512) {
+          return ws.close(4002, 'bad-message');
+        }
+        if (msg.role === 'operator' && (typeof msg.claimId !== 'string' || !msg.claimId || msg.claimId.length > 128)) {
+          return ws.close(4002, 'bad-message');
+        }
+        const now = new Date().toISOString();
+        const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(msg.sessionId);
+        if (!s || s.state === 'ended') {
           return ws.close(4003, 'invalid-session');
         }
-        // машинный сеанс отозванной (или удалённой) машины хост больше не открывает (ревью 1.13)
-        if (s.machine_id) {
-          const mach = machinesStore.get(s.machine_id);
-          if (!mach || mach.revoked_at) return ws.close(4003, 'invalid-session');
-        }
-        const existingRt = live.get(s.id);
-        // №13b (ревью GLM-5.3 v0.4.4): в approved лизинг — не судья входа, ПОКА
-        // сеанс жив: и в объявленном грейсе, и в зазоре «лизинг истёк, свипер
-        // ещё не объявил» (≥heartbeatMs + тик) ретрай принимается — иначе
-        // вернувшийся клиент получал здесь 4003 («сеанса нет») и по контракту
-        // сдавался навсегда при живом сеансе. Fail-closed (graceMs=0) и
-        // не-approved — как раньше.
-        const inGrace = cfg.graceMs > 0 && (
-          s.state === 'approved' ||
-          (existingRt?.hostLostAt != null && Date.now() - existingRt.hostLostAt <= cfg.graceMs)
-        );
-        if (s.lease_expires_at <= now && !inGrace) return ws.close(4003, 'invalid-session');
-        role = 'host';
-      } else if (msg.role === 'operator') {
-        const guest = guestSession(msg.token, s);
-        if (guest) {
-          if (msg.claimId !== s.claim_id) return ws.close(4003, 'invalid-session');
-          role = 'operator';
-          userId = guestOperator(s.claim_id).id;
+        if (msg.role === 'host') {
+          // оба — hex-дайджесты sha256 равной длины; timingSafe как в релее (замечание 10.10)
+          const digest = Buffer.from(sha256(msg.token));
+          const stored = Buffer.from(s.host_token_hash);
+          if (digest.length !== stored.length || !crypto.timingSafeEqual(digest, stored)) {
+            return ws.close(4003, 'invalid-session');
+          }
+          // машинный сеанс отозванной (или удалённой) машины хост больше не открывает (ревью 1.13)
+          if (s.machine_id) {
+            const mach = machinesStore.get(s.machine_id);
+            if (!mach || mach.revoked_at) return ws.close(4003, 'invalid-session');
+          }
+          const existingRt = live.get(s.id);
+          const inGrace = cfg.graceMs > 0 && (
+            s.state === 'approved' ||
+            (existingRt?.hostLostAt != null && Date.now() - existingRt.hostLostAt <= cfg.graceMs)
+          );
+          if (s.lease_expires_at <= now && !inGrace) return ws.close(4003, 'invalid-session');
+          role = 'host';
+        } else if (msg.role === 'operator') {
+          if (typeof msg.claimId !== 'string' || !msg.claimId || msg.claimId.length > 128) {
+            return ws.close(4002, 'bad-message');
+          }
+          const guest = guestSession(msg.token, s);
+          if (guest) {
+            if (msg.claimId !== s.claim_id) return ws.close(4003, 'invalid-session');
+            role = 'operator';
+            userId = guestOperator(s.claim_id).id;
+          } else {
+            const u = authUser({ headers: { authorization: `Bearer ${msg.token}` }, socket: { remoteAddress: '' } });
+            if (!u || !['admin', 'operator'].includes(u.role)) return ws.close(4003, 'invalid-session');
+            if (adminTotpBlocked(u)) return ws.close(4003, 'totp-setup-required');
+            const joinedOp = db.prepare(
+              'SELECT 1 FROM session_operators WHERE session_id = ? AND user_id = ? AND claim_id = ?'
+            ).get(s.id, u.id, msg.claimId);
+            const isPrimaryOp = msg.claimId === s.claim_id && s.operator_id === u.id;
+            if (!isPrimaryOp && !joinedOp) return ws.close(4003, 'invalid-session');
+            if (!['pending-consent', 'approved'].includes(s.state)) return ws.close(4003, 'invalid-session');
+            role = 'operator';
+            userId = u.id;
+          }
         } else {
-          const u = authUser({ headers: { authorization: `Bearer ${msg.token}` }, socket: { remoteAddress: '' } });
-          if (!u || !['admin', 'operator'].includes(u.role)) return ws.close(4003, 'invalid-session');
-          if (adminTotpBlocked(u)) return ws.close(4003, 'totp-setup-required');
-          const joinedOp = db.prepare(
-            'SELECT 1 FROM session_operators WHERE session_id = ? AND user_id = ? AND claim_id = ?'
-          ).get(s.id, u.id, String(msg.claimId ?? ''));
-          const isPrimaryOp = msg.claimId === s.claim_id && s.operator_id === u.id;
-          if (!isPrimaryOp && !joinedOp) return ws.close(4003, 'invalid-session');
-          if (!['pending-consent', 'approved'].includes(s.state)) return ws.close(4003, 'invalid-session');
-          role = 'operator';
-          userId = u.id;
+          return ws.close(4002, 'auth-first');
         }
-      } else {
-        return ws.close(4002, 'auth-first');
-      }
-      // один сокет на хоста; операторов может быть несколько (v0.4.0) —
-      // повторный вход того же пользователя заменяет его старый сокет
-      let rt = live.get(s.id);
-      if (rt && msg.role === 'host' && rt.hostWs) {
-        return ws.close(4004, 'duplicate-socket');
-      }
-      if (rt && msg.role === 'operator') {
-        for (const [oldWs, meta] of rt.opSockets) {
-          if (meta.userId === userId) { try { oldWs.close(4000, 'replaced'); } catch { /* уже закрыт */ } rt.opSockets.delete(oldWs); }
+        // один сокет на хоста; операторов может быть несколько (v0.4.0) —
+        // повторный вход того же пользователя заменяет его старый сокет
+        let rt = live.get(s.id);
+        if (rt && msg.role === 'host' && rt.hostWs) {
+          return ws.close(4004, 'duplicate-socket');
         }
-      }
-      if (!rt && live.size >= cfg.maxSessions) {
-        // переподключения своих не блокируем — только новые сеансы при перегрузке
-        return ws.close(4005, 'server-busy');
-      }
-      if (!rt) {
-        rt = { hostWs: null, opSockets: new Map(), operatorUserId: null, sigCount: 0, sigReset: 0, hostLostAt: null, opLostAt: null, opLostUser: null, lastBeat: 0, termActive: false, hostPingAt: null, hostPingCount: 0, hbCount: 0, hbReset: 0 };
-        live.set(s.id, rt);
-      }
-      let resumed;
-      if (msg.role === 'host') {
-        resumed = rt.hostLostAt != null; // переподключение в грейсе
-        rt.hostLostAt = null;
-        rt.hostPingAt = null;
-        rt.hostWs = ws;
-        // живой хост отвечает на пинги автоматически (ws делает это сам):
-        // не ответил — сокет «тихо мёртв» (обрыв сети без close), свипер закроет.
-        // Guard по hostWs: pong заменённого сокета не должен трогать состояние
-        ws.on('pong', () => { if (rt.hostWs === ws) rt.hostPingAt = null; });
-        db.prepare('UPDATE sessions SET lease_expires_at = ? WHERE id = ?')
-          .run(new Date(Date.now() + cfg.leaseMs).toISOString(), s.id);
-      } else {
-        // «Вернулся» = в грейсе потерян ИМЕННО ЭТОТ пользователь (ревью 04.10
-        // F2: глобальный opLostAt от чужой утраты делал fresh-оператора B
-        // «вернувшимся» без реплея offer — видео у B не появлялось никогда)
-        resumed = rt.opLostAt != null && rt.opLostUser === userId;
-        rt.opLostAt = null;
-        const grant = guestGrants.get(s.id);
-        const guest = Boolean(grant && grant.claimId === msg.claimId);
-        rt.opSockets.set(ws, { userId, claimId: msg.claimId, tokenHash: sha256(String(msg.token)), guest });
-        if (guest && grant.attachBy !== null) {
-          grant.attachBy = null;
-          auditLog(db, null, 'session.claim', s.id, {
-            guest: true,
-            ...(grant.mode ? { mode: grant.mode } : {}),
-            ...(grant.autoApprove ? { autoApproved: true } : {}),
-          });
-          if (rt.hostWs?.readyState === 1) {
-            send(rt.hostWs, {
-              type: 'claim', claimId: s.claim_id,
-              operator: guestOperator(s.claim_id, grant.callerName),
+        if (rt && msg.role === 'operator') {
+          for (const [oldWs, meta] of rt.opSockets) {
+            if (meta.userId === userId) { try { oldWs.close(4000, 'replaced'); } catch { /* уже закрыт */ } rt.opSockets.delete(oldWs); }
+          }
+        }
+        if (!rt && live.size >= cfg.maxSessions) {
+          // переподключения своих не блокируем — только новые сеансы при перегрузке
+          return ws.close(4005, 'server-busy');
+        }
+        if (!rt) {
+          rt = { hostWs: null, opSockets: new Map(), operatorUserId: null, hostLostAt: null, opLostAt: null, opLostUser: null, lastBeat: 0, termActive: false, hostPingAt: null, hostPingCount: 0, hbCount: 0, hbReset: 0 };
+          live.set(s.id, rt);
+        }
+        let resumed;
+        if (msg.role === 'host') {
+          resumed = rt.hostLostAt != null; // переподключение в грейсе
+          rt.hostLostAt = null;
+          rt.hostPingAt = null;
+          rt.hostWs = ws;
+          ws.on('pong', () => { if (rt.hostWs === ws) rt.hostPingAt = null; });
+          db.prepare('UPDATE sessions SET lease_expires_at = ? WHERE id = ?')
+            .run(new Date(Date.now() + cfg.leaseMs).toISOString(), s.id);
+        } else {
+          resumed = rt.opLostAt != null && rt.opLostUser === userId;
+          rt.opLostAt = null;
+          const grant = guestGrants.get(s.id);
+          const guest = Boolean(grant && grant.claimId === msg.claimId);
+          if (!guest && s.operator_id === userId) rt.operatorUserId = userId;
+          rt.opSockets.set(ws, { userId, claimId: msg.claimId, tokenHash: sha256(msg.token), guest });
+          if (guest && grant.attachBy !== null) {
+            grant.attachBy = null;
+            auditLog(db, null, 'session.claim', s.id, {
+              guest: true,
               ...(grant.mode ? { mode: grant.mode } : {}),
               ...(grant.autoApprove ? { autoApproved: true } : {}),
             });
-            rt.hostClaimNotified = true;
-          }
-          // ADR 0042: гость с верным ID+паролем при autoApprovePassword у хоста
-          // одобряется мгновенно при подключении к WS (по ссылке autoApprove=false всегда).
-          if (grant.autoApprove) {
-            const r = db.prepare("UPDATE sessions SET state='approved' WHERE id = ? AND state = 'pending-consent'").run(s.id);
-            if (r.changes === 1) {
-              pendingClaimMeta.delete(s.id);
-              auditLog(db, null, 'session.approve', s.id, { host: false, guest: true, via: 'password', claimId: s.claim_id });
-              webhooks.emit('session.started', {
-                sessionId: s.id, operatorId: s.operator_id, machineId: s.machine_id, contactId: s.contact_id,
+            if (rt.hostWs?.readyState === 1) {
+              send(rt.hostWs, {
+                type: 'claim', claimId: s.claim_id,
+                operator: guestOperator(s.claim_id, grant.callerName),
+                ...(grant.mode ? { mode: grant.mode } : {}),
+                ...(grant.autoApprove ? { autoApproved: true } : {}),
               });
-              if (rt.hostWs?.readyState === 1) send(rt.hostWs, { type: 'approved', claimId: s.claim_id });
+              rt.hostClaimNotified = true;
+            }
+            // ADR 0042: гость с верным ID+паролем при autoApprovePassword у хоста
+            // одобряется мгновенно при подключении к WS (по ссылке autoApprove=false всегда).
+            if (grant.autoApprove) {
+              const r = db.prepare("UPDATE sessions SET state='approved' WHERE id = ? AND state = 'pending-consent'").run(s.id);
+              if (r.changes === 1) {
+                pendingClaimMeta.delete(s.id);
+                auditLog(db, null, 'session.approve', s.id, { host: false, guest: true, via: 'password', claimId: s.claim_id });
+                webhooks.emit('session.started', {
+                  sessionId: s.id, operatorId: s.operator_id, machineId: s.machine_id, contactId: s.contact_id,
+                });
+                if (rt.hostWs?.readyState === 1) send(rt.hostWs, { type: 'approved', claimId: s.claim_id });
+              }
             }
           }
-        }
-        // Мультиоператор: хост поднимает ПЕРСОНАЛЬНЫЙ pc на каждое присоединение
-        // (offer адресуется по claimId). Сообщаем и при WS-(пере)подключении, не
-        // только при claim-approve: reconnect оператора = новый attach.
-        if (rt.hostWs) {
-          const op = guest ? guestOperator(msg.claimId, grant?.callerName) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(userId);
-          if (op) send(rt.hostWs, { type: 'operator-joined', claimId: msg.claimId, operator: op });
-        }
-      }
-      session = s;
-      authed = true;
-      clearTimeout(authTimer);
-      const fresh = db.prepare('SELECT state, claim_id, operator_id, machine_id, auto_approve_password FROM sessions WHERE id = ?').get(s.id);
-      // graceMs наружу: клиенты держат своё грейс-окно равным серверному
-      // (ENOT_GRACE_MS), вместо захардкоженных 30 с (ревью 28.09)
-      send(ws, { type: 'ready', sessionId: s.id, role, state: fresh.state, graceMs: cfg.graceMs });
-      const pendingGuest = guestGrants.get(s.id);
-      if (role === 'host' && fresh.state === 'pending-consent' && fresh.claim_id && (!pendingGuest || pendingGuest.attachBy === null)) {
-        const op = pendingGuest ? guestOperator(fresh.claim_id, pendingGuest.callerName) : db.prepare('SELECT id, name FROM users WHERE id = ?').get(fresh.operator_id);
-        // ADR 0037 (Р5): машине — причина подключения для сообщения человеку за
-        // компьютером. Берётся из записи machine.claim (пишется всегда, ADR 0034).
-        let reason;
-        if (fresh.machine_id) {
-          const row = db.prepare("SELECT detail FROM audit WHERE action = 'machine.claim' AND target_id = ? ORDER BY id DESC LIMIT 1").get(s.id);
-          try { reason = typeof JSON.parse(row?.detail ?? '{}').reason === 'string' ? JSON.parse(row.detail).reason.slice(0, 200) : undefined; } catch { reason = undefined; }
-        }
-        const pendingMeta = pendingClaimMeta.get(s.id);
-        send(ws, {
-          type: 'claim', claimId: fresh.claim_id, operator: op,
-          ...(reason ? { reason } : {}),
-          ...(pendingGuest?.mode ? { mode: pendingGuest.mode } : pendingMeta?.mode ? { mode: pendingMeta.mode } : {}),
-        });
-        rt.hostClaimNotified = true;
-      }
-      if (role === 'host' && fresh.state === 'approved') {
-        // Ревью P1-3: если авто-одобрение по паролю случилось, пока WS хоста ещё
-        // не подключился или переподключался, реплеим claim(autoApproved:true) до approved,
-        // чтобы хост показал ОС-уведомление, имя подключившегося и гостевой статус.
-        if (!rt.hostClaimNotified && !fresh.machine_id && (fresh.auto_approve_password ?? 0) === 1 && fresh.claim_id) {
-          const op = pendingGuest
-            ? guestOperator(fresh.claim_id, pendingGuest.callerName)
-            : (fresh.operator_id ? db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(fresh.operator_id) : null);
-          if (op) {
-            send(ws, { type: 'claim', claimId: fresh.claim_id, operator: op, mode: 'password', autoApproved: true });
-            rt.hostClaimNotified = true;
+          if (rt.hostWs) {
+            const op = guest ? guestOperator(msg.claimId, grant?.callerName) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(userId);
+            if (op) send(rt.hostWs, { type: 'operator-joined', claimId: msg.claimId, operator: op });
           }
         }
-        // replay после переподключения: ворота ввода открывает только реальный approved
-        send(ws, { type: 'approved', claimId: fresh.claim_id });
-        // Осиротевший approved-сеанс без подключённых операторов (например, после
-        // перезапуска сервера или обрыва оператора до создания rt): взводим грейс,
-        // иначе хост бесконечно продлевает lease без помощника (находка 23.12).
-        if (cfg.graceMs > 0 && rt.opSockets.size === 0 && rt.opLostAt == null) {
-          rt.opLostAt = Date.now();
+        session = s;
+        authed = true;
+        clearTimeout(authTimer);
+        const fresh = db.prepare('SELECT state, claim_id, operator_id, machine_id, auto_approve_password FROM sessions WHERE id = ?').get(s.id);
+        send(ws, { type: 'ready', sessionId: s.id, role, state: fresh.state, graceMs: cfg.graceMs });
+        const pendingGuest = guestGrants.get(s.id);
+        if (role === 'host' && fresh.state === 'pending-consent' && fresh.claim_id && (!pendingGuest || pendingGuest.attachBy === null)) {
+          const op = pendingGuest ? guestOperator(fresh.claim_id, pendingGuest.callerName) : db.prepare('SELECT id, name FROM users WHERE id = ?').get(fresh.operator_id);
+          let reason;
+          if (fresh.machine_id) {
+            const row = db.prepare("SELECT detail FROM audit WHERE action = 'machine.claim' AND target_id = ? ORDER BY id DESC LIMIT 1").get(s.id);
+            try { reason = typeof JSON.parse(row?.detail ?? '{}').reason === 'string' ? JSON.parse(row.detail).reason.slice(0, 200) : undefined; } catch { reason = undefined; }
+          }
+          const pendingMeta = pendingClaimMeta.get(s.id);
+          send(ws, {
+            type: 'claim', claimId: fresh.claim_id, operator: op,
+            ...(reason ? { reason } : {}),
+            ...(pendingGuest?.mode ? { mode: pendingGuest.mode } : pendingMeta?.mode ? { mode: pendingMeta.mode } : {}),
+          });
+          rt.hostClaimNotified = true;
         }
-        // Мультиоператор (модель RustDesk): хост после обрыва сигналинга должен
-        // знать ВСЕХ присоединённых операторов — каждому он поднимет свой pc
-        // (offer адресуется). Без этого оператор, зацепившийся в окно обрыва,
-        // оставался бы без видео навсегда.
-        for (const ent of rt.opSockets.values()) {
-          const op = ent.guest ? guestOperator(ent.claimId, pendingGuest?.callerName) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(ent.userId);
-          if (op) send(ws, { type: 'operator-joined', claimId: ent.claimId, operator: op });
+        if (role === 'host' && fresh.state === 'approved') {
+          if (!rt.hostClaimNotified && !fresh.machine_id && (fresh.auto_approve_password ?? 0) === 1 && fresh.claim_id) {
+            const op = pendingGuest
+              ? guestOperator(fresh.claim_id, pendingGuest.callerName)
+              : (fresh.operator_id ? db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(fresh.operator_id) : null);
+            if (op) {
+              send(ws, { type: 'claim', claimId: fresh.claim_id, operator: op, mode: 'password', autoApproved: true });
+              rt.hostClaimNotified = true;
+            }
+          }
+          send(ws, { type: 'approved', claimId: fresh.claim_id });
+          if (cfg.graceMs > 0 && rt.opSockets.size === 0 && rt.opLostAt == null) {
+            rt.opLostAt = Date.now();
+          }
+          for (const ent of rt.opSockets.values()) {
+            const op = ent.guest ? guestOperator(ent.claimId, pendingGuest?.callerName) : db.prepare('SELECT id, name, login FROM users WHERE id = ?').get(ent.userId);
+            if (op) send(ws, { type: 'operator-joined', claimId: ent.claimId, operator: op });
+          }
         }
-      }
-      if (role === 'operator' && fresh.state === 'approved') {
-        send(ws, { type: 'approved', claimId: msg.claimId });
-        // offer приходит АДРЕСОВАННО от хоста (host → attachOperator → offer c
-        // to:claimId): реплей не нужен и невозможен — у каждого оператора свой pc
-      }
-      if (resumed) {
-        send(rt.hostWs, { type: 'resumed' });
-        for (const opWs of rt.opSockets.keys()) {
-          // №15 (ревью v0.4.4): оператор, вернувшийся в грейсе, не должен видеть
-          // «Подключено», пока хост ещё потерян, — ему peer-reconnecting (взводит
-          // rtc-hold оператора), а не resumed
-          send(opWs, rt.hostLostAt != null ? { type: 'peer-reconnecting', role: 'host' } : { type: 'resumed' });
+        if (role === 'operator' && fresh.state === 'approved') {
+          send(ws, { type: 'approved', claimId: msg.claimId });
         }
+        if (resumed) {
+          send(rt.hostWs, { type: 'resumed' });
+          for (const opWs of rt.opSockets.keys()) {
+            send(opWs, rt.hostLostAt != null ? { type: 'peer-reconnecting', role: 'host' } : { type: 'resumed' });
+          }
+        }
+      } catch {
+        try { ws.close(4002, 'bad-message'); } catch { /* уже закрыт */ }
       }
     });
 
@@ -3120,18 +3294,12 @@ export function createServer(opts = {}) {
         if (role !== 'host' && role !== 'operator') return ws.close(4002, 'bad-message');
         const rt = live.get(s.id);
         if (!rt) return;
-        const nowFl = Date.now();
-        if (nowFl > rt.sigReset) { rt.sigReset = nowFl + SIGNAL_WINDOW_MS; rt.sigCount = 0; }
-        rt.sigCount += 1;
-        if (rt.sigCount > SIGNAL_MAX) return ws.close(1008, 'slow-consumer');
+        if (!takeSignalSlot()) return ws.close(1008, 'slow-consumer');
         const isHost = role === 'host' && rt.hostWs === ws;
         if (!isHost && !rt.opSockets?.has(ws)) return ws.close(4002, 'bad-message');
         if (guestGrants.has(s.id) && (s.state !== 'approved' || !isHost)) return;
         const name = typeof msg.name === 'string' ? msg.name.slice(0, 120) : '';
         const size = Number.isInteger(msg.size) && msg.size > 0 && msg.size <= 200 * 1024 * 1024 ? msg.size : 0;
-        // Ссылка релея: относительный путь ИЛИ абсолютный от publicUrl — upload
-        // при заданном publicUrl отдаёт абсолютную (file://-фикс страницы клиента
-        // помощи), отправители возвращают серверу то, что он сам выдал.
         const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
         const isRelayUrl = (u) => u.startsWith('/api/v1/relay/') ||
           (relayBase !== '' && u.startsWith(`${relayBase}/api/v1/relay/`));
@@ -3142,19 +3310,12 @@ export function createServer(opts = {}) {
         else send(rt.hostWs, out);
         return;
       }
-      // idle-warning/clear (v0.5): хост предупреждает операторов о скором
-      // завершении по таймауту бездействия ввода и снимает баннер при
-      // возобновлении. Только хост, только approved, rate-limit общий с
-      // сигнальными сообщениями (SIGNAL_MAX).
       if (msg.type === 'idle-clear') {
         if (role !== 'host') return ws.close(4002, 'bad-message');
         const rt = live.get(s.id);
         const isHost = role === 'host' && rt?.hostWs === ws;
         if (!isHost || s.state !== 'approved') return;
-        const nowIc = Date.now();
-        if (nowIc > rt.sigReset) { rt.sigReset = nowIc + SIGNAL_WINDOW_MS; rt.sigCount = 0; }
-        rt.sigCount += 1;
-        if (rt.sigCount > SIGNAL_MAX) return ws.close(1008, 'slow-consumer');
+        if (!takeSignalSlot()) return ws.close(1008, 'slow-consumer');
         const out = { type: 'idle-clear' };
         for (const opWs of rt.opSockets.keys()) send(opWs, out);
         return;
@@ -3164,28 +3325,19 @@ export function createServer(opts = {}) {
         const rt = live.get(s.id);
         const isHost = role === 'host' && rt?.hostWs === ws;
         if (!isHost || s.state !== 'approved') return;
-        const nowIw = Date.now();
-        if (nowIw > rt.sigReset) { rt.sigReset = nowIw + SIGNAL_WINDOW_MS; rt.sigCount = 0; }
-        rt.sigCount += 1;
-        if (rt.sigCount > SIGNAL_MAX) return ws.close(1008, 'slow-consumer');
+        if (!takeSignalSlot()) return ws.close(1008, 'slow-consumer');
         const remainingSec = Number.isInteger(msg.remainingSec) && msg.remainingSec > 0 && msg.remainingSec <= 3600
           ? msg.remainingSec : 60;
         const out = { type: 'idle-warning', remainingSec };
         for (const opWs of rt.opSockets.keys()) send(opWs, out);
         return;
       }
-      // machine-video (v0.6, ADR 0027): статус видео-хелпера host→операторам
-      // (running/error/off + причина). Гейт и rate-limit — как у idle-*.
       if (msg.type === 'machine-video') {
         if (role !== 'host') return ws.close(4002, 'bad-message');
         const rt = live.get(s.id);
         const isHost = role === 'host' && rt?.hostWs === ws;
         if (!isHost || s.state !== 'approved') return;
-        const nowMv = Date.now();
-        if (nowMv > rt.sigReset) { rt.sigReset = nowMv + SIGNAL_WINDOW_MS; rt.sigCount = 0; }
-        rt.sigCount += 1;
-        if (rt.sigCount > SIGNAL_MAX) return ws.close(1008, 'slow-consumer');
-        // paused — клиент помощи нажал «Скрыть экран» (приёмка 21.12)
+        if (!takeSignalSlot()) return ws.close(1008, 'slow-consumer');
         const state = ['spawning', 'connecting', 'running', 'error', 'off', 'paused'].includes(msg.state) ? msg.state : 'error';
         const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 60) : '';
         const helperState = typeof msg.helper?.state === 'string' ? msg.helper.state.slice(0, 30) : '';
@@ -3217,10 +3369,7 @@ export function createServer(opts = {}) {
         if (s.state !== 'approved') {
           return send(ws, { type: 'error', code: 'not_approved', message: 'Сигналы доступны только после подтверждения' });
         }
-        const now = Date.now();
-        if (now > rt.sigReset) { rt.sigReset = now + SIGNAL_WINDOW_MS; rt.sigCount = 0; }
-        rt.sigCount += 1;
-        if (rt.sigCount > SIGNAL_MAX) {
+        if (!takeSignalSlot()) {
           return send(ws, { type: 'error', code: 'rate_limited', message: 'Слишком частая передача сигналов' });
         }
         if (!validSignalData(msg.data)) {

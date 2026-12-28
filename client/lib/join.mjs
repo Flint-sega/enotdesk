@@ -72,6 +72,7 @@ export async function reportJoin(server, token, { sessionId, password } = {}, fe
     headers: { 'content-type': 'application/json' },
     // Строго два поля: hostToken остаётся в main-процессе клиента (interfaces.md).
     body: JSON.stringify({ sessionId, password }),
+    redirect: 'error',
   });
   return { ok: res.ok === true, status: res.status };
 }

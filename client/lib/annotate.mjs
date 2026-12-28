@@ -91,32 +91,41 @@ export function annotateMessage(payload) {
   return parsed ? JSON.stringify(parsed) : null;
 }
 
-// Защита IPC и оверлея от флуда: clear и draw/end всегда проходят (чтобы штрих
-// не завис незакрытым), остальные события ограничены maxPerSec в скользящем окне 1 с.
+// Защита IPC и оверлея от флуда (0C-4): clear и draw/end получают отдельный
+// ограниченный контрольный бакет (maxCtlPerSec/с), чтобы легитимное закрытие штриха
+// проходило при исчерпанном основном окне, но флуд clear/end не обходил лимитер.
 export function createAnnotateRateLimiter({
   maxPerSec = ANNOTATE_LIMITS.maxRatePerSec,
+  maxCtlPerSec = 15,
   now = () => Date.now(),
 } = {}) {
   const buckets = new Map();
+  const take = (bucketKey, limit) => {
+    const ts = now();
+    let list = buckets.get(bucketKey);
+    if (!list) {
+      list = [];
+      buckets.set(bucketKey, list);
+    }
+    const cutoff = ts - 1000;
+    while (list.length && list[0] <= cutoff) list.shift();
+    if (list.length >= limit) return false;
+    list.push(ts);
+    return true;
+  };
   return {
     allow(senderKey, msg) {
       if (!msg || msg.type !== 'annotate') return false;
-      if (msg.action === 'clear' || (msg.action === 'draw' && msg.phase === 'end')) return true;
       const key = String(senderKey || 'primary');
-      const ts = now();
-      let list = buckets.get(key);
-      if (!list) {
-        list = [];
-        buckets.set(key, list);
+      if (msg.action === 'clear' || (msg.action === 'draw' && msg.phase === 'end')) {
+        return take(`${key}:ctl`, maxCtlPerSec);
       }
-      const cutoff = ts - 1000;
-      while (list.length && list[0] <= cutoff) list.shift();
-      if (list.length >= maxPerSec) return false;
-      list.push(ts);
-      return true;
+      return take(key, maxPerSec);
     },
     drop(senderKey) {
-      buckets.delete(String(senderKey || 'primary'));
+      const key = String(senderKey || 'primary');
+      buckets.delete(key);
+      buckets.delete(`${key}:ctl`);
     },
     reset() {
       buckets.clear();
@@ -168,6 +177,8 @@ export function createAnnotateStore({
     if (parsed.action === 'draw') {
       const fullId = `${who}:${parsed.strokeId}`;
       let s = strokes.get(fullId);
+      // 0C-4: осиротевший draw/end не создаёт новый штрих
+      if (!s && parsed.phase === 'end') return false;
       if (!s || parsed.phase === 'start') {
         s = {
           id: fullId,

@@ -481,6 +481,23 @@ setup_turn() {
     echo "max-port=49999"
     echo "no-cli"
     echo "no-multicast-peers"
+    echo "no-tcp-relay"
+    if [ "${ENOT_TURN_ALLOW_PRIVATE_PEERS:-0}" != "1" ]; then
+      for ip_range in \
+        0.0.0.0-0.255.255.255 \
+        10.0.0.0-10.255.255.255 \
+        100.64.0.0-100.127.255.255 \
+        127.0.0.0-127.255.255.255 \
+        169.254.0.0-169.254.255.255 \
+        172.16.0.0-172.31.255.255 \
+        192.168.0.0-192.168.255.255 \
+        ::1 \
+        fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff \
+        fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff \
+        ::ffff:0.0.0.0-::ffff:255.255.255.255; do
+        echo "denied-peer-ip=$ip_range"
+      done
+    fi
     [ -n "$external_ip" ] && echo "external-ip=$external_ip"
     if [ -n "$TURN_TLS_PORT" ]; then
       echo "tls-listening-port=$TURN_TLS_PORT"

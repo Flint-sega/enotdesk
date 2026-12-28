@@ -213,8 +213,9 @@ function scmTypes(koffi) {
   let HandlerProc;
   let ServiceMainProc;
   try {
-    HandlerProc = koffi.proto('unsigned long HandlerProc(unsigned long, unsigned long, void *, void *)');
-    ServiceMainProc = koffi.proto('void ServiceMainProc(unsigned long, void *)');
+    // 0C-5: явный __stdcall обязателен для Win32 ia32 ABI (на x64 игнорируется безопасно)
+    HandlerProc = koffi.proto('unsigned long __stdcall HandlerProc(unsigned long, unsigned long, void *, void *)');
+    ServiceMainProc = koffi.proto('void __stdcall ServiceMainProc(unsigned long, void *)');
   } catch (e) {
     if (!/Duplicate/.test(e?.message ?? '')) throw e;
     // прототипы уже в реестре (частичный отказ прошлого вызова) —
@@ -240,9 +241,9 @@ export async function runAsScmParent({ serviceName = 'EnotDeskAgent', childArgv 
   const advapi32 = koffi.load('advapi32.dll');
   const { HandlerProc, ServiceMainProc } = scmTypes(koffi);
 
-  const RegisterServiceCtrlHandlerExA = advapi32.func('void *RegisterServiceCtrlHandlerExA(const char *, HandlerProc *, void *)');
-  const SetServiceStatus = advapi32.func('int SetServiceStatus(void *, const ENOT_SERVICE_STATUS *)');
-  const StartServiceCtrlDispatcherA = advapi32.func('int StartServiceCtrlDispatcherA(const ENOT_SERVICE_TABLE_ENTRY *)');
+  const RegisterServiceCtrlHandlerExA = advapi32.func('void * __stdcall RegisterServiceCtrlHandlerExA(const char *, HandlerProc *, void *)');
+  const SetServiceStatus = advapi32.func('int __stdcall SetServiceStatus(void *, const ENOT_SERVICE_STATUS *)');
+  const StartServiceCtrlDispatcherA = advapi32.func('int __stdcall StartServiceCtrlDispatcherA(const ENOT_SERVICE_TABLE_ENTRY *)');
 
   let handle = null;
   let lastPid = 0;

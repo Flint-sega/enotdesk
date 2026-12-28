@@ -6,11 +6,12 @@ REM ============================================================
 setlocal
 
 set "SVC_NAME=EnotDeskAgent"
+set "SYS32=%SystemRoot%\System32"
 REM Профиль агента (LocalSystem) - токен машины лежит здесь.
 set "AGENT_PROFILE=%SystemRoot%\System32\config\systemprofile\AppData\Roaming\EnotDesk\agent"
 
-sc.exe stop "%SVC_NAME%" >nul 2>&1
-sc.exe delete "%SVC_NAME%"
+"%SYS32%\sc.exe" stop "%SVC_NAME%" >nul 2>&1
+"%SYS32%\sc.exe" delete "%SVC_NAME%"
 if errorlevel 1 (
   echo [ошибка] не удалось удалить службу (нужны права администратора?).
   exit /b 1

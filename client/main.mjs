@@ -23,7 +23,7 @@ import { macSettingsUrl, resolvePrimaryScreen, resolveDisplayMediaRequest } from
 import { sanitizeFileName } from './lib/file-transfer.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
 import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
-import { safeCode, resolveInstallSource, buildInstallScript, installWorkRoot, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
+import { safeCode, resolveInstallSource, installWorkRoot, runElevatedAgentInstall, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
 import { parseJoinLink, reportJoin, joinServerDecision } from './lib/join.mjs';
 import { parseInviteLink } from './lib/invite-link.mjs';
 import { createAgent, createAgentApi, createIceServersFetcher } from './lib/agent.mjs';
@@ -49,7 +49,7 @@ import { UPDATE_REPO, updateFeedUrl, notifyFeedName, updateDecision, updateInsta
 import { isNewerVersion } from './lib/version-check.mjs';
 import { t, setLocale } from './lib/i18n.mjs';
 import { createSvcDiag, envDiagSlice, maskJoinTokens } from './lib/svc-diag.mjs';
-import { secureProgramDataDir } from './lib/programdata-acl.mjs';
+import { secureProgramDataDir, isPlainFile } from './lib/programdata-acl.mjs';
 import { createKeepAwake } from './lib/keep-awake.mjs';
 import { createBootLog } from './lib/boot-log.mjs';
 import { linuxOzonePlatform } from './lib/ozone.mjs';
@@ -118,32 +118,45 @@ try {
   earlyNotes.push(`webrtc: --disable-features=${WEBRTC_MDNS_FEATURE} (без слушателя mDNS и окна брандмауэра)`);
 } catch { /* commandLine недоступен — живём как есть */ }
 
+// 0C-6: Иммутабельный elevated-установщик службы Windows (без .cmd из %TEMP%).
+if (process.platform === 'win32' && process.argv.includes('--install-agent-service')) {
+  process.exit(runElevatedAgentInstall());
+}
+
 // Родительский режим Windows-службы (EDESK_AGENT_SVC=1, дефект №4): процесс
 // запущен SCM'ом как службу — Electron не инициализируем, работаем тонкой
 // SCM-обёрткой (win-service.mjs), которая держит живым дочерний агент (тот же
 // exe с EDESK_AGENT=1). Без StartServiceCtrlDispatcher SCM убивает процесс
 // по 1053 (живой сеанс 28.09, W-U2). Ветка стоит ДО любого обращения к app.
 if (process.env.EDESK_AGENT_SVC === '1' && process.platform === 'win32') {
-  // P2-5 (ревью 22.10): до первой записи от SYSTEM — права на ProgramData\EnotDesk
+  // P2-5 (ревью 22.10) + 0C-6: до первой записи от SYSTEM — права на ProgramData\EnotDesk.
+  // При acl.ok === false в ProgramData ничего не пишем и помечаем дочернему агенту fail-closed.
   const acl = secureProgramDataDir();
-  // ACL выставлен — теперь можно писать: буфер первой строки + отчёт об ACL
-  for (const [tag, msg] of pendingSvcDiag.splice(0)) svcDiag.write(tag, msg);
-  svcDiag.write('svc', 'svc-ветка вошла (EDESK_AGENT_SVC=1 доставлен)');
-  svcDiag.write('svc', `ProgramData\\EnotDesk: ${acl.ok ? 'права выставлены' : `права НЕ выставлены (шаг ${acl.step}: ${acl.error})`}${acl.moved ? `; подменённая папка отодвинута в ${acl.moved}` : ''}${acl.removed.length ? `; удалены ссылки: ${acl.removed.join(', ')}` : ''}`);
+  if (acl.ok) {
+    for (const [tag, msg] of pendingSvcDiag.splice(0)) svcDiag.write(tag, msg);
+    svcDiag.write('svc', 'svc-ветка вошла (EDESK_AGENT_SVC=1 доставлен)');
+    svcDiag.write('svc', `ProgramData\\EnotDesk: права выставлены${acl.moved ? `; подменённая папка отодвинута в ${acl.moved}` : ''}${acl.removed.length ? `; удалены ссылки: ${acl.removed.join(', ')}` : ''}`);
+  } else {
+    pendingSvcDiag.splice(0);
+    console.error(`[enotdesk-svc] ProgramData\\EnotDesk ACL failed (шаг ${acl.step}): ${acl.error}`);
+  }
   try {
     const { runAsScmParent } = await import('./lib/win-service.mjs');
     await runAsScmParent({
       childArgv: process.argv.slice(1),
-      childEnv: { EDESK_AGENT_SVC: '' }, // ребёнок — обычный агент, не родитель
+      childEnv: {
+        EDESK_AGENT_SVC: '', // ребёнок — обычный агент, не родитель
+        ...(acl.ok ? {} : { EDESK_PROGRAMDATA_UNSAFE: '1' }),
+      },
       log: console,
-      diag: svcDiag,
+      diag: acl.ok ? svcDiag : { write: () => false },
     });
   } catch (e) {
     console.error(`[enotdesk-svc] родительский цикл упал: ${e.message}`);
-    svcDiag.write('svc', `родительский цикл упал: ${e.message}`);
+    if (acl.ok) svcDiag.write('svc', `родительский цикл упал: ${e.message}`);
     process.exit(1);
   }
-  svcDiag.write('svc', 'диспетчер вернулся — служба остановлена, exit 0');
+  if (acl.ok) svcDiag.write('svc', 'диспетчер вернулся — служба остановлена, exit 0');
   process.exit(0); // диспетчер вернулся — служба остановлена
 }
 // Дошли сюда на запуске SCM'ом — значит EDESK_AGENT_SVC не доставлен: процесс
@@ -222,6 +235,7 @@ let settings = {
   locale: null,
   theme: null,
   hostId: null,
+  hostSecret: null,
   callerName: '',
   allowIdOnly: false,
   recentConnections: [],
@@ -247,6 +261,9 @@ const firstRun = () => isFirstStartup({ settingsFileExisted: settingsFileExisted
 function generateHostId() {
   return String(100000000 + crypto.randomInt(900000000));
 }
+function generateHostSecret() {
+  return crypto.randomBytes(24).toString('base64url');
+}
 function launchPassword() {
   const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
   let out = '';
@@ -254,6 +271,12 @@ function launchPassword() {
   return out;
 }
 let helpPassword = launchPassword();
+let nextSessionForJoin = false;
+let lastHostToken = null;
+function rotateHelpPassword() {
+  helpPassword = launchPassword();
+  return helpPassword;
+}
 
 // Один экземпляр на машину: второй запуск просто уходит, а этот получает
 // second-instance и показывает окно. Заодно закрывает обход «одно окно —
@@ -305,6 +328,11 @@ function applyJoinLink(raw) {
   }
   const parsed = parseJoinLink(raw);
   if (!parsed) return false; // не join-ссылка (может быть invite) — молча, решает вызывающий
+  // 0C-1: никогда не прерываем уже активный утверждённый сеанс по внешней ссылке
+  if (gate.isOpen()) {
+    bootLog.write('join', 'join-ссылка проигнорирована: уже идёт активный сеанс');
+    return false;
+  }
   // Чужой сервер — только после явного «да» человека в системном диалоге main-процесса
   // (рендерер и страница его не подделают); http не через loopback — только через
   // настройки (ревью безопасности 1.13, 24.10). Тот же сервер — без вопросов.
@@ -341,14 +369,13 @@ async function confirmJoinServer(parsed, decision) {
 }
 
 function startJoin(parsed) {
-  // Сервер из ссылки заменяет текущий адрес: сохраняем и пересоздаём api, затем
-  // автостарт сеанса рендерером (тот же путь, что кнопка «Получить помощь»).
-  // Галочку «Разрешить HTTP» ссылка не трогает: допуск для не-loopback http живёт
-  // только в памяти процесса (пока жив join-сеанс), settings.json не ослабляем —
-  // при следующем старте адрес пройдёт ту же валидацию, что любой сохранённый.
-  // Живой сеанс нельзя осиротить: hostToken/hostSessionId живут в замыкании
-  // старого api — после подмены revoke-пути видели бы новый api без токенов и
-  // сеанс умирал бы host-lost вместо честного 'ended' (ревью GLM-5.3).
+  // 0C-1: не разрываем уже активный утверждённый сеанс; для join-сеанса
+  // принудительно ротируем пароль и отключаем autoApprovePassword, чтобы
+  // хост всегда явно подтверждал подключение в карточке согласия.
+  if (gate.isOpen()) {
+    bootLog.write('join', 'startJoin отклонён: идёт активный сеанс');
+    return;
+  }
   if (api.hostSessionId && api.hostToken) {
     const old = api;
     old.request('session.end', { sessionId: old.hostSessionId, asHost: true }).catch(() => {});
@@ -360,6 +387,8 @@ function startJoin(parsed) {
   // Волна F + ADR 0041: смена сервера — как в enot:setServerUrl — сбрасываем auth,
   // закрываем окно оператора и окна сеансов прежнего сервера, останавливаем старый сигнал.
   finishSignal();
+  rotateHelpPassword();
+  nextSessionForJoin = true;
   const nextOrigin = operatorWindowUrls(settings.serverUrl)?.origin ?? null;
   if (desktopAuth && desktopAuth.origin !== nextOrigin) setDesktopAuth(null);
   if (operatorOrigin && operatorWindowUrls(settings.serverUrl)?.origin !== operatorOrigin) closeOperatorWindow();
@@ -368,8 +397,6 @@ function startJoin(parsed) {
   }
   pendingJoin = { server: settings.serverUrl, token: parsed.token };
   if (win && !win.isDestroyed()) {
-    // Гвард (приёмка 02.10): во время одобренного сеанса окно — рабочий инструмент
-    // клиента; повторный клик join-ссылки не должен выдёргивать свёрнутое окно.
     if (!gate.isOpen()) {
       if (win.isMinimized()) win.restore();
       win.focus();
@@ -435,10 +462,17 @@ app.on('open-url', (event, url) => {
 const STARTUP_JOIN_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseJoinLink(a)) ?? null;
 const STARTUP_INVITE_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseInviteLink(a)) ?? null;
 
-// Токены живут только здесь (main). Рендереру не возвращаются.
-// ADR 0042: клиент помощи всегда создаёт сеанс с autoApprovePassword: true
-// (ID + пароль → вход сразу без окна согласия; ссылка → всегда с подтверждением).
-const hostCredentials = () => ({ hostId: settings.hostId, password: helpPassword, allowIdOnly: false, autoApprovePassword: true });
+// Токены и hostSecret живут только здесь (main). Рендереру не возвращаются.
+// 0C-1 + 0B-2: для join-ссылки autoApprovePassword всегда false (явное согласие);
+// hostSecret и previousHostToken защищают закреплённый hostId от чужого supersede.
+const hostCredentials = () => ({
+  hostId: settings.hostId,
+  ...(settings.hostSecret ? { hostSecret: settings.hostSecret } : {}),
+  ...(lastHostToken ? { previousHostToken: lastHostToken } : {}),
+  password: helpPassword,
+  allowIdOnly: false,
+  autoApprovePassword: !nextSessionForJoin,
+});
 const makeApi = () => createApi({ baseUrl: settings.serverUrl, hostCredentials });
 let api = makeApi();
 const keepAwake = createKeepAwake();
@@ -509,6 +543,9 @@ function loadSettings() {
     // Закреплённый ID ПК: читаем сохранённый (иначе генерировался бы заново
     // при каждом запуске — ровно то, чего владелец не хочет)
     if (/^\d{9}$/.test(raw.hostId ?? '')) settings.hostId = raw.hostId;
+    if (typeof raw.hostSecret === 'string' && raw.hostSecret.length >= 16 && raw.hostSecret.length <= 256) {
+      settings.hostSecret = raw.hostSecret;
+    }
     settings.callerName = sanitizeCallerName(raw.callerName);
     settings.allowIdOnly = false;
     if (Array.isArray(raw.recentConnections)) {
@@ -540,12 +577,17 @@ function loadSettings() {
   settings.serverUrl = resolvedServer.url;
   bootLog.write('config', `serverUrl=${resolvedServer.url} (источник: ${resolvedServer.source})`);
   setLocale(settings.locale); // строки main-процесса — тоже из словаря (null оставляет ru по умолчанию)
-  // Закреплённый ID ПК: один раз генерируется и сразу сохраняется — далее
-  // меняется только сносом профиля/переустановкой (просьба владельца, 02.10).
+  // Закреплённый ID ПК + секрет владения (0B-2): генерируются один раз и сохраняются.
+  let needSaveIdentity = false;
   if (!/^\d{9}$/.test(settings.hostId ?? '')) {
     settings.hostId = generateHostId();
-    saveSettings();
+    needSaveIdentity = true;
   }
+  if (!settings.hostSecret || settings.hostSecret.length < 16) {
+    settings.hostSecret = generateHostSecret();
+    needSaveIdentity = true;
+  }
+  if (needSaveIdentity) saveSettings();
   api = makeApi();
 }
 
@@ -627,6 +669,7 @@ function startUpdater() {
   // не заменить) — только уведомление.
   autoUpdater.autoDownload = installPolicy.autoDownload;
   autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.disableWebInstaller = true;
   // Решения updater'а (в т.ч. отказ ставить при выходе, ошибки запуска
   // установщика через elevate.exe) видны только в его логгере — у GUI-приложения
   // stdout нет (находка 10.10: подтверждённое обновление молча не ставилось,
@@ -737,6 +780,7 @@ function startAgentUpdater(agent) {
     platform: process.platform,
     packaged: app.isPackaged,
     winInstalled: WIN_INSTALLED,
+    winSigned: pkg.ENOT_WIN_SIGNED === true || pkg.ENOT_WIN_SIGNED === 'true',
     appImage: Boolean(process.env.APPIMAGE),
     macSelfUpdate: pkg.ENOT_MAC_SELF_UPDATE === true || pkg.ENOT_MAC_SELF_UPDATE === 'true',
   });
@@ -753,6 +797,7 @@ function startAgentUpdater(agent) {
   }
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.disableWebInstaller = true;
   autoUpdater.logger = {
     info: (m) => bootLog.write('update', String(m)),
     warn: (m) => bootLog.write('update', String(m)),
@@ -779,6 +824,7 @@ function startAgentUpdater(agent) {
     try {
       if (on) {
         fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+        if (!isPlainFile(markerPath)) throw new Error('untrusted-marker');
         fs.writeFileSync(markerPath, `${pkg.version ?? ''}\n${new Date().toISOString()}\n`);
       } else {
         fs.rmSync(markerPath, { force: true });
@@ -867,12 +913,18 @@ function stopSignal() {
 // остаётся чистым: им же перезапускают сигналинг внутри того же сеанса
 // (startSignal), и там запрет сна снимать нельзя.
 function finishSignal() {
+  const wasHost = signalRole === 'host' || gate.isOpen();
   stopClipWatcher();
   destroyAnnotateOverlay();
   annotateLimiter.reset();
   hostStreamPaused = false;
   keepAwake.release();
   stopSignal();
+  // 0C-2: ротируем одноразовый helpPassword после завершения host-сеанса
+  if (wasHost) {
+    rotateHelpPassword();
+    lastHostToken = null;
+  }
 }
 
 // Heartbeat хоста раз в 5 с. Заодно — проверка жизни соединения (ping/pong, см.
@@ -1312,10 +1364,21 @@ function activeDisplayDipBounds() {
   return null;
 }
 
+let lastOverlayBoundsDip = null;
+
 function syncAnnotateOverlayBounds() {
   if (!annotateOverlayWin || annotateOverlayWin.isDestroyed()) return;
   const b = activeDisplayDipBounds();
   if (!b) return;
+  // 0C-4: пропускаем лишний setBounds если геометрия дисплея не менялась
+  if (
+    lastOverlayBoundsDip
+    && lastOverlayBoundsDip.x === b.x
+    && lastOverlayBoundsDip.y === b.y
+    && lastOverlayBoundsDip.width === b.width
+    && lastOverlayBoundsDip.height === b.height
+  ) return;
+  lastOverlayBoundsDip = b;
   try { annotateOverlayWin.setBounds(b, false); } catch { /* окно закрывается */ }
 }
 
@@ -1365,6 +1428,7 @@ function createAnnotateOverlay() {
   annotateOverlayWin.on('closed', () => {
     annotateOverlayWin = null;
     annotateOverlayLoaded = false;
+    lastOverlayBoundsDip = null;
     annotateOverlayQueue.length = 0;
   });
   annotateOverlayWin.webContents.once('did-finish-load', () => {
@@ -1397,6 +1461,7 @@ function destroyAnnotateOverlay() {
   }
   annotateOverlayWin = null;
   annotateOverlayLoaded = false;
+  lastOverlayBoundsDip = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,10 +1483,10 @@ function stopClipWatcher() {
 }
 
 function startClipWatcher() {
-  if (clipWatchTimer) return;
+  if (clipWatchTimer || hostStreamPaused) return;
   try { clipEchoGuard.seed(clipboard.readText()); } catch { /* буфер недоступен */ }
   clipWatchTimer = setInterval(() => {
-    if (!clipWatchEnabled || !gate.isOpen() || signalRole !== 'host') return;
+    if (!clipWatchEnabled || !gate.isOpen() || signalRole !== 'host' || hostStreamPaused) return;
     let current;
     try { current = clipboard.readText(); } catch { return; }
     if (clipEchoGuard.shouldEmit(current)) {
@@ -1482,7 +1547,7 @@ async function runDiagnosticsSnapshot() {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
-      const res = await fetch(new URL('/api/v1/health', settings.serverUrl), { signal: ctrl.signal });
+      const res = await fetch(new URL('/api/v1/health', settings.serverUrl), { signal: ctrl.signal, redirect: 'error' });
       const latencyMs = Math.round(performance.now() - hStart);
       const body = await res.json().catch(() => null);
       if (res.ok && body?.ok) {
@@ -1511,11 +1576,11 @@ async function runDiagnosticsSnapshot() {
     detail: wsRes.detail,
   });
 
-  // 3. ICE / TURN (если есть токен аккаунта ЭТОГО ЖЕ origin или активного хоста — проверяем без раскрытия секретов)
+  // 3. ICE / TURN (0C-8: hostToken передаётся только при активном approved-сеансе gate.isOpen())
   const diagUrls = operatorWindowUrls(settings.serverUrl);
   const rtcToken = (desktopAuth?.token && diagUrls && desktopAuth.origin === diagUrls.origin)
     ? desktopAuth.token
-    : (api.hostToken || null);
+    : ((gate.isOpen() && api.hostToken) ? api.hostToken : null);
   if (rtcToken && healthOk) {
     const rStart = performance.now();
     try {
@@ -1525,6 +1590,7 @@ async function runDiagnosticsSnapshot() {
         const res = await fetch(new URL('/api/v1/rtc-config', settings.serverUrl), {
           headers: { authorization: `Bearer ${rtcToken}` },
           signal: ctrl.signal,
+          redirect: 'error',
         });
         const latencyMs = Math.round(performance.now() - rStart);
         const body = await res.json().catch(() => null);
@@ -2617,10 +2683,15 @@ function registerIpc() {
       }
       throw new Error('Некорректный адрес сервера');
     }
+    if (api.hostSessionId && api.hostToken) {
+      const old = api;
+      old.request('session.end', { sessionId: old.hostSessionId, asHost: true }).catch(() => {});
+    }
     settings.serverUrl = result.url;
     settings.allowInsecureHttp = allowInsecureHttp;
     const saved = saveSettings();
     api = makeApi();
+    finishSignal();
     // окно оператора показывает страницу прежнего сервера — закрываем вместе с окнами сеансов
     if (operatorOrigin && operatorWindowUrls(settings.serverUrl)?.origin !== operatorOrigin) closeOperatorWindow();
     const nextOrigin = operatorWindowUrls(settings.serverUrl)?.origin ?? null;
@@ -2649,15 +2720,13 @@ function registerIpc() {
     // ASCII-путь: с кириллицей в имени пользователя cmd не находил свои файлы (ревью 1.13)
     const workRoot = installWorkRoot({ tempDir: app.getPath('temp'), systemRoot: process.env.SystemRoot });
     const work = fs.mkdtempSync(path.join(workRoot, 'enot-install-'));
-    const scriptPath = path.join(work, 'install.cmd');
-    const runPath = path.join(work, 'run.cmd');
+    const jobPath = path.join(work, 'job.json');
     const logPath = path.join(work, 'install.log');
     try {
       let setupExe = '';
+      let setupSha256 = '';
       if (src.mode === 'download') {
         if (!src.setupUrl) return { ok: false, reason: 'unsupported' };
-        // Установщик пойдёт под UAC — сверяем sha256 с checksums того же фида
-        // (ревью ADR 0029 P2-2; ADR 0043: единый EnotDesk-Setup.exe).
         const sumsUrl = src.setupUrl.replace(/EnotDesk-Setup\.exe$/, 'checksums-sha256.txt');
         const sums = await (await fetch(sumsUrl, { redirect: 'follow' })).text();
         const expect = /([a-f0-9]{64})\s+\*?(?:\.\/)?EnotDesk-Setup\.exe/i.exec(sums)?.[1]?.toLowerCase();
@@ -2668,35 +2737,38 @@ function registerIpc() {
         if (len > 600_000_000) throw new Error('setup too big');
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length < 50_000) throw new Error('setup too small');
-        if (crypto.createHash('sha256').update(buf).digest('hex') !== expect) return { ok: false, reason: 'setup-verify' };
+        const actual = crypto.createHash('sha256').update(buf).digest('hex');
+        if (actual !== expect) return { ok: false, reason: 'setup-verify' };
         setupExe = path.join(work, 'EnotDesk-Setup.exe');
+        setupSha256 = actual;
         fs.writeFileSync(setupExe, buf);
       }
-      const script = buildInstallScript({
+      // 0C-6: никаких .cmd из user-writable %TEMP% под UAC — повышаем сам бинарник
+      // EnotDesk.exe с SHA-256 привязкой файла задания (code не попадает в argv).
+      const jobBytes = Buffer.from(JSON.stringify({
         serverUrl: settings.serverUrl,
         code,
         agentName: os.hostname(),
         appExe: src.appExe ?? '',
         setupExe,
-      });
-      // Обёртка уводит вывод elevated-скрипта в журнал: у cmd редирект живёт
-      // внутри call, поэтому PowerShell-команда остаётся без вложенных кавычек.
-      fs.writeFileSync(scriptPath, script);
-      fs.writeFileSync(runPath, `@echo off\r\ncall "${scriptPath}" > "${logPath}" 2>&1\r\n`);
-      const ps = `Start-Process -FilePath '${runPath.replace(/'/g, "''")}' -Verb RunAs -Wait`;
+        setupSha256,
+      }), 'utf8');
+      const jobSha256 = crypto.createHash('sha256').update(jobBytes).digest('hex');
+      fs.writeFileSync(jobPath, jobBytes, { mode: 0o600 });
+      const psEsc = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      const psExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const elevatedExe = src.mode === 'local' ? src.appExe : process.execPath;
+      const argList = [
+        '--install-agent-service', '--job', jobPath, '--job-sha256', jobSha256, '--result', logPath,
+      ].map(psEsc).join(',');
+      const ps = `Start-Process -FilePath ${psEsc(elevatedExe)} -ArgumentList @(${argList}) -Verb RunAs -Wait`;
       let psExit = null;
       await new Promise((resolve) => {
-        // 900 с: бюджет скрипта ~180 с (setup-ожидание) + установка + 20 с
-        // (рестарт службы) + 120 с (регистрация) + запас на медленный диск;
-        // таймаут убивает powershell, но не elevated-cmd — см. ADR 0029.
-        const child = nodeSpawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 900_000 });
+        const child = nodeSpawn(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 900_000 });
         child.on('close', (c) => { psExit = c; resolve(); });
         child.on('error', () => resolve());
       });
       const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(-4000) : '';
-      // Пустой журнал — установщик не дошёл до редиректа: отказ в UAC или
-      // системная ошибка запуска (честно отличаем от провала самой установки,
-      // ревью ADR 0029 P1-3); код выхода обёртки прикладываем для диагностики.
       if (!log) return { ok: false, reason: 'no-log', log: `powershell exit ${psExit ?? '?'}` };
       if (log.trimEnd().endsWith(INSTALL_RESULT_OK)) return { ok: true };
       return { ok: false, reason: 'install-failed', log };
@@ -2712,7 +2784,28 @@ function registerIpc() {
     if (typeof operation !== 'string') throw new Error('Некорректная операция');
     if (payload !== undefined && (payload === null || typeof payload !== 'object')) throw new Error('Некорректные данные запроса');
     const currentApi = api;
-    const result = await currentApi.request(operation, payload ?? {});
+    // 0C-1: явный флаг forJoin от рендерера гарантирует autoApprovePassword: false
+    if (operation === 'session.create' && payload?.forJoin === true) {
+      nextSessionForJoin = true;
+    }
+    let result;
+    try {
+      result = await currentApi.request(operation, payload ?? {});
+      // 0B-2: при редкой коллизии hostId на чужой ПК перегенерируем hostId+hostSecret один раз
+      if (
+        operation === 'session.create'
+        && (result.status === 403 || result.status === 409)
+        && ['host_id_mismatch', 'host_id_active'].includes(result.body?.error?.code)
+      ) {
+        settings.hostId = generateHostId();
+        settings.hostSecret = generateHostSecret();
+        lastHostToken = null;
+        saveSettings();
+        result = await currentApi.request(operation, payload ?? {});
+      }
+    } finally {
+      if (operation === 'session.create') nextSessionForJoin = false;
+    }
     // Помощь по ссылке без аккаунта: приглашение копируется в буфер как ссылка
     // на /operator#guest=… — помощник вставляет её в приложение или в браузер.
     if (operation === 'session.guest-invite' && result.status === 201) {
@@ -2728,7 +2821,10 @@ function registerIpc() {
     // Keep-awake на время помощи (тёмный экран/замороженный ввод на ночной
     // машине — приёмка 02.10): дисплей и система бодрствуют от создания сеанса
     // до его завершения; на не-Windows/без koffi — no-op внутри либы.
-    if (operation === 'session.create' && result.status === 201) keepAwake.acquire();
+    if (operation === 'session.create' && result.status === 201) {
+      lastHostToken = currentApi.hostToken ?? null;
+      keepAwake.acquire();
+    }
     // Тестовая сборка (ENOT_AUTO_SESSION): ID и пароль сеанса — в файл профиля,
     // чтобы автопрогон приёмки на стенде подключался без ручного ввода (ADR 0037).
     // В prod-релизах флага нет — файла нет.
@@ -2738,7 +2834,12 @@ function registerIpc() {
         fs.writeFileSync(path.join(app.getPath('userData'), 'auto-session.json'), JSON.stringify(report), { mode: 0o600 });
       } catch (err) { bootLog.write('main', `auto-session: отчёт не записан: ${err?.message ?? err}`); }
     }
-    if (operation === 'session.end') keepAwake.release();
+    if (operation === 'session.end') {
+      keepAwake.release();
+      // 0C-2: одноразовый пароль помощи немедленно ротируется при завершении сеанса
+      rotateHelpPassword();
+      lastHostToken = null;
+    }
     // Ошибки HTTP приходят рендереру как {status, body:{error}} — честно, без выдуманных данных
     return result;
   });
@@ -2761,8 +2862,19 @@ function registerIpc() {
     const st = ['connecting', 'running', 'error', 'paused'].includes(status?.state) ? status.state : null;
     const reason = ['wayland-portal', 'capture-denied', 'host-hidden'].includes(status?.reason) ? status.reason : '';
     if (!st || !signal) return false;
+    const wasPaused = hostStreamPaused;
     hostStreamPaused = st === 'paused';
-    if (hostStreamPaused) clearAnnotateOverlay();
+    if (hostStreamPaused && !wasPaused) {
+      // 0C-3: при скрытии экрана («пауза») гасим указку, отпускаем зажатые клавиши
+      // и останавливаем слежение за буфером обмена до выхода из паузы
+      clearAnnotateOverlay();
+      nativeInput.end();
+      if (clipWatchTimer) { clearInterval(clipWatchTimer); clipWatchTimer = null; }
+    } else if (!hostStreamPaused && wasPaused) {
+      // Перезасеваем echo-guard текущим буфером, чтобы скопированное в паузе не ушло наружу
+      try { clipEchoGuard.seed(clipboard.readText()); } catch { /* буфер недоступен */ }
+      if (clipWatchEnabled) startClipWatcher();
+    }
     try { signal.sendMachineVideo({ state: st, ...(reason ? { reason } : {}) }); return true; } catch { return false; }
   });
 
@@ -2801,6 +2913,7 @@ function registerIpc() {
         'x-file-name': encodeURIComponent(String(name ?? 'file').slice(0, 200)),
       },
       body: bytes,
+      redirect: 'error',
     });
     const body = await res.json().catch(() => null);
     if (res.status !== 201 || !body?.url) throw new Error(body?.error?.message ?? 'Релей недоступен');
@@ -2824,6 +2937,8 @@ function registerIpc() {
 
   ipcMain.handle('enot:input', (e, ev, opKey = 'primary') => {
     guard(e);
+    // 0C-3: при скрытом экране инъекция ввода запрещена
+    if (hostStreamPaused) return { ok: false, reason: 'screen-paused' };
     // Арбитраж (W-C4): ввод не-активного оператора отбрасывается ДО idle-таймера
     // и инъекции — таймер простоя считает только разрешённые события
     if (!inputArbiter.isAllowed(typeof opKey === 'string' && opKey ? opKey : 'primary')) {
@@ -2897,6 +3012,8 @@ function registerIpc() {
   ipcMain.handle('enot:copy', (e, text, opts) => {
     guard(e);
     if (typeof text !== 'string') return { ok: false, error: 'Некорректный текст' };
+    // 0C-3: пока экран скрыт хостом, удалённая запись в буфер обмена заблокирована
+    if (opts?.fromRemote && hostStreamPaused) return { ok: false, reason: 'screen-paused' };
     try {
       clipboard.writeText(text);
       if (opts?.fromRemote) clipEchoGuard.markIncoming(text);
@@ -2997,6 +3114,9 @@ function registerIpc() {
   // hostToken не покидает main (interfaces.md).
   ipcMain.handle('enot:joinReport', (e, server, token, creds) => {
     guard(e);
+    const curOrigin = operatorWindowUrls(settings.serverUrl)?.origin ?? null;
+    const reqOrigin = operatorWindowUrls(server)?.origin ?? null;
+    if (!curOrigin || reqOrigin !== curOrigin) throw new Error('Несовпадение адреса сервера для join');
     return reportJoin(server, token, creds ?? {}, fetch);
   });
 
@@ -3397,20 +3517,25 @@ function startAgentMode() {
   });
   svcDiag.write('video', `helper token: ${launchPlan.tokenMode}`);
   if (process.platform === 'win32' && helperExe && launchPlan.copyToProgramData) {
-    try {
-      const helperDir = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'EnotDesk', 'helper');
-      fs.mkdirSync(helperDir, { recursive: true });
-      const dst = path.join(helperDir, 'enotdesk-video.exe');
-      // Аудит 15.10 P2-1: ProgramData пишется любым пользователем — size-only
-      // проверка позволяла подложить чужой exe совпадающего размера (эскалация
-      // в сессию консольного пользователя). Сверяем SHA-256 с эталоном.
-      const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest();
-      const same = (() => { try { return sha(dst).equals(sha(helperExe)); } catch { return false; } })();
-      if (!same) fs.copyFileSync(helperExe, dst);
-      helperExe = dst;
-      svcDiag.write('video', `helper path: ${dst}`);
-    } catch (e) {
-      svcDiag.write('video', `helper copy failed (${e.message}) — пробуем исходный путь`);
+    // 0C-6: если ACL ProgramData\EnotDesk не прошёл — fail-closed, не копируем и не запускаем хелпер оттуда
+    const aclReady = process.env.EDESK_PROGRAMDATA_UNSAFE !== '1' && secureProgramDataDir().ok;
+    if (!aclReady) {
+      svcDiag.write('video', 'ProgramData\\EnotDesk ACL не подтверждён — запуск хелпера из ProgramData отклонён');
+      helperExe = '';
+    } else {
+      try {
+        const helperDir = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'EnotDesk', 'helper');
+        fs.mkdirSync(helperDir, { recursive: true });
+        const dst = path.join(helperDir, 'enotdesk-video.exe');
+        if (!isPlainFile(dst)) throw new Error('untrusted-helper-dst');
+        const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest();
+        const same = (() => { try { return sha(dst).equals(sha(helperExe)); } catch { return false; } })();
+        if (!same) fs.copyFileSync(helperExe, dst);
+        helperExe = dst;
+        svcDiag.write('video', `helper path: ${dst}`);
+      } catch (e) {
+        svcDiag.write('video', `helper copy failed (${e.message}) — пробуем исходный путь`);
+      }
     }
   }
   // B2.1 (волна 0.6.19): вне Windows хелпера нет, а Linux-захвата в продукте

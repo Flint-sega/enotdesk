@@ -158,7 +158,10 @@ test('полный путь: включение → подтверждение �
   assert.equal(badConfirm.status, 400);
   assert.equal(badConfirm.json.error.code, 'bad_code');
 
-  const code = refCode(secret, Date.now() / 1000);
+  // 0B-6: активация пишет totp_last_counter — берём шаг −1 в окне ±1, чтобы шаг 0
+  // был свежим для входа ниже (проверка отказа на повтор активации — в security-wave0b.test.mjs).
+  const tBase = Date.now() / 1000;
+  const code = refCode(secret, tBase - 30);
   const confirm = await api(base, 'POST', '/auth/totp/enable', { ...auth, body: { password: admin.password, code } });
   assert.equal(confirm.status, 200);
   assert.equal(confirm.json.enabled, true);
@@ -189,9 +192,9 @@ test('полный путь: включение → подтверждение �
   const wrongPwCode = await api(base, 'POST', '/auth/login', { body: { login: ADMIN.login, password: 'точно-не-пароль', totp: stale } });
   assert.deepEqual(wrongPwCode.json.error, wrongCode.json.error);
 
-  // верный пароль + верный код → 200
+  // верный пароль + верный свежий код → 200
   const good = await api(base, 'POST', '/auth/login', {
-    body: { login: ADMIN.login, password: ADMIN.password, totp: refCode(secret, Date.now() / 1000) },
+    body: { login: ADMIN.login, password: ADMIN.password, totp: refCode(secret, tBase) },
   });
   assert.equal(good.status, 200);
   assert.ok(good.json.token);
@@ -223,11 +226,15 @@ test('полный путь: включение → подтверждение �
   );
   assert.ok(!hashes.some((h) => h.code_hash === codes[1]), 'открытых кодов в БД нет');
 
-  // отключение: неверный пароль → 403, верный → 200, вход снова без кода
-  const badDis = await api(base, 'POST', '/auth/totp/disable', { ...auth, body: { password: 'точно-не-пароль' } });
+  // отключение (0B-7): неверный пароль → 403, только пароль без 2FA → 400 bad_code,
+  // верный пароль + свежий код (или резервный код) → 200, вход снова без кода
+  const badDis = await api(base, 'POST', '/auth/totp/disable', { ...auth, body: { password: 'точно-не-пароль', code: codes[1] } });
   assert.equal(badDis.status, 403);
   assert.equal(badDis.json.error.code, 'wrong_password');
-  const dis = await api(base, 'POST', '/auth/totp/disable', { ...auth, body: { password: admin.password } });
+  const noCodeDis = await api(base, 'POST', '/auth/totp/disable', { ...auth, body: { password: admin.password } });
+  assert.equal(noCodeDis.status, 400);
+  assert.equal(noCodeDis.json.error.code, 'bad_code');
+  const dis = await api(base, 'POST', '/auth/totp/disable', { ...auth, body: { password: admin.password, code: refCode(secret, tBase + 30) } });
   assert.equal(dis.status, 200);
   const after = await api(base, 'POST', '/auth/login', { body: { login: ADMIN.login, password: ADMIN.password } });
   assert.equal(after.status, 200);
@@ -280,11 +287,11 @@ test('replay: тот же TOTP-код второй раз — отказ, сос
   const { base, admin, db } = await setup(t, { secretKey: 'a'.repeat(64) });
   const en = await api(base, 'POST', '/auth/totp/enable', { token: admin.token, body: { password: admin.password } });
   const secret = en.json.secret;
-  await api(base, 'POST', '/auth/totp/enable', { token: admin.token, body: { password: admin.password, code: refCode(secret, Date.now() / 1000) } });
+  const t0 = Date.now() / 1000;
+  await api(base, 'POST', '/auth/totp/enable', { token: admin.token, body: { password: admin.password, code: refCode(secret, t0 - 30) } });
 
   // Коды считаются от одного момента t0: повтор — это ровно та же строка, и тест не зависит
   // от того, перешли ли часы границу 30-с шага между запросами (так он падал на гейте).
-  const t0 = Date.now() / 1000;
   const code = refCode(secret, t0);
   const first = await api(base, 'POST', '/auth/login', {
     body: { login: ADMIN.login, password: ADMIN.password, totp: code },
@@ -309,7 +316,8 @@ test('резервные коды старого sha256-формата — че�
   const { base, admin, db } = await setup(t, { secretKey: 'a'.repeat(64) });
   const en = await api(base, 'POST', '/auth/totp/enable', { token: admin.token, body: { password: admin.password } });
   const secret = en.json.secret;
-  await api(base, 'POST', '/auth/totp/enable', { token: admin.token, body: { password: admin.password, code: refCode(secret, Date.now() / 1000) } });
+  const tLeg = Date.now() / 1000;
+  await api(base, 'POST', '/auth/totp/enable', { token: admin.token, body: { password: admin.password, code: refCode(secret, tLeg - 30) } });
 
   // подменяем коды на хеши старого формата (несолёный sha256, как до P2-6)
   const legacyCode = 'TEST-CODE-42';
@@ -333,10 +341,13 @@ test('резервные коды старого sha256-формата — че�
 
   // аккаунт не заблокирован: TOTP-код работает; перевыпуск (disable → enable) возвращает scrypt-коды
   const viaTotp = await api(base, 'POST', '/auth/login', {
-    body: { login: ADMIN.login, password: ADMIN.password, totp: refCode(secret, Date.now() / 1000 + 30) },
+    body: { login: ADMIN.login, password: ADMIN.password, totp: refCode(secret, tLeg) },
   });
   assert.equal(viaTotp.status, 200);
-  await api(base, 'POST', '/auth/totp/disable', { token: viaTotp.json.token, body: { password: admin.password } });
+  const disRes = await api(base, 'POST', '/auth/totp/disable', {
+    token: viaTotp.json.token, body: { password: admin.password, code: refCode(secret, tLeg + 30) },
+  });
+  assert.equal(disRes.status, 200);
   const re = await api(base, 'POST', '/auth/totp/enable', { token: viaTotp.json.token, body: { password: admin.password } });
   assert.equal(re.status, 200);
   const hashes = db.prepare('SELECT code_hash FROM totp_backup_codes WHERE user_id = ?').all(admin.user.id);

@@ -48,12 +48,27 @@ realm=$REALM
 min-port=49160
 max-port=49999
 no-multicast-peers
+no-tcp-relay
 no-cli
 EOF
 # no-tls/no-dtls — только когда TLS_PORT пуст: безусловная запись выше не давала
 # включиться TLS даже с сертификатами (выключатель перекрывал tls-listening-port)
 if [ -z "$TLS_PORT" ]; then
   printf 'no-tls\nno-dtls\n' >> /run/turnserver.conf
+fi
+if [ "${ENOT_TURN_ALLOW_PRIVATE_PEERS:-0}" != "1" ]; then
+  printf '%s\n' \
+    'denied-peer-ip=0.0.0.0-0.255.255.255' \
+    'denied-peer-ip=10.0.0.0-10.255.255.255' \
+    'denied-peer-ip=100.64.0.0-100.127.255.255' \
+    'denied-peer-ip=127.0.0.0-127.255.255.255' \
+    'denied-peer-ip=169.254.0.0-169.254.255.255' \
+    'denied-peer-ip=172.16.0.0-172.31.255.255' \
+    'denied-peer-ip=192.168.0.0-192.168.255.255' \
+    'denied-peer-ip=::1' \
+    'denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' \
+    'denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff' \
+    'denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255' >> /run/turnserver.conf
 fi
 if [ -n "$TLS_PORT" ]; then
   printf 'tls-listening-port=%s\ncert=%s\npkey=%s\n' "$TLS_PORT" "$TLS_CERT" "$TLS_KEY" >> /run/turnserver.conf

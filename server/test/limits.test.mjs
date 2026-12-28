@@ -190,12 +190,26 @@ test('origin check: чужой Origin — 403 в HTTP и 403 (не 101) на WS-
   await ok.wait((m) => m.type === 'ready');
 });
 
-test('rtc-config: без токена 401; с hostToken и TURN-конфигом отдаёт iceServers', async (t) => {
+async function approvedHostToken(dbPath, base) {
+  const admin = await adminLogin(dbPath, base);
+  const reg = await api(base, 'POST', '/sessions');
+  const claim = await api(base, 'POST', `/sessions/${reg.json.sessionId}/claim`, {
+    token: admin.token, body: { password: reg.json.password },
+  });
+  await api(base, 'POST', `/sessions/${reg.json.sessionId}/decision`, {
+    token: reg.json.hostToken, body: { claimId: claim.json.claimId, allow: true },
+  });
+  return { admin, hostToken: reg.json.hostToken };
+}
+
+test('rtc-config: без токена 401, waiting hostToken 401; с approved hostToken и TURN-конфигом отдаёт iceServers', async (t) => {
   const dbPath = tmpDb(t);
   const { inst, base } = await startServer(t, { dbPath, turnUrls: 'turn:turn.example:3478', turnUsername: 'enot', turnPassword: 'secret-кред' });
   assert.equal((await api(base, 'GET', '/rtc-config')).status, 401);
-  const reg = await api(base, 'POST', '/sessions');
-  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  const waiting = await api(base, 'POST', '/sessions');
+  assert.equal((await api(base, 'GET', '/rtc-config', { token: waiting.json.hostToken })).status, 401, 'waiting hostToken отклоняется (0B-11)');
+  const { hostToken } = await approvedHostToken(dbPath, base);
+  const cfg = await api(base, 'GET', '/rtc-config', { token: hostToken });
   assert.equal(cfg.status, 200);
   // turn.example не резолвится: graceful-фолбэк — оригинал без IP-варианта
   assert.deepEqual(cfg.json.iceServers, [{ urls: ['turn:turn.example:3478'], username: 'enot', credential: 'secret-кред' }]);
@@ -211,8 +225,8 @@ test('rtc-config: N-5 добавляет TURN/TLS URL для TCP 443 и сохр
     turnTlsPort: 443,
     turnSecret: 'turn-secret-443',
   });
-  const reg = await api(base, 'POST', '/sessions');
-  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  const { hostToken } = await approvedHostToken(dbPath, base);
+  const cfg = await api(base, 'GET', '/rtc-config', { token: hostToken });
   assert.equal(cfg.status, 200);
   const urls = cfg.json.iceServers[0].urls;
   assert.ok(urls.includes('turns:support.example.com:443?transport=tcp'));
@@ -230,8 +244,8 @@ test('rtc-config: ошибочный TURN/TLS порт отклоняется п
 test('rtc-config: резолвящийся hostname получает IP-вариант рядом с оригиналом', async (t) => {
   const dbPath = tmpDb(t);
   const { inst, base } = await startServer(t, { dbPath, turnUrls: 'turn:localhost:3478', turnUsername: 'enot', turnPassword: 'secret-кред' });
-  const reg = await api(base, 'POST', '/sessions');
-  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  const { hostToken } = await approvedHostToken(dbPath, base);
+  const cfg = await api(base, 'GET', '/rtc-config', { token: hostToken });
   assert.equal(cfg.status, 200);
   const urls = cfg.json.iceServers[0].urls;
   assert.ok(urls.includes('turn:localhost:3478'), `оригинал на месте: ${JSON.stringify(urls)}`);
@@ -244,8 +258,8 @@ test('rtc-config: резолвящийся hostname получает IP-вари
 test('rtc-config: turns: URL не получает IP-вариант (сертификат проверяется по имени хоста, turns:IP ломает SNI)', async (t) => {
   const dbPath = tmpDb(t);
   const { inst, base } = await startServer(t, { dbPath, turnUrls: 'turns:localhost:443?transport=tcp', turnUsername: 'enot', turnPassword: 'secret-кред' });
-  const reg = await api(base, 'POST', '/sessions');
-  const cfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
+  const { hostToken } = await approvedHostToken(dbPath, base);
+  const cfg = await api(base, 'GET', '/rtc-config', { token: hostToken });
   assert.equal(cfg.status, 200);
   // localhost резолвится в 127.0.0.1 — для голого turn: вариант бы добавился,
   // но turns: клиент проверяет по имени хоста: второго адреса быть не должно
@@ -394,8 +408,14 @@ test('rtc-config: с turnSecret отдаёт эфемерный кред (HMAC-S
   const ttl = Number(username) - nowSec;
   assert.ok(ttl > 3590 && ttl <= 3600, `TTL ~3600 (фактически ${ttl})`);
 
-  // host-токенattended/attended-хоста получает тот же эфемерный формат
+  // host-токен утверждённого attended-хоста получает тот же эфемерный формат
   const reg = await api(base, 'POST', '/sessions');
+  const claim = await api(base, 'POST', `/sessions/${reg.json.sessionId}/claim`, {
+    token: admin.token, body: { password: reg.json.password },
+  });
+  await api(base, 'POST', `/sessions/${reg.json.sessionId}/decision`, {
+    token: reg.json.hostToken, body: { claimId: claim.json.claimId, allow: true },
+  });
   const hostCfg = await api(base, 'GET', '/rtc-config', { token: reg.json.hostToken });
   assert.equal(hostCfg.status, 200);
   assert.equal(hostCfg.json.iceServers[0].credential,

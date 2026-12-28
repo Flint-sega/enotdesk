@@ -31,7 +31,7 @@ test('hub retention: истёкшие+грэйс сессии и старые em
   insMail.run('fresh-mail', 't1', iso(now - 86_400_000)); // вчера — жив
 
   const r = runHubRetention(db, { nowMs: now });
-  assert.deepEqual(r, { sessions: 1, emails: 1 }, 'по одной строке каждого вида');
+  assert.deepEqual(r, { sessions: 1, emails: 1, threads: 0, contacts: 0 }, 'по одной строке каждого вида');
   const sids = db.prepare('SELECT sid_hash FROM hub_sessions ORDER BY sid_hash').all().map((x) => x.sid_hash);
   assert.deepEqual(sids, ['grace', 'live'], 'грэйс и живые остаются, мёртвая сессия удалена');
   const mails = db.prepare('SELECT message_id FROM email_seen').all().map((x) => x.message_id);
@@ -40,7 +40,7 @@ test('hub retention: истёкшие+грэйс сессии и старые em
 
 test('hub retention: пустая база и дефолты не падают, грэйс/emailDays настраиваются', () => {
   const db = memDb();
-  assert.deepEqual(runHubRetention(db), { sessions: 0, emails: 0 }, 'пусто — нули');
+  assert.deepEqual(runHubRetention(db), { sessions: 0, emails: 0, threads: 0, contacts: 0 }, 'пусто — нули');
   db.prepare('INSERT INTO hub_sessions (sid_hash, bearer, user_json, expires_at, created_at) VALUES (?,?,?,?,?)')
     .run('just-expired', 'b', '{}', iso(Date.now() - 1000), iso(Date.now() - 86_400_000));
   const strict = runHubRetention(db, { sessionGraceMs: 0 }); // без грэйса — сразу вон

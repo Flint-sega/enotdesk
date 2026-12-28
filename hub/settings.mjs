@@ -182,9 +182,20 @@ export function createSettingsStore(db, { nowMs = Date.now, secretKey = '' } = {
   }
 
   // POST {imap:{host,port,tls,user,pass?}, smtp:{host,port,tls,user,pass?,from}}:
-  // всё, кроме pass, обязательно; пустой pass = «оставить прежний» (форма админа
-  // не заставляет перепечатывать пароль при смене хоста). 'invalid' |
+  // всё, кроме pass, обязательно; пустой pass = «оставить прежний» ТОЛЬКО если
+  // host/port/user/tls не изменились (0E-6: смена сервера/порта/логина/TLS не
+  // отправляет старый расшифрованный пароль на чужой хост). 'invalid' |
   // 'secret_key_missing' | true.
+  function sameMailTarget(prevSide, nextSide) {
+    return Boolean(
+      prevSide && nextSide
+      && prevSide.host === nextSide.host
+      && prevSide.port === nextSide.port
+      && prevSide.user === nextSide.user
+      && (prevSide.tls !== false) === (nextSide.tls !== false),
+    );
+  }
+
   function setEmail(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return 'invalid';
     // Полные креды требуют пароль, пароль требует ключ — как у включения 2FA.
@@ -198,8 +209,12 @@ export function createSettingsStore(db, { nowMs = Date.now, secretKey = '' } = {
     const newImapPass = incomingPass(body.imap?.pass);
     const newSmtpPass = incomingPass(body.smtp?.pass);
     if (newImapPass === null || newSmtpPass === null) return 'invalid';
-    const imapPass = newImapPass ? encryptSecret(keyBytes, newImapPass) : (prev?.imap?.pass || '');
-    const smtpPass = newSmtpPass ? encryptSecret(keyBytes, newSmtpPass) : (prev?.smtp?.pass || '');
+    const imapPass = newImapPass
+      ? encryptSecret(keyBytes, newImapPass)
+      : (sameMailTarget(prev?.imap, imap) ? (prev.imap.pass || '') : '');
+    const smtpPass = newSmtpPass
+      ? encryptSecret(keyBytes, newSmtpPass)
+      : (sameMailTarget(prev?.smtp, smtp) ? (prev.smtp.pass || '') : '');
     if (!imapPass) return 'invalid'; // полные креды: IMAP без пароля канал не включает
     saveStoredEmail({ imap: { ...imap, pass: imapPass }, smtp: { ...smtp, from, pass: smtpPass } });
     return true;

@@ -106,14 +106,31 @@ export function createMachineServices({
         return;
       }
       fsImpl.mkdirSync(dir, { recursive: true });
-      const target = uniquePath(fsImpl, dir, name);
-      if (!isPlainFile(target, fsImpl)) {
-        log.warn?.(`Служба: в папке файлов ссылка «${path.basename(target)}» — запись отклонена`);
+      const dirCheckAfter = plainDir(fsImpl, dir);
+      if (!dirCheckAfter.ok) {
+        log.warn?.(`Служба: папка файлов изменилась (${dirCheckAfter.reason}) — запись отклонена`);
         notify('⚠ Не удалось сохранить файл');
         return;
       }
-      fsImpl.writeFileSync(target, buf);
-      notify(`📁 Файл сохранён: ${path.basename(target)}`);
+      // 0C-6: реальная проверка realpath каталога относительно его родителя
+      // (перехватывает подмену самого каталога junction/symlink, не ломаясь на /var -> /private/var)
+      let realDir = path.resolve(dir);
+      if (typeof fsImpl.realpathSync === 'function') {
+        const expectedInParent = path.join(fsImpl.realpathSync(path.dirname(dir)), path.basename(dir));
+        realDir = path.resolve(fsImpl.realpathSync(dir));
+        if (realDir.toLowerCase() !== path.resolve(expectedInParent).toLowerCase()) {
+          log.warn?.('Служба: папка файлов указывает за пределы целевого пути — запись отклонена');
+          notify('⚠ Не удалось сохранить файл');
+          return;
+        }
+      }
+      const target = writeUniqueSafe(fsImpl, dir, realDir, name, buf);
+      if (!target.ok) {
+        log.warn?.(`Служба: ${target.reason} — запись отклонена`);
+        notify('⚠ Не удалось сохранить файл');
+        return;
+      }
+      notify(`📁 Файл сохранён: ${path.basename(target.path)}`);
     } catch (e) {
       log.warn?.(`Служба: файл не сохранён (${e?.message ?? e})`);
       notify('⚠ Не удалось сохранить файл');
@@ -145,12 +162,58 @@ function plainDir(fsApi, dir) {
   }
 }
 
-function uniquePath(fsImpl, dir, name) {
+function writeUniqueSafe(fsImpl, dir, realDir, name, buf) {
   const ext = path.extname(name);
   const base = path.basename(name, ext);
-  let candidate = path.join(dir, name);
-  for (let i = 1; fsImpl.existsSync(candidate); i += 1) {
-    candidate = path.join(dir, `${base}-${i}${ext}`);
+  const hasAtomicFd = typeof fsImpl.openSync === 'function'
+    && typeof fsImpl.writeSync === 'function'
+    && typeof fsImpl.closeSync === 'function'
+    && typeof fsImpl.fstatSync === 'function';
+  const expectedDirLower = path.resolve(realDir).toLowerCase();
+
+  for (let i = 0; i < 1000; i += 1) {
+    const candidate = path.join(dir, i === 0 ? name : `${base}-${i}${ext}`);
+    if (!isPlainFile(candidate, fsImpl)) {
+      return { ok: false, reason: `в папке файлов ссылка «${path.basename(candidate)}»` };
+    }
+    if (hasAtomicFd) {
+      const C = fsImpl.constants ?? fs.constants;
+      const flags = C.O_WRONLY | C.O_CREAT | C.O_EXCL | (C.O_NOFOLLOW ?? 0);
+      let fd;
+      try {
+        fd = fsImpl.openSync(candidate, flags, 0o644);
+      } catch (e) {
+        if (e?.code === 'EEXIST') continue;
+        return { ok: false, reason: `openSync failed (${e?.code ?? e?.message ?? e})` };
+      }
+      let keep = false;
+      try {
+        const st = fsImpl.fstatSync(fd);
+        if (!st.isFile() || st.nlink !== 1) {
+          return { ok: false, reason: `в папке файлов ссылка «${path.basename(candidate)}»` };
+        }
+        if (typeof fsImpl.realpathSync === 'function') {
+          const realParent = path.dirname(path.resolve(fsImpl.realpathSync(candidate))).toLowerCase();
+          if (realParent !== expectedDirLower) {
+            return { ok: false, reason: 'файл оказался за пределами целевого каталога' };
+          }
+        }
+        let written = 0;
+        while (written < buf.length) {
+          written += fsImpl.writeSync(fd, buf, written, buf.length - written);
+        }
+        keep = true;
+        return { ok: true, path: candidate };
+      } finally {
+        try { fsImpl.closeSync(fd); } catch { /* уже закрыт */ }
+        if (!keep) {
+          try { fsImpl.unlinkSync?.(candidate); } catch { /* уже удалён */ }
+        }
+      }
+    }
+    if (fsImpl.existsSync(candidate)) continue;
+    fsImpl.writeFileSync(candidate, buf, { flag: 'wx' });
+    return { ok: true, path: candidate };
   }
-  return candidate;
+  return { ok: false, reason: 'слишком много коллизий имени файла' };
 }

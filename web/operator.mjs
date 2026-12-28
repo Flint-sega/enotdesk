@@ -21,7 +21,7 @@ import {
 import { summarizeStats, formatQuality } from '../client/lib/rtc-stats.mjs';
 import { wireBrowserInput } from './input-source.mjs';
 import { createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS } from './machine-resume.mjs';
-import { bindTeam, teamRoute } from './team.js';
+import { bindTeam, teamRoute, resetTeam } from './team.js';
 import { bindRecords } from './records.js';
 import { bindAccount } from './account.js';
 import {
@@ -97,7 +97,24 @@ function saveRoleCookie(role) {
 
 function forgetSession() {
   token = null;
+  guestToken = null;
+  currentRole = null;
+  currentUserId = null;
   closeMachineAdd(); // одноразовый код машины не остаётся в DOM после выхода
+  closeMachineClaim();
+  machinesCache = [];
+  machinesOffset = 0;
+  machinesTotal = 0;
+  text($('machines-list'), '');
+  text($('machines-error'), '');
+  text($('machines-page'), '');
+  hide($('machines-empty'));
+  text($('op-file-list'), '');
+  text($('file-op-status'), '');
+  text($('op-chat-log'), '');
+  resetTeam();
+  account?.reset?.();
+  records?.reset?.();
   $('btn-nav-account')?.classList.add('hidden'); // без входа раздел аккаунта недоступен
   // «Выйти» видна ТОЛЬКО авторизованному пользователю (ADR 0041): без входа не маячит и не уводит на /downloads
   $('btn-logout')?.classList.add('hidden');
@@ -420,6 +437,8 @@ function showConnectForm(message) {
   hide($('btn-term-retry'));
   text($('op-term-out'), '');
   text($('op-term-status'), '');
+  text($('op-file-list'), '');
+  text($('file-op-status'), '');
   text($('remote-status'), '');
   text($('session-timer'), '');
 }
@@ -3306,7 +3325,20 @@ function wire() {
   // синхронно сбрасывает сессию в main-процессе и закрывает консоль; в браузере
   // возвращает на форму входа /operator без редиректа на сайт.
   $('btn-logout')?.addEventListener('click', async () => {
+    if (ws || state.connect) {
+      const sid = state.connect?.sessionId;
+      const serverApproved = graceEligible || Boolean(state.connect?.autoApproved && !state.connect?.guest);
+      stopSignalReconnect();
+      graceEligible = false;
+      const sock = ws;
+      ws = null;
+      stopMedia();
+      state.connect = null;
+      if (sid && serverApproved) await api('POST', `/sessions/${encodeURIComponent(sid)}/end`).catch(() => {});
+      try { sock?.close(1000, 'logout'); } catch { /* уже закрыт */ }
+    }
     if (!token) {
+      forgetSession();
       if (desk?.closeCurrentWindow) await desk.closeCurrentWindow().catch(() => {});
       else showOnly('view-login');
       return;

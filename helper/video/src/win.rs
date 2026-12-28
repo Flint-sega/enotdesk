@@ -291,7 +291,7 @@ fn pipe_security_attributes() -> Result<PipeSa, String> {
         // definition in the Win32 headers): owner/group and SACL stay null,
         // DACL present = our two ACEs only, non-defaulted (no inheritance from
         // the process token's default ACL).
-        let mut sd_buf: Vec<u64> = vec![0; std::mem::size_of::<SECURITY_DESCRIPTOR>() / 8];
+        let mut sd_buf: Vec<u64> = vec![0; std::mem::size_of::<SECURITY_DESCRIPTOR>().div_ceil(8)];
         let sd = PSECURITY_DESCRIPTOR(sd_buf.as_mut_ptr() as *mut core::ffi::c_void);
         InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION)
             .map_err(|e| format!("pipe DACL: InitializeSecurityDescriptor: {e}"))?;
@@ -1684,4 +1684,21 @@ pub fn open_journal(dir: &str, name: &str) -> Option<std::fs::File> {
         return None;
     }
     Some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_descriptor_buffer_covers_full_struct() {
+        let sd_size = std::mem::size_of::<SECURITY_DESCRIPTOR>();
+        let qwords = sd_size.div_ceil(8);
+        assert!(
+            qwords * std::mem::size_of::<u64>() >= sd_size,
+            "sd_buf ({} bytes) must cover SECURITY_DESCRIPTOR ({} bytes)",
+            qwords * std::mem::size_of::<u64>(),
+            sd_size,
+        );
+    }
 }

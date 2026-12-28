@@ -30,7 +30,7 @@ export function createKeepAwake({ koffi = null, platform = process.platform } = 
         return setState;
       }
       const lib = koffi.load('kernel32.dll');
-      const fn = lib.func('uint32_t SetThreadExecutionState(uint32_t esFlags)');
+      const fn = lib.func('uint32_t __stdcall SetThreadExecutionState(uint32_t esFlags)');
       setState = (flags) => fn(flags);
       const user32 = koffi.load('user32.dll');
       const msg = user32.func('intptr_t __stdcall SendMessageTimeoutW(intptr_t hwnd, uint32_t msg, uintptr_t wparam, intptr_t lparam, uint32_t flags, uint32_t timeout, void *result)');

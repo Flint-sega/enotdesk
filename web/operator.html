@@ -787,13 +787,17 @@ video.cursor-hidden{cursor:none}
         <p class="form-error" id="totp-confirm-error" aria-live="polite"></p>
       </div>
     </div>
-    <!-- 2FA включена: отключение по текущему паролю -->
+    <!-- 2FA включена: отключение по текущему паролю и коду 2FA (0B-7) -->
     <div id="totp-on" class="hidden">
       <p class="lead" data-i18n="totp.onLead">Вход требует код из приложения-аутентификатора или одноразовый резервный код.</p>
       <form class="form-stack" id="form-totp-disable" novalidate>
         <div class="field">
           <label for="totp-disable-password" data-i18n="totp.passwordLabel">Текущий пароль</label>
           <input id="totp-disable-password" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="field">
+          <label for="totp-disable-code" data-i18n="totp.disableCodeLabel">Код из приложения или резервный код</label>
+          <input id="totp-disable-code" inputmode="numeric" autocomplete="one-time-code" data-i18n-placeholder="op.totpPlaceholder" placeholder="6 цифр или резервный код" required>
         </div>
         <button id="btn-totp-disable" class="btn danger" type="submit" data-i18n="totp.disableBtn">Отключить 2FA</button>
       </form>

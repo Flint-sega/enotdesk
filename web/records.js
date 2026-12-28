@@ -302,5 +302,33 @@ export function bindRecords({ api, t, getLocale, showOnly, $, getRole = () => nu
     showHistory() { showOnly('view-history'); void renderHistory(); void renderManage('history'); },
     showAudit() { showOnly('view-audit'); void renderAudit(); void renderManage('audit'); },
     loadContactsIntoSelect,
+    reset() {
+      pages.contacts = 0;
+      pages.history = 0;
+      pages.audit = 0;
+      contactsQuery = '';
+      editing = null;
+      for (const kind of ['contacts', 'history', 'audit']) {
+        if (ui[kind].list) ui[kind].list.textContent = '';
+        if (ui[kind].status) ui[kind].status.textContent = '';
+        if (ui[kind].page) ui[kind].page.textContent = '';
+      }
+      const search = $('contact-search');
+      if (search) search.value = '';
+      $('contact-editor')?.classList.add('hidden');
+      for (const id of ['contact-name', 'contact-notes', 'contact-tags']) {
+        const node = $(id);
+        if (node) node.value = '';
+      }
+      const cerr = $('contact-error');
+      if (cerr) cerr.textContent = '';
+      const sel = $('conn-contact');
+      if (sel) sel.textContent = '';
+      for (const id of ['history-manage', 'audit-manage', 'audit-off']) $(id)?.classList.add('hidden');
+      for (const id of ['history-manage-note', 'audit-manage-note']) {
+        const node = $(id);
+        if (node) node.textContent = '';
+      }
+    },
   };
 }

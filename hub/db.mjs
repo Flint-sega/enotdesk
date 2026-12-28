@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
 // Схема hub.db — собственная БД хаба, независимая от enotdesk.db.
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 // Версионированные шаги схемы (тот же паттерн, что server/db.mjs): каждая база
 // проходит недостающие шаги по порядку, шаги идемпотентны.
@@ -156,6 +156,17 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    // Волна 0E-3: индексы точечных запросов виджета и контактов без полного скана.
+    version: 7,
+    up: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_contacts_visitor ON contacts(visitor_id);
+        CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(email);
+        CREATE INDEX IF NOT EXISTS idx_threads_contact ON threads(contact_id, channel, last_activity_at DESC);
+      `);
+    },
+  },
 ];
 
 function schemaVersion(db) {
@@ -182,17 +193,49 @@ function migrate(db) {
   }
 }
 
-// Ретенция хаба (аудит 12.10, P2): hub_sessions (внутри AES-GCM-шифротекст
-// bearer) и email_seen росли бесконечно — брошенные сессии и старые
-// Message-ID не чистились никогда. Сессии сносим после истечения + грэйс
-// (по умолчанию сутки, чтобы живой 12-часовой логин не снёсся на стыке часа);
-// email_seen — окно дедупа на рестарты поллера (IMAP и так отдаёт только unseen).
-export function runHubRetention(db, { nowMs = Date.now(), sessionGraceMs = 86_400_000, emailDays = 90 } = {}) {
+// Ретенция хаба (аудит 12.10, P2; расширено в Волне 0E-3):
+// hub_sessions (внутри AES-GCM-шифротекст bearer), email_seen и старые
+// завершённые/гостевые треды, сообщения и осиротевшие контакты не должны расти
+// бесконечно.
+export function runHubRetention(
+  db,
+  { nowMs = Date.now(), sessionGraceMs = 86_400_000, emailDays = 90, threadDays = 90 } = {},
+) {
+  const hasTable = (name) => Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
   const sessionCut = new Date(nowMs - sessionGraceMs).toISOString();
   const sessions = db.prepare('DELETE FROM hub_sessions WHERE expires_at < ?').run(sessionCut).changes;
   const emailCut = new Date(nowMs - emailDays * 86_400_000).toISOString();
   const emails = db.prepare('DELETE FROM email_seen WHERE created_at < ?').run(emailCut).changes;
-  return { sessions, emails };
+  let threads = 0;
+  let contacts = 0;
+  if (threadDays > 0 && hasTable('threads')) {
+    const threadCut = new Date(nowMs - threadDays * 86_400_000).toISOString();
+    const staleSub = "(SELECT id FROM threads WHERE (status = 'resolved' OR channel = 'chat') AND last_activity_at < ?)";
+    db.exec('BEGIN');
+    try {
+      if (hasTable('messages')) {
+        db.prepare(`DELETE FROM messages WHERE thread_id IN ${staleSub}`).run(threadCut);
+      }
+      if (hasTable('hub_join_tokens')) {
+        db.prepare(`DELETE FROM hub_join_tokens WHERE thread_id IN ${staleSub}`).run(threadCut);
+        db.prepare('DELETE FROM hub_join_tokens WHERE expires_at < ?').run(sessionCut);
+      }
+      threads = db.prepare("DELETE FROM threads WHERE (status = 'resolved' OR channel = 'chat') AND last_activity_at < ?")
+        .run(threadCut).changes;
+      if (hasTable('contacts')) {
+        contacts = db.prepare(
+          'DELETE FROM contacts WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM threads WHERE contact_id = contacts.id)',
+        ).run(threadCut).changes;
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+  return { sessions, emails, threads, contacts };
 }
 
 export function openHubDb(dbPath) {

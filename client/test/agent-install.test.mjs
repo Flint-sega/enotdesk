@@ -110,8 +110,8 @@ test('генератор: служба delayed-auto, идемпотентный 
   const s = buildInstallScript(BASE);
   assert.equal(s.match(/start= delayed-auto/g)?.length, 2, 'create и config');
   assert.match(s, /binPath= "\\"%APP_EXE%\\""/);
-  assert.match(s, new RegExp(`sc\\.exe create "%SVC_NAME%" .* DisplayName= "EnotDesk Agent"`));
-  assert.match(s, /sc\.exe failure "%SVC_NAME%" reset= 86400 actions= restart\/5000\/restart\/10000\/restart\/30000/);
+  assert.match(s, new RegExp(`sc\\.exe" create "%SVC_NAME%" .* DisplayName= "EnotDesk Agent"`));
+  assert.match(s, /sc\.exe" failure "%SVC_NAME%" reset= 86400 actions= restart\/5000\/restart\/10000\/restart\/30000/);
   assert.equal(s.includes(`set "SVC_NAME=${SVC_NAME}"`), true);
 });
 
@@ -120,7 +120,7 @@ test('генератор: одноразовый код во временных 
   assert.ok(s.includes('set "AGENT_CODE=abcd-1234_XYZ9"'), 'значение кода — одной строкой set');
   assert.ok(s.includes('set "ENV_SET=%ENV_BASE%\\0EDESK_AGENT_CODE=%AGENT_CODE%"'), 'код добавляется к env службы условно');
   assert.ok(s.includes('if not "%AGENT_CODE%"=="" set "ENV_SET='), 'без кода env чистый (апгрейд без регистрации)');
-  const regAdds = s.match(/reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EnotDeskAgent" \/v (Environment|AppEnvironment) \/t REG_MULTI_SZ/g)?.length ?? 0;
+  const regAdds = s.match(/reg\.exe" add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EnotDeskAgent" \/v (Environment|AppEnvironment) \/t REG_MULTI_SZ/g)?.length ?? 0;
   assert.equal(regAdds, 4, 'по два на Environment/AppEnvironment: с кодом и очистка без');
   assert.match(s, /:cleanup-env/);
   assert.match(s, /if %WAITN% lss 10 goto :wait-run/, 'граница ожидания старта службы 10×2 с');

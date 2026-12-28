@@ -31,6 +31,8 @@ const inst = createServer({
   turnSecret: process.env.ENOT_TURN_SECRET || '',
   // доверенные обратные прокси (IP или IPv4-CIDR через запятую); пусто — X-Forwarded-For не доверяется
   trustedProxy: process.env.ENOT_TRUSTED_PROXY || '',
+  // разрешённые локальные хосты webhooks (через запятую, например 127.0.0.1 для локального Hub)
+  webhookAllowHosts: process.env.ENOT_WEBHOOK_ALLOW_HOSTS || '',
   graceMs: process.env.ENOT_GRACE_MS ? parseInt(process.env.ENOT_GRACE_MS, 10) : undefined,
   // таймаут согласия (по умолчанию 5 минут); 0 — без таймаута. «0» не проходит
   // truthy-проверку, поэтому явный разбор с проверкой числа

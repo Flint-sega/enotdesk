@@ -121,7 +121,7 @@ $('toggle-accept').addEventListener('change', async (e) => {
 // параллельных вызовов (join-ссылка + автостарт уходят в один тик — ревью v0.4.6)
 let joinInFlight = false;
 let startHelpPromise = null;
-export async function startHelp() {
+export async function startHelp({ forJoin = false } = {}) {
   if (state.session || joinInFlight) return null;
   joinInFlight = true;
   const myEpoch = ++acceptEpoch;
@@ -130,7 +130,11 @@ export async function startHelp() {
   clientShow('registering');
   const run = (async () => {
     try {
-      const res = await enot.request('session.create', { autoApprovePassword: true });
+      // 0C-1: для enotdesk://join всегда отключаем autoApprovePassword, чтобы хост явно подтвердил доступ
+      const res = await enot.request('session.create', {
+        autoApprovePassword: !forJoin,
+        ...(forJoin ? { forJoin: true } : {}),
+      });
       if (res.status !== 201) throw new Error(res.body?.error?.message ?? t('client.serverAnswered', { status: res.status }));
       if (myEpoch !== acceptEpoch) {
         // Пользователь выключил приём подключений, пока session.create был в полёте (ревью P2-9)
@@ -186,10 +190,14 @@ enot.onJoinStart(({ server, token }) => {
 
 async function handleJoinStart(server, token) {
   if (startHelpPromise) await startHelpPromise;
-  if (server && state.session) {
+  // 0C-1: не прерываем уже активный подключённый сеанс и уважаем экран первого запуска
+  if ($('view-client')?.dataset.state === 'connected') return;
+  if (!$('firstrun-overlay')?.classList.contains('hidden')) return;
+  if (state.session) {
+    await enot.request('session.end', { sessionId: state.session.sessionId, asHost: true }).catch(() => {});
     cleanupSession();
   }
-  const session = state.session ?? await startHelp();
+  const session = await startHelp({ forJoin: true });
   if (!session) return;
   if (!server || !token) return;
   const status = $('join-status');

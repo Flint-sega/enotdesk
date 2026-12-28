@@ -22,6 +22,7 @@ test('подпись: известное тело подписывается т�
   const calls = [];
   const wh = createWebhooks(db, {
     fetchImpl: async (url, opts) => { calls.push({ url, opts }); return { ok: true }; },
+    allowHosts: ['127.0.0.1'],
     nowMs: () => FIXED_MS,
     secretKey: TEST_KEY,
   });
@@ -44,6 +45,7 @@ test('ретраи: постоянный сбой — 3 ретрая, потом
   let calls = 0;
   const wh = createWebhooks(db, {
     fetchImpl: async () => { calls += 1; return { ok: false }; },
+    allowHosts: ['127.0.0.1'],
     retryDelays: [1, 1, 1],
     secretKey: TEST_KEY,
   });
@@ -63,6 +65,7 @@ test('ретраи: разовый сбой сети (throw) — вторая п
       if (calls === 1) throw new Error('ECONNRESET');
       return { ok: true };
     },
+    allowHosts: ['127.0.0.1'],
     retryDelays: [1, 1, 1],
     secretKey: TEST_KEY,
   });
@@ -75,7 +78,7 @@ test('ретраи: разовый сбой сети (throw) — вторая п
 test('фильтр: событие вне списка не доставляется, пустой список — все события', async () => {
   const db = openDb(':memory:');
   const calls = [];
-  const wh = createWebhooks(db, { fetchImpl: async () => { calls.push(1); return { ok: true }; }, secretKey: TEST_KEY });
+  const wh = createWebhooks(db, { fetchImpl: async () => { calls.push(1); return { ok: true }; }, allowHosts: ['127.0.0.1'], secretKey: TEST_KEY });
   wh.configure('http://127.0.0.1:9/hook', SECRET, ['session.started']);
 
   await wh.emit('session.ended', {});
@@ -93,7 +96,7 @@ test('фильтр: событие вне списка не доставляет
 test('выключение: пустой url гасит доставку; не настроенные webhooks молчат', async () => {
   const db = openDb(':memory:');
   let calls = 0;
-  const wh = createWebhooks(db, { fetchImpl: async () => { calls += 1; return { ok: true }; }, secretKey: TEST_KEY });
+  const wh = createWebhooks(db, { fetchImpl: async () => { calls += 1; return { ok: true }; }, allowHosts: ['127.0.0.1'], secretKey: TEST_KEY });
   await wh.emit('session.started', {});
   assert.equal(calls, 0, 'без настроек доставки нет');
 
@@ -127,6 +130,7 @@ test('шифрование: в БД v1-шифтекст, а подпись по�
   const calls = [];
   const wh = createWebhooks(db, {
     fetchImpl: async (url, opts) => { calls.push({ url, opts }); return { ok: true }; },
+    allowHosts: ['127.0.0.1'],
     nowMs: () => FIXED_MS,
     secretKey: TEST_KEY,
   });
@@ -154,6 +158,7 @@ test('шифрование: старая строка с plaintext-секрет�
   // ключ даже не задан: legacy-plaintext читается как есть (decryptSecret)
   const wh = createWebhooks(db, {
     fetchImpl: async (url, opts) => { calls.push({ url, opts }); return { ok: true }; },
+    allowHosts: ['127.0.0.1'],
     nowMs: () => FIXED_MS,
     secretKey: '',
   });
@@ -169,12 +174,12 @@ test('шифрование: чужой ключ — доставка честн�
   const db = openDb(':memory:');
   let calls = 0;
   const fetchOk = async () => { calls += 1; return { ok: true }; };
-  createWebhooks(db, { fetchImpl: fetchOk, secretKey: TEST_KEY })
+  createWebhooks(db, { fetchImpl: fetchOk, allowHosts: ['127.0.0.1'], secretKey: TEST_KEY })
     .configure('http://127.0.0.1:9/hook', SECRET);
 
   const logLines = [];
   const whOther = createWebhooks(db, {
-    fetchImpl: fetchOk, secretKey: OTHER_KEY, log: (m) => logLines.push(String(m)),
+    fetchImpl: fetchOk, allowHosts: ['127.0.0.1'], secretKey: OTHER_KEY, log: (m) => logLines.push(String(m)),
   });
   const delivered = await whOther.emit('session.started', {});
   assert.equal(delivered, false, 'чужим ключом шифротекст не расшифровывается');
@@ -213,7 +218,7 @@ test('секрет не попадает в журнал доставки и в 
   const orig = console.error;
   console.error = (...a) => captured.push(a.map(String).join(' '));
   try {
-    const wh = createWebhooks(db, { fetchImpl: async () => ({ ok: false }), retryDelays: [1, 1, 1], secretKey: TEST_KEY });
+    const wh = createWebhooks(db, { fetchImpl: async () => ({ ok: false }), allowHosts: ['127.0.0.1'], retryDelays: [1, 1, 1], secretKey: TEST_KEY });
     wh.configure('http://127.0.0.1:9/hook', SECRET);
     await wh.emit('session.started', {});
   } finally {
@@ -224,7 +229,7 @@ test('секрет не попадает в журнал доставки и в 
   assert.ok(!logText.includes(SECRET), 'секрета нет в журнале');
   assert.ok(!logText.includes('127.0.0.1:9'), 'URL доставки тоже не журналируется');
 
-  const wh2 = createWebhooks(db, { secretKey: TEST_KEY });
+  const wh2 = createWebhooks(db, { allowHosts: ['127.0.0.1'], secretKey: TEST_KEY });
   wh2.configure('http://127.0.0.1:9/hook', SECRET);
   const state = wh2.get();
   assert.equal(state.configured, true);
@@ -238,7 +243,7 @@ test('секрет не попадает в журнал доставки и в 
 
 async function setup(t, extra = {}) {
   const dbPath = tmpDb(t);
-  const { base, port } = await startServer(t, { dbPath, secretKey: TEST_KEY, ...extra });
+  const { base, port } = await startServer(t, { dbPath, secretKey: TEST_KEY, webhookAllowHosts: '127.0.0.1', ...extra });
   const admin = await adminLogin(dbPath, base);
   return { base, port, admin };
 }
@@ -407,7 +412,7 @@ test('на живом сервере без ENOT_SECRET_KEY: настройка 
   const { base, admin } = await startServer(t, { dbPath, secretKey: '' }).then(async (s) => ({ ...s, admin: await adminLogin(dbPath, s.base) }));
 
   const refused = await api(base, 'POST', '/settings/webhooks', {
-    token: admin.token, body: { url: 'http://127.0.0.1:9/hook', secret: 'x'.repeat(20) },
+    token: admin.token, body: { url: 'https://hooks.example.com/hook', secret: 'x'.repeat(20) },
   });
   assert.equal(refused.status, 400);
   assert.equal(refused.json.error.code, 'bad_key');

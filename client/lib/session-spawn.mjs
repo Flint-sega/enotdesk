@@ -61,17 +61,17 @@ export function createSessionSpawner({ koffi, log = console, tokenMode = 'user' 
     });
 
     api = {
-      getActiveSession: kernel32.func('uint32 WTSGetActiveConsoleSessionId()'),
-      queryUserToken: wtsapi32.func('bool WTSQueryUserToken(uint32 SessionId, _Out_ void *Token)'),
-      closeHandle: kernel32.func('bool CloseHandle(void *Handle)'),
-      getCurrentProcess: kernel32.func('void * GetCurrentProcess()'),
-      openProcessToken: advapi32.func('bool OpenProcessToken(void *Process, uint32 Access, _Out_ void *Token)'),
+      getActiveSession: kernel32.func('uint32 __stdcall WTSGetActiveConsoleSessionId()'),
+      queryUserToken: wtsapi32.func('bool __stdcall WTSQueryUserToken(uint32 SessionId, _Out_ void *Token)'),
+      closeHandle: kernel32.func('bool __stdcall CloseHandle(void *Handle)'),
+      getCurrentProcess: kernel32.func('void * __stdcall GetCurrentProcess()'),
+      openProcessToken: advapi32.func('bool __stdcall OpenProcessToken(void *Process, uint32 Access, _Out_ void *Token)'),
       duplicateTokenEx: advapi32.func(
-        'bool DuplicateTokenEx(void *Existing, uint32 Access, void *Attrs, int Impersonation, int Type, _Out_ void *NewToken)',
+        'bool __stdcall DuplicateTokenEx(void *Existing, uint32 Access, void *Attrs, int Impersonation, int Type, _Out_ void *NewToken)',
       ),
-      setTokenInformation: advapi32.func('bool SetTokenInformation(void *Token, int Class, void *Info, uint32 Length)'),
+      setTokenInformation: advapi32.func('bool __stdcall SetTokenInformation(void *Token, int Class, void *Info, uint32 Length)'),
       createAsUser: advapi32.func(
-        'bool CreateProcessAsUserW(void *Token, const void *Application, const void *CommandLine, '
+        'bool __stdcall CreateProcessAsUserW(void *Token, const void *Application, const void *CommandLine, '
         + 'void *ProcessAttrs, void *ThreadAttrs, bool Inherit, uint32 Flags, void *Environment, '
         + 'const void *Directory, _Inout_ EdeskStartupInfoW *StartupInfo, _Out_ EdeskProcessInfo *ProcessInfo)',
       ),

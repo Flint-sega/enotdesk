@@ -197,8 +197,8 @@ test('showToast linux: консольный пользователь из getent
   assert.deepEqual(spawnSync.calls[0].args, ['passwd', '1000'], 'обычный пользователь — uid 1000');
   const send = spawnSync.calls[1];
   assert.equal(send.file, 'sudo');
-  assert.deepEqual(send.args.slice(0, 4), ['-u', 'kassa', 'notify-send', 'EnotDesk'], 'от консольного пользователя');
-  assert.equal(send.args[4], 'Проверьте терминал', 'текст сообщения');
+  assert.deepEqual(send.args.slice(0, 5), ['-u', 'kassa', 'notify-send', '--', 'EnotDesk'], 'от консольного пользователя');
+  assert.equal(send.args[5], 'Проверьте терминал', 'текст сообщения');
 });
 
 test('showToast linux: timeoutSec — notify-send -t в миллисекундах', async () => {
@@ -206,7 +206,7 @@ test('showToast linux: timeoutSec — notify-send -t в миллисекунда
     ? { status: 0, stdout: 'kassa:x:1000:1000::/home/kassa:/bin/bash\n' }
     : { status: 0 }));
   await showToast('linux', 'Подключился оператор', { spawnSync, title: 'EnotDesk', timeoutSec: 60 });
-  assert.deepEqual(spawnSync.calls[1].args, ['-u', 'kassa', 'notify-send', '-t', '60000', 'EnotDesk', 'Подключился оператор']);
+  assert.deepEqual(spawnSync.calls[1].args, ['-u', 'kassa', 'notify-send', '-t', '60000', '--', 'EnotDesk', 'Подключился оператор']);
 });
 
 test('showToast linux: нет консольного пользователя / сбой notify-send — честный отказ', async () => {

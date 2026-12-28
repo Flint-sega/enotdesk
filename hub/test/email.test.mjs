@@ -591,19 +591,33 @@ test('креды: валидация — мусорный host/port/from, пус
   assert.equal(s.getEmail(), null);
 });
 
-test('креды: частичный патч — pass опущен, прежний сохраняется; host меняется', () => {
+test('креды: частичный патч — pass опущен при том же host/port/user/tls → сохраняется; смена host сбрасывает pass (0E-6)', () => {
   const db = openHubDb(':memory:');
   const s = createSettingsStore(db, { secretKey: 'k'.repeat(32), nowMs: NOW });
   s.setEmail(FULL);
+  // Смена только smtp.from при неизменных host/port/user/tls сохраняет оба пароля
   const ok = s.setEmail({
-    imap: { host: 'imap2.test', port: 993, tls: true, user: 'support', pass: '' },
-    smtp: { host: 'smtp.test', port: 465, tls: true, user: 'support', pass: '', from: 'support@test.example' },
+    imap: { host: 'imap.test', port: 993, tls: true, user: 'support', pass: '' },
+    smtp: { host: 'smtp.test', port: 465, tls: true, user: 'support', pass: '', from: 'help@test.example' },
   });
   assert.ok(ok);
   const got = s.getEmail();
-  assert.equal(got.imap.host, 'imap2.test');
+  assert.equal(got.smtp.from, 'help@test.example');
   assert.equal(got.imap.pass, 'p4ssw0rd');
   assert.equal(got.smtp.pass, 'smtp-pw');
+  // 0E-6: смена imap.host без пароля НЕ переиспользует старый пароль
+  const changedImap = s.setEmail({
+    imap: { host: 'imap2.test', port: 993, tls: true, user: 'support', pass: '' },
+    smtp: { host: 'smtp.test', port: 465, tls: true, user: 'support', pass: '', from: 'help@test.example' },
+  });
+  assert.equal(changedImap, 'invalid');
+  // Смена smtp.host без пароля сбрасывает smtp.pass (не утекает на новый сервер)
+  const changedSmtp = s.setEmail({
+    imap: { host: 'imap.test', port: 993, tls: true, user: 'support', pass: '' },
+    smtp: { host: 'smtp2.test', port: 465, tls: true, user: 'support', pass: '', from: 'help@test.example' },
+  });
+  assert.ok(changedSmtp);
+  assert.equal(s.getEmail().smtp.pass, '');
 });
 
 test('креды: смена ENOT_SECRET_KEY — getEmail честно null (канал выключен)', () => {

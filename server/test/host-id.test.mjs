@@ -32,16 +32,20 @@ test('кривой hostId и короткий пароль — 400', async (t) =
   assert.equal(bad2.json.error?.code, 'bad_password');
 });
 
-test('повторный create с тем же hostId завершает старый сеанс (superseded) и создаёт новый', async (t) => {
+test('повторный create с тем же hostId требует hostSecret или previousHostToken; чужой запрос → 409', async (t) => {
   const { base } = await setup(t);
   const first = await api(base, 'POST', '/sessions', { body: { hostId: '123456789', password: 'пароль-раз' } });
   assert.equal(first.status, 201);
-  const second = await api(base, 'POST', '/sessions', { body: { hostId: '123456789', password: 'пароль-два' } });
+  // чужой запрос без доказательства владения не рвёт живой сеанс
+  const hijack = await api(base, 'POST', '/sessions', { body: { hostId: '123456789', password: 'пароль-чужой' } });
+  assert.equal(hijack.status, 409);
+  assert.equal(hijack.json.error?.code, 'host_id_active');
+  // владелец с previousHostToken завершает старый сеанс (superseded) и создаёт новый
+  const second = await api(base, 'POST', '/sessions', {
+    body: { hostId: '123456789', password: 'пароль-два', previousHostToken: first.json.hostToken },
+  });
   assert.equal(second.status, 201);
   assert.notEqual(second.json.sessionId, first.json.sessionId);
-  // история хранит оба, живой — ровно один (новый)
-  const h = await api(base, 'GET', '/history?limit=10', { token: second.json ? undefined : undefined });
-  void h;
 });
 
 test('оператор подключается по hostId на waiting-сеанс', async (t) => {
@@ -57,12 +61,11 @@ test('оператор подключается по hostId на waiting-сеа�
 
 test('по hostId не находим завершённый сеанс', async (t) => {
   const { base, admin } = await setup(t);
-  const reg = await api(base, 'POST', '/sessions', { body: { hostId: '111222333', password: 'пароль-на-запуск' } });
+  const hostSecret = 'secret-111222333-owner-0123456789';
+  const reg = await api(base, 'POST', '/sessions', { body: { hostId: '111222333', hostSecret, password: 'пароль-на-запуск' } });
   assert.equal(reg.status, 201);
-  const end = await api(base, 'POST', `/sessions/${reg.json.sessionId}/end`, { body: {}, headers: { authorization: `Bearer host-token` } });
-  void end;
-  // end требует host-токен — завершим по-другому: supersede новым сеансом
-  const second = await api(base, 'POST', '/sessions', { body: { hostId: '111222333', password: 'пароль-второй' } });
+  // supersede новым сеансом того же владельца (по hostSecret, без previousHostToken — имитация перезапуска)
+  const second = await api(base, 'POST', '/sessions', { body: { hostId: '111222333', hostSecret, password: 'пароль-второй' } });
   assert.equal(second.status, 201);
   const claim = await api(base, 'POST', `/sessions/111222333/claim`, { token: admin.token, body: { password: 'пароль-второй' } });
   assert.equal(claim.status, 201);

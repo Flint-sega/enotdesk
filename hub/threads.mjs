@@ -123,19 +123,41 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
       .all(threadId).map(outMessage);
   }
 
-  // Контакты: тем же visitor_id (или тем же email) — одна строка, история общая.
-  function ensureContact({ visitorId = null, email = null, name = null } = {}) {
+  function recentGuestMessages(threadId, limit = 50) {
+    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+    return db.prepare(`
+      SELECT * FROM messages WHERE thread_id = ? AND type != 'note'
+      ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(threadId, n).reverse().map(outMessage);
+  }
+
+  function getThreadMeta(id) {
+    const row = threadRow(id);
+    return row ? outThread(row) : null;
+  }
+
+  function threadVisitorId(threadId, { channel = null } = {}) {
+    if (!threadId) return null;
+    const row = channel && CHANNELS.includes(channel)
+      ? db.prepare('SELECT c.visitor_id FROM threads t JOIN contacts c ON c.id = t.contact_id WHERE t.id = ? AND t.channel = ?').get(threadId, channel)
+      : db.prepare('SELECT c.visitor_id FROM threads t JOIN contacts c ON c.id = t.contact_id WHERE t.id = ?').get(threadId);
+    return row?.visitor_id ?? null;
+  }
+
+  // Контакты: тем же visitor_id (или тем же email при allowEmailMerge=true).
+  // Гости виджета передают allowEmailMerge=false: неподтверждённый email из
+  // виджета НЕ склеивается с существующим email/manual-контактом (0E-8).
+  function ensureContact({ visitorId = null, email = null, name = null, allowEmailMerge = true } = {}) {
     let row = null;
     if (visitorId) {
       row = db.prepare('SELECT * FROM contacts WHERE visitor_id = ?').get(visitorId) || null;
     }
-    if (!row && email) {
+    if (!row && email && allowEmailMerge) {
       row = db.prepare('SELECT * FROM contacts WHERE email = ?').get(email) || null;
     }
     if (row) {
-      // дополняем пустые поля, если пришли (visitor пришёл позже email-контакта)
-      db.prepare('UPDATE contacts SET visitor_id = COALESCE(visitor_id, ?), name = COALESCE(name, ?) WHERE id = ?')
-        .run(visitorId, name, row.id);
+      db.prepare('UPDATE contacts SET visitor_id = COALESCE(visitor_id, ?), email = COALESCE(email, ?), name = COALESCE(name, ?) WHERE id = ?')
+        .run(visitorId, email, name, row.id);
       return contactRow(row.id);
     }
     const id = crypto.randomUUID();
@@ -147,7 +169,7 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
   // Создание треда (чат/email/ручной тикет). contact — уже sanitized-поля;
   // firstMessage — первое сообщение треда (автор contact для ручного тикета);
   // всё проверяется до INSERT — мусор не оставляет полупустых строк.
-  function createThread({ channel, subject, contact = null, tags = null, firstMessage = null }) {
+  function createThread({ channel, subject, contact = null, tags = null, firstMessage = null, allowEmailMerge }) {
     if (!CHANNELS.includes(channel)) return null;
     const subj = sanitizeText(subject, THREAD_LIMITS.subject);
     if (!subj) return null;
@@ -163,6 +185,7 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
         visitorId: contact.visitorId ?? null,
         email: contact.email ?? null,
         name: contact.name ?? null,
+        allowEmailMerge: allowEmailMerge ?? (channel !== 'chat'),
       });
       contactRowId = row.id;
     }
@@ -274,9 +297,17 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
     return outMessage(db.prepare('SELECT * FROM messages WHERE id = ?').get(id));
   }
 
-  function getThread(id) {
+  function getThread(id, opts) {
     const row = threadRow(id);
     if (!row) return null;
+    if (opts && (opts.limit !== undefined || opts.offset !== undefined)) {
+      let limit = Number.isInteger(opts.limit) ? opts.limit : 100;
+      limit = Math.min(Math.max(limit, 1), 500);
+      const offset = Number.isInteger(opts.offset) && opts.offset > 0 ? opts.offset : 0;
+      const messages = db.prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at, rowid LIMIT ? OFFSET ?')
+        .all(id, limit, offset).map(outMessage);
+      return { thread: outThread(row), messages };
+    }
     return { thread: outThread(row), messages: listMessages(id) };
   }
 
@@ -331,9 +362,16 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
   }
 
   // Последние треды контакта (визит-история, ≤limit): наружные объекты без сообщений.
-  function listContactThreads(contactId, limit = 20) {
+  // channel ограничивает выборку (виджет запрашивает только 'chat', 0E-8).
+  function listContactThreads(contactId, limit = 20, { channel = null } = {}) {
     if (!contactId) return [];
     const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 50) : 20;
+    if (channel && CHANNELS.includes(channel)) {
+      return db.prepare(`
+        SELECT * FROM threads WHERE contact_id = ? AND channel = ?
+        ORDER BY last_activity_at DESC, id DESC LIMIT ?
+      `).all(contactId, channel, n).map(outThread);
+    }
     return db.prepare(`
       SELECT * FROM threads WHERE contact_id = ?
       ORDER BY last_activity_at DESC, id DESC LIMIT ?
@@ -396,8 +434,8 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
   }
 
   return {
-    createThread, getThread, listThreads, updateThread, setRating,
-    listMessages, appendMessage,
+    createThread, getThread, getThreadMeta, listThreads, updateThread, setRating,
+    listMessages, recentGuestMessages, threadVisitorId, appendMessage,
     listCanned, createCanned, deleteCanned,
     setPresence, getPresence, listPresence,
     rememberAgent, agentNames,

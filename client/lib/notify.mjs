@@ -43,14 +43,14 @@ function winToast(message, title, koffi, timeoutSec) {
   // агент-режиме честно отказывал native-unavailable (дефект №11, живой сеанс
   // 28.09; тот же корень чинили в native-input v0.3.2). x64 stdcall не нужен.
   const krn32 = koffi.load('kernel32.dll');
-  const getActiveSession = krn32.func('uint32 WTSGetActiveConsoleSessionId()');
+  const getActiveSession = krn32.func('uint32 __stdcall WTSGetActiveConsoleSessionId()');
   const sessionId = getActiveSession();
   // Нет активной консольной сессии: документированный возврат 0xFFFFFFFF
   // (0 трактуем наравне — страховка от «0 = нет» в старых комментариях WinAPI).
   if (!sessionId || sessionId === 0xFFFFFFFF) return Promise.resolve({ ok: false, reason: 'no-active-session' });
   const wts = koffi.load('wtsapi32.dll');
   const send = wts.func(
-    'bool WTSSendMessageW(void *hServer, uint32 SessionId, const void *pTitle, uint32 TitleLength, '
+    'bool __stdcall WTSSendMessageW(void *hServer, uint32 SessionId, const void *pTitle, uint32 TitleLength, '
     + 'const void *pMessage, uint32 MessageLength, uint32 Style, uint32 Timeout, void *pResponse, bool bWait)',
   );
   const utf16 = (s) => Buffer.concat([Buffer.from(s, 'utf16le'), Buffer.from([0, 0])]);
@@ -102,7 +102,7 @@ function linuxToast(message, title, spawnSync, timeoutSec) {
     // notify-send [-t мс] <summary> [body]: summary — заголовок, body — текст;
     // -t — пожелание серверу уведомлений (GNOME может закрыть раньше)
     const expire = timeoutSec > 0 ? ['-t', String(timeoutSec * 1000)] : [];
-    const r = spawnSync('sudo', ['-u', user, 'notify-send', ...expire, title, message], { timeout: 5000 });
+    const r = spawnSync('sudo', ['-u', user, 'notify-send', ...expire, '--', title, message], { timeout: 5000 });
     return r?.status === 0 ? { ok: true } : { ok: false, reason: 'notify-failed' };
   } catch {
     return { ok: false, reason: 'notify-failed' };

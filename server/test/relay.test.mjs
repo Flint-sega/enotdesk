@@ -15,6 +15,16 @@ test('relay: upload по hostToken → 201, скачивание по ссылк
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
   const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
   assert.equal(claim.status, 201);
+  // 0B-10: hostToken в pending-consent не допускается на /relay; после approve — 201
+  const beforeApprove = await fetch(base + '/api/v1/relay', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${hostToken}`, 'content-type': 'application/octet-stream', 'x-file-name': 'early.txt' },
+    body: Buffer.from('early'),
+  });
+  assert.equal(beforeApprove.status, 401);
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
 
   // загрузка сырым телом
   const payload = Buffer.from('EnotDesk relay file content — проверка', 'utf8');
@@ -78,6 +88,9 @@ test('relay: с publicUrl url абсолютный — скачивание и W
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
   const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
   assert.equal(claim.status, 201);
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
   const op = wsConnect(port);
   await wsAuth(op, { type: 'auth', role: 'operator', sessionId, token: admin.token, claimId: claim.json.claimId });
 
@@ -120,7 +133,10 @@ test('relay: без publicUrl url относительный (регрессия
   const { sessionId, password, hostToken } = reg.json;
   const host = wsConnect(port);
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
-  await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
 
   const res = await fetch(base + '/api/v1/relay', {
     method: 'POST',
@@ -148,6 +164,9 @@ test('relay: кириллическое имя (encoded) сохраняется 
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
   const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
   assert.equal(claim.status, 201);
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
 
   const name = encodeURIComponent('отчёт за год.txt');
   const res = await fetch(base + '/api/v1/relay', {
@@ -205,6 +224,9 @@ test('relay: chunked (без Content-Length) → 411 (ревью 10.10), вал�
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
   const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
   assert.equal(claim.status, 201);
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
 
   // chunked-загрузка (undici шлёт Transfer-Encoding: chunked, когда body —
   // поток без длины): глобальный потолок релея считает байты по декларации,
@@ -252,7 +274,10 @@ test('relay: ошибка записи (ENOTDIR) → честный 507 write_fa
   const { sessionId, password, hostToken } = reg.json;
   const host = wsConnect(port);
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
-  await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
 
   // каталог релея превращаем в файл: createWriteStream(<файл>/x.bin) → ENOTDIR
   t.after(() => { try { fs.rmSync(relayDir, { force: true }); } catch { /* нет */ } });
@@ -286,7 +311,10 @@ test('relay: ошибка чтения (EISDIR/TOCTOU) при скачивани
   const { sessionId, password, hostToken } = reg.json;
   const host = wsConnect(port);
   await wsAuth(host, { type: 'auth', role: 'host', sessionId, token: hostToken });
-  await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  const claim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password } });
+  assert.equal((await api(base, 'POST', `/sessions/${sessionId}/decision`, {
+    token: hostToken, body: { claimId: claim.json.claimId, allow: true },
+  })).status, 200);
 
   const up = await fetch(base + '/api/v1/relay', {
     method: 'POST',

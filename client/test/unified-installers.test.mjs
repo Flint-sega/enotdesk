@@ -152,8 +152,13 @@ test('build/unified-setup.nsi: контракт безопасности, ОС, 
   assert.match(nsi, /Push "\/SERVER="\s*\r?\n\s*Call ExtractCliValue/);
   assert.ok(nsi.indexOf('--updated"') < nsi.indexOf('/D=$INSTDIR'), '--updated идёт до /D=');
   assert.ok(nsi.indexOf('--force-run"') < nsi.indexOf('/D=$INSTDIR'), '--force-run идёт до /D=');
-  // P1-6: автоподхват локального файла только с манифестом
-  assert.match(nsi, /\$\{AndIf\} \$\{FileExists\} "\$EXEDIR\\\$ExpectedFile"\s*\r?\n\s*\$\{AndIf\} \$\{FileExists\} "\$EXEDIR\\EnotDesk-install-manifest\.json"/);
+  // 0E-12: автоподхват локального файла в $EXEDIR без /LOCAL= запрещён;
+  // вшитые SHA-256 и проверка manifest.version обязательны, при отказе/несовпадении
+  // PrimaryBase уходит в FALLBACK_BASE_URL до выхода с кодом 12.
+  assert.doesNotMatch(nsi, /\$\{AndIf\} \$\{FileExists\} "\$EXEDIR\\\$ExpectedFile"/, 'автоподхват в $EXEDIR без /LOCAL= отключён');
+  assert.match(nsi, /^!ifndef EXPECTED_SHA256_X64$/m);
+  assert.match(nsi, /^!ifndef EXPECTED_SHA256_IA32$/m);
+  assert.match(nsi, /StrCmpS \$ManifestVer "\$\{APP_VERSION\}"/);
   assert.match(nsi, /Delete "\$PayloadPath"[\s\S]*?StrCpy \$0 12/, 'удаление битого файла при провале SHA-256');
   assert.equal(toFourPartVersion('1.2.3-rc.1'), '1.2.3.0');
   assert.equal(normalizePrimaryBaseUrl('https://support.ruenot.site/'), 'https://support.ruenot.site/api/v1/downloads-files');
@@ -240,7 +245,7 @@ test('EnotDesk-linux-setup.sh: bash -n, онлайн-установка с SHA-2
   assert.ok(!fs.existsSync(desktop), 'ярлык удалён');
   assert.ok(!fs.existsSync(path.join(fakeHome, '.local/lib/enotdesk')), 'каталог установки удалён');
 
-  // 5. P1-6: подброшенный файл без манифеста рядом со скриптом НЕ подхватывается автоматически
+  // 5. 0E-12: подброшенный файл (даже с манифестом) рядом со скриптом НЕ подхватывается без --local
   const dropDir = mkTmp(t, 'enot-drop-');
   const dropScript = path.join(dropDir, 'EnotDesk-linux-setup.sh');
   fs.writeFileSync(dropScript, renderLinuxInstaller({
@@ -250,7 +255,8 @@ test('EnotDesk-linux-setup.sh: bash -n, онлайн-установка с SHA-2
     allowHttp: true,
   }), { mode: 0o755 });
   fs.copyFileSync(path.join(distDir, payloadFile), path.join(dropDir, payloadFile));
+  fs.copyFileSync(path.join(distDir, MANIFEST_NAME), path.join(dropDir, MANIFEST_NAME));
   const dropRun = await runAsync('bash', [dropScript, '--user', '--yes'], { env });
-  assert.notEqual(dropRun.status, 0, 'без манифеста автоподхват локального файла запрещён');
+  assert.notEqual(dropRun.status, 0, 'без --local автоподхват соседнего файла+манифеста запрещён');
   assert.ok(!fs.existsSync(path.join(fakeHome, '.local/lib/enotdesk/enotdesk')));
 });

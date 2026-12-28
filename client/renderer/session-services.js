@@ -123,10 +123,13 @@ $('client-chat-input').addEventListener('keydown', (e) => {
 // Имя оператора для списка участников (ADR 0035): из operator-joined.
 export const operatorName = (id) => state.operators.get(id)?.name ?? '';
 
+const ALLOWED_HOST_CHANNELS = new Set(['input', 'chat', 'clip', 'file', 'term']);
+
 // Host-сторона: приём каналов оператора. opKey (claimId) различает операторов —
 // каналы keyed `${label}:${opKey}`; ввод ЛЮБОГО оператора идёт в одну очередь
 // инъекции (last-write-wins, модель RustDesk).
 export function wireHostChannel(ch, opKey = 'primary') {
+  if (!ch || !ALLOWED_HOST_CHANNELS.has(ch.label)) return;
   state.dcs ??= {};
   state.dcs[`${ch.label}:${opKey}`] = ch;
   // Зеркало в персональную карту оператора: fan-out (чат/буфер) и дроп

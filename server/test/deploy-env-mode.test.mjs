@@ -11,7 +11,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
-const REMOTE_ENV = '/tmp/enotdesk-install/deploy.env';
+const REMOTE_DIR = '/tmp/enotdesk-install.TEST01';
+const REMOTE_ENV = `${REMOTE_DIR}/deploy.env`;
 const skip = process.platform === 'win32' ? 'деплой-скрипт — bash, Linux/macOS' : false;
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
@@ -32,6 +33,7 @@ function withFakes(t) {
   };
   write('ssh', `
 case "$*" in
+  *"mktemp -d /tmp/enotdesk-install.XXXXXX"*) echo ${q(REMOTE_DIR)} ;;
   *"install -m 0600 /dev/null"*"deploy.env"*) touch ${q(created)} ;;
   *"nohup bash -c"*) echo 4242 ;;
   *__ENOT_DONE__*) echo __ENOT_DONE__ ;;

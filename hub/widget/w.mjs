@@ -220,6 +220,7 @@ async function submitOffline(e) {
         email: $('w-offline-email').value.trim(),
         subject: $('w-offline-subject').value.trim(),
         text: $('w-offline-text').value.trim(),
+        consent: consented(),
       }),
     });
     if (res.status !== 201) {

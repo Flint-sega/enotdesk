@@ -31,14 +31,14 @@ export function waylandAdapterProbe(env = process.env) {
 
 // Попытка загрузить koffi и собрать адаптер текущей ОС. Любая неудача — инертный
 // режим с ЧЕСТНОЙ причиной (SAC/антивирус, ABI, пути portable — видно в статусе).
-export function loadPlatformAdapter(koffi) {
+export function loadPlatformAdapter(koffi, { platform = process.platform, arch = process.arch } = {}) {
   if (!koffi) return inertAdapter('koffi-missing');
   const wayland = waylandAdapterProbe();
   if (wayland) return wayland;
   try {
-    if (process.platform === 'darwin') return macAdapter(koffi);
-    if (process.platform === 'win32') return winAdapter(koffi);
-    if (process.platform === 'linux') return x11Adapter(koffi);
+    if (platform === 'darwin') return macAdapter(koffi);
+    if (platform === 'win32') return winAdapter(koffi, { arch });
+    if (platform === 'linux') return x11Adapter(koffi);
   } catch (e) {
     // библиотеки ОС могут отсутствовать — честный отказ вместо падения
     return inertAdapter('adapter-error: ' + (e?.message ?? e));
@@ -129,36 +129,25 @@ function macAdapter(koffi) {
   };
 }
 
-// Windows SendInput через koffi.
-function winAdapter(koffi) {
+// Windows SendInput через koffi (0C-5: явный __stdcall + ветвление INPUT 28B ia32 / 40B x64).
+function winAdapter(koffi, { arch = process.arch } = {}) {
+  const is32 = arch === 'ia32';
+  const INPUT_SIZE = is32 ? 28 : 40;
+  const UNION_OFF = is32 ? 4 : 8;
   const user32 = koffi.load('user32.dll');
-  // ВАЖНО (ревью GLM-5.3 #2 + живой сеанс 26.09): у koffi 3 lib.func с ДВУМЯ
-  // аргументами (прототип, {stdcall:true}) уходит в классический парсер
-  // (имя, тип, параметры) и падает «Unexpected character '-' in type specifier».
-  // Один аргумент — прототип-строка — парсится корректно (проверено koffi.proto);
-  // на x64 Windows отдельное соглашение stdcall не требуется (единое ABI).
-  const SendInput = user32.func('unsigned int SendInput(int, void *, int)');
-  const SetCursorPos = user32.func('bool SetCursorPos(int, int)');
-  const GetSystemMetrics = user32.func('int GetSystemMetrics(int)');
-  // Прямоугольник окна по HWND (дефект №5): координаты ввода при окне-источнике
-  // должны маппиться на окно, а не на весь дисплей. Именованный тип живёт в
-  // общем реестре koffi на процесс: повторная регистрация бросает «Duplicate
-  // type name», а winAdapter пересобирается после каждого resetAdapter —
-  // глотаем только дубликат (ревью 28.09).
+  const SendInput = user32.func('unsigned int __stdcall SendInput(int, void *, int)');
+  const SetCursorPos = user32.func('bool __stdcall SetCursorPos(int, int)');
+  const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int)');
   try {
     koffi.struct('ENOT_WINDOW_RECT', { left: 'long', top: 'long', right: 'long', bottom: 'long' });
   } catch (e) {
     if (!/Duplicate type name/.test(e.message)) throw e;
   }
-  const GetWindowRect = user32.func('int GetWindowRect(void *, _Out_ ENOT_WINDOW_RECT *)');
+  const GetWindowRect = user32.func('int __stdcall GetWindowRect(void *, _Out_ ENOT_WINDOW_RECT *)');
   const VK = { shift: 0x10, control: 0x11, alt: 0x12, meta: 0x5b, enter: 0x0d, tab: 0x09, escape: 0x1b, backspace: 0x08, space: 0x20, delete: 0x2e, insert: 0x2d, capslock: 0x14, numlock: 0x90, printscreen: 0x2c,
     f1: 0x70, f2: 0x71, f3: 0x72, f4: 0x73, f5: 0x74, f6: 0x75, f7: 0x76, f8: 0x77, f9: 0x78, f10: 0x79, f11: 0x7a, f12: 0x7b,
     home: 0x24, end: 0x23, pageup: 0x21, pagedown: 0x22, arrowup: 0x26, arrowdown: 0x28, arrowleft: 0x25, arrowright: 0x27,
-    // VK_OEM_* (US-раскладка): пунктуация протокола (ревью GLM-5.3 v0.3.0 — раньше
-    // дефис/точка/запятая и др. молча терялись: пароли/URL/e-mail не набрать)
     '-': 0xbd, '=': 0xbb, '.': 0xbe, ',': 0xbc, '/': 0xbf, ';': 0xba, "'": 0xde, '[': 0xdb, ']': 0xdd, '\\': 0xdc, '`': 0xc0 };
-  // Расширенные клавиши (KEYEVENTF_EXTENDEDKEY): стрелки/навигация без флага
-  // часть приложений трактует как numpad-двойники
   const VK_EXTENDED = new Set(['delete', 'insert', 'numlock', 'printscreen', 'home', 'end', 'pageup', 'pagedown', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
   const VK_LETTERS = 0x41; // 'A'..'Z'
   const VK_NUMS = 0x30; // '0'..'9'
@@ -169,12 +158,12 @@ function winAdapter(koffi) {
   };
   let sendFails = 0; // нулевой возврат SendInput/SetCursorPos: инъекция заблокирована (UIPI и т.п.)
   const keyInput = (vk, down, extended) => {
-    // x64-раскладка INPUT+KEYBDINPUT: type@0, wVk@8, wScan@10, dwFlags@12, time@16, extra@20.
-    const buf = Buffer.alloc(40);
+    // INPUT+KEYBDINPUT: x64 (40B, union@8) / ia32 (28B, union@4).
+    const buf = Buffer.alloc(INPUT_SIZE);
     buf.writeUInt32LE(1, 0); // INPUT_KEYBOARD
-    buf.writeUInt16LE(vk, 8); // wVk
-    buf.writeUInt16LE(0, 10); // wScan
-    buf.writeUInt32LE((down ? 0 : 2) | (extended ? 4 : 0), 12); // KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY
+    buf.writeUInt16LE(vk, UNION_OFF); // wVk
+    buf.writeUInt16LE(0, UNION_OFF + 2); // wScan
+    buf.writeUInt32LE((down ? 0 : 2) | (extended ? 4 : 0), UNION_OFF + 4); // dwFlags
     return buf;
   };
   const mouseFlag = (btn, down) => {
@@ -182,26 +171,18 @@ function winAdapter(koffi) {
     return map[btn][down ? 0 : 1];
   };
   const mouseInput = (flag) => {
-    // x64-раскладка INPUT+MOUSEINPUT: type@0, dx@8, dy@12, mouseData@16, dwFlags@20, time@24, dwExtraInfo@32.
-    // Ранее dwFlags писался на 8 (в поле dx) — клики уходили с нулевыми флагами
-    // и не нажимались вовсе (живой сеанс 26.09, машина владельца).
-    const buf = Buffer.alloc(40);
+    // INPUT+MOUSEINPUT: x64 (40B, union@8, dwFlags@20) / ia32 (28B, union@4, dwFlags@16).
+    const buf = Buffer.alloc(INPUT_SIZE);
     buf.writeUInt32LE(0, 0); // INPUT_MOUSE
-    buf.writeUInt32LE(0, 8); // dx
-    buf.writeUInt32LE(0, 12); // dy
-    buf.writeUInt32LE(0, 16); // mouseData
-    buf.writeUInt32LE(flag, 20); // dwFlags
+    buf.writeUInt32LE(0, UNION_OFF); // dx
+    buf.writeUInt32LE(0, UNION_OFF + 4); // dy
+    buf.writeUInt32LE(0, UNION_OFF + 8); // mouseData
+    buf.writeUInt32LE(flag, UNION_OFF + 12); // dwFlags
     return buf;
   };
-  const sendOne = (buf) => { if (!SendInput(1, buf, 40)) sendFails++; };
-  // Последняя позиция курсора от move(): фолбэк для кнопок без координат.
-  // NC-области заголовка («свернуть»/«закрыть») взводятся по WM_MOUSEMOVE, и
-  // «голый» down/up сразу после SetCursorPos окном игнорируется (живой сеанс
-  // 28.09: клик по «–» срабатывал только после локального движения мыши на хосте).
+  const sendOne = (buf) => { if (!SendInput(1, buf, INPUT_SIZE)) sendFails++; };
   let lastX = null;
   let lastY = null;
-  // Абсолютные координаты SendInput нормированы на весь виртуальный стол
-  // (SM_X/Y/CX/CYVIRTUALSCREEN = 76..79): мониторы с отрицательными координатами.
   const absButtonPacket = (flag) => {
     const vsX = GetSystemMetrics(76);
     const vsY = GetSystemMetrics(77);
@@ -209,13 +190,13 @@ function winAdapter(koffi) {
     const vsH = GetSystemMetrics(79);
     const nx = vsW > 1 ? Math.round(((lastX - vsX) * 65535) / (vsW - 1)) : 0;
     const ny = vsH > 1 ? Math.round(((lastY - vsY) * 65535) / (vsH - 1)) : 0;
-    const buf = Buffer.alloc(80); // два INPUT по 40: [абсолютный move][кнопка]
+    const buf = Buffer.alloc(INPUT_SIZE * 2); // два INPUT: [абсолютный move][кнопка]
     buf.writeUInt32LE(0, 0); // INPUT_MOUSE
-    buf.writeUInt32LE(nx >>> 0, 8); // dx
-    buf.writeUInt32LE(ny >>> 0, 12); // dy
-    buf.writeUInt32LE(0xc001, 20); // MOUSEEVENTF_MOVE|ABSOLUTE|VIRTUALDESK
-    buf.writeUInt32LE(0, 40); // второй INPUT_MOUSE
-    buf.writeUInt32LE(flag, 60); // dwFlags кнопки
+    buf.writeUInt32LE(nx >>> 0, UNION_OFF); // dx
+    buf.writeUInt32LE(ny >>> 0, UNION_OFF + 4); // dy
+    buf.writeUInt32LE(0xc001, UNION_OFF + 12); // MOUSEEVENTF_MOVE|ABSOLUTE|VIRTUALDESK
+    buf.writeUInt32LE(0, INPUT_SIZE); // второй INPUT_MOUSE
+    buf.writeUInt32LE(flag, INPUT_SIZE + UNION_OFF + 12); // dwFlags кнопки
     return buf;
   };
   return {
@@ -229,17 +210,12 @@ function winAdapter(koffi) {
     },
     button(btn, down, at) {
       const flag = mouseFlag(btn, down);
-      // №18 (ретест 28–29.09, регресс №10): координаты КЛИКА приоритетнее
-      // lastX/lastY от последнего move — потерянный/протроттленный move больше
-      // не телепортирует курсор по устаревшей позиции («клик уезжал на крестик»)
       if (at) {
         lastX = Math.round(at[0]);
         lastY = Math.round(at[1]);
       }
       if (lastX != null && lastY != null) {
-        // SendInput возвращает число внедрённых событий: из 2 должен быть 2 —
-        // частичный сбой (move прошёл, кнопка заблокирована UIPI) тоже сбой.
-        if (SendInput(2, absButtonPacket(flag), 40) !== 2) sendFails++;
+        if (SendInput(2, absButtonPacket(flag), INPUT_SIZE) !== 2) sendFails++;
       } else {
         sendOne(mouseInput(flag));
       }
@@ -251,8 +227,6 @@ function winAdapter(koffi) {
         const w = rect.right - rect.left;
         const h = rect.bottom - rect.top;
         if (w <= 0 || h <= 0) return null;
-        // Минимизированное окно Win32 уезжает в (-32000,-32000) с w/h>0 —
-        // инъекция по такому прямоугольнику уходила бы за экран (ревью 28.09).
         if (rect.left < -30000 || rect.top < -30000) return null;
         return { x: rect.left, y: rect.top, w, h };
       } catch { return null; }
@@ -264,8 +238,8 @@ function winAdapter(koffi) {
       return true;
     },
     scroll(dx, dy) {
-      if (dy) { const buf = Buffer.alloc(40); buf.writeUInt32LE(0, 0); buf.writeInt32LE(-linesToWinDelta(dy), 16); buf.writeUInt32LE(0x0800, 20); sendOne(buf); }
-      if (dx) { const buf = Buffer.alloc(40); buf.writeUInt32LE(0, 0); buf.writeInt32LE(linesToWinDelta(dx), 16); buf.writeUInt32LE(0x1000, 20); sendOne(buf); }
+      if (dy) { const buf = Buffer.alloc(INPUT_SIZE); buf.writeUInt32LE(0, 0); buf.writeInt32LE(-linesToWinDelta(dy), UNION_OFF + 8); buf.writeUInt32LE(0x0800, UNION_OFF + 12); sendOne(buf); }
+      if (dx) { const buf = Buffer.alloc(INPUT_SIZE); buf.writeUInt32LE(0, 0); buf.writeInt32LE(linesToWinDelta(dx), UNION_OFF + 8); buf.writeUInt32LE(0x1000, UNION_OFF + 12); sendOne(buf); }
     },
   };
 }

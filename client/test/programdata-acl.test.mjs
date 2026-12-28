@@ -60,16 +60,17 @@ test('programdata-acl: пустая машина — папка и helper соз
   assert.match(flat, /\*S-1-5-18:\(OI\)\(CI\)F/);
   assert.match(flat, /\*S-1-5-32-544:\(OI\)\(CI\)F/);
   assert.doesNotMatch(flat, /SYSTEM|Administrators|Users/);
-  // владелец — SYSTEM, явные записи сброшены, наследование выключено
-  assert.deepEqual(r.calls[0], [DIR, '/setowner', '*S-1-5-18', '/Q']);
-  assert.deepEqual(r.calls[1], [DIR, '/reset', '/Q']);
-  assert.ok(r.calls[2].includes('/inheritance:r') && r.calls[2].includes('/grant:r'));
+  // владелец — SYSTEM, явные записи сброшены, наследование выключено, /L везде (0C-6)
+  assert.deepEqual(r.calls[0], [DIR, '/setowner', '*S-1-5-18', '/L', '/Q']);
+  assert.deepEqual(r.calls[1], [DIR, '/reset', '/L', '/Q']);
+  assert.ok(r.calls[2].includes('/inheritance:r') && r.calls[2].includes('/grant:r') && r.calls[2].includes('/L'));
   // Пользователям — только сама папка, без наследования на журналы
   assert.ok(r.calls[2].includes('*S-1-5-32-545:(RX)'));
   // helper\ — RX пользователям: копию хелпера запускает токен пользователя
-  assert.deepEqual(r.calls.at(-1), [`${DIR}\\helper`, '/grant', '*S-1-5-32-545:(OI)(CI)RX', '/Q']);
+  assert.deepEqual(r.calls.at(-1), [`${DIR}\\helper`, '/grant', '*S-1-5-32-545:(OI)(CI)RX', '/L', '/Q']);
   // содержимое тоже принадлежит SYSTEM (журнал от токена пользователя был его)
-  assert.ok(r.calls.some((c) => c[0] === `${DIR}\\*` && c[1] === '/setowner' && c[2] === '*S-1-5-18' && c.includes('/T')));
+  assert.ok(r.calls.some((c) => c[0] === `${DIR}\\*` && c[1] === '/setowner' && c[2] === '*S-1-5-18' && c.includes('/T') && c.includes('/L')));
+  assert.ok(r.calls.every((c) => c.includes('/L')), 'каждый вызов icacls содержит /L');
 });
 
 test('programdata-acl: папка-junction отодвигается, создаётся настоящая', () => {

@@ -34,7 +34,7 @@ export function bindAccount({ api, t, showOnly, $, onBack }) {
 
   function resetTotp() {
     totpSetupPassword = null;
-    for (const id of ['totp-enable-password', 'totp-confirm-code', 'totp-disable-password', 'totp-uri', 'totp-secret']) $(id).value = '';
+    for (const id of ['totp-enable-password', 'totp-confirm-code', 'totp-disable-password', 'totp-disable-code', 'totp-uri', 'totp-secret']) $(id).value = '';
     for (const id of ['totp-backup-codes', 'totp-enable-error', 'totp-confirm-error', 'totp-disable-error', 'totp-status']) say(id, '');
     $('totp-setup').classList.add('hidden');
     renderTotpState();
@@ -89,12 +89,12 @@ export function bindAccount({ api, t, showOnly, $, onBack }) {
     });
   });
 
-  // ---- 2FA: отключение — только с текущим паролем ----
+  // ---- 2FA: отключение — текущий пароль + актуальный TOTP/резервный код (0B-7) ----
   $('form-totp-disable').addEventListener('submit', (e) => {
     e.preventDefault();
     void withBusy($('btn-totp-disable'), async () => {
       say('totp-disable-error', '');
-      const res = await api('POST', '/auth/totp/disable', { password: $('totp-disable-password').value });
+      const res = await api('POST', '/auth/totp/disable', { password: $('totp-disable-password').value, code: $('totp-disable-code').value.trim() });
       if (res.status !== 200) { say('totp-disable-error', totpErrorText(res, 'totp.fail')); return; }
       totpEnabled = false;
       resetTotp();
@@ -110,6 +110,12 @@ export function bindAccount({ api, t, showOnly, $, onBack }) {
 
   return {
     setUser(user) { totpEnabled = Boolean(user?.totpEnabled); },
+    reset() {
+      totpEnabled = false;
+      resetPassword();
+      resetTotp();
+      $('account-totp-required')?.classList.add('hidden');
+    },
     show() {
       resetPassword();
       resetTotp();

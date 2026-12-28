@@ -131,10 +131,12 @@ function parseTrustedProxyList(value) {
   return String(value ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 }
 
-// '::ffff:1.2.3.4' (двойной стек) → '1.2.3.4'
+// '::ffff:1.2.3.4' или '1.2.3.4' → '1.2.3.4' (с валидацией октетов 0..255, 0E-4)
 function ipv4Of(addr) {
-  const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(addr);
-  return m ? m[1] : null;
+  const s = String(addr ?? '').trim().toLowerCase();
+  const raw = s.startsWith('::ffff:') ? s.slice(7) : s;
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(raw)) return null;
+  return v4ToInt(raw) !== null ? raw : null;
 }
 
 function v4ToInt(ip) {
@@ -145,11 +147,13 @@ function v4ToInt(ip) {
 
 function addrTrusted(addr, entry) {
   const slash = entry.indexOf('/');
-  if (slash === -1) return (ipv4Of(addr) ?? addr).toLowerCase() === (ipv4Of(entry) ?? entry);
+  if (slash === -1) return (ipv4Of(addr) ?? String(addr ?? '')).toLowerCase() === (ipv4Of(entry) ?? entry).toLowerCase();
   const base = ipv4Of(entry.slice(0, slash));
   if (!base) return false; // IPv6-CIDR не поддержан (см. выше)
+  const lenStr = entry.slice(slash + 1);
+  if (!/^\d{1,2}$/.test(lenStr)) return false;
   const addrV4 = ipv4Of(addr);
-  const len = parseInt(entry.slice(slash + 1), 10);
+  const len = parseInt(lenStr, 10);
   const ai = addrV4 ? v4ToInt(addrV4) : null;
   const bi = v4ToInt(base);
   if (ai == null || bi == null || !Number.isInteger(len) || len < 0 || len > 32) return false;
@@ -190,6 +194,8 @@ export function createHub(opts = {}) {
     now: opts.now ?? Date.now,
     widgetHelloMs: opts.widgetHelloMs ?? 10_000, // таймаут hello гостя
     wsPingMs: opts.wsPingMs ?? 30_000, // период ping/чистки мёртвых сокетов
+    maxGuestSockets: opts.maxGuestSockets ?? 500, // глобальный лимит WS /ws/widget (0E-3)
+    maxGuestSocketsPerIp: opts.maxGuestSocketsPerIp ?? 20, // per-IP лимит WS /ws/widget (0E-3)
   };
   // ip() берёт X-Forwarded-For только от доверенных адресов сокета. Логика —
   // зеркало server/app.mjs (правило readJson/err/ok распространяется и на
@@ -245,7 +251,7 @@ export function createHub(opts = {}) {
     transporter: opts.emailTransporter,
     log: (m) => console.error(`[hub:email] ${m}`),
     onMessage: (threadId, message) => {
-      broadcastConsole({ type: 'new-message', thread: threads.getThread(threadId)?.thread ?? null, message });
+      broadcastConsole({ type: 'new-message', thread: threads.getThreadMeta(threadId), message });
       pushToThreadGuests(threadId, { type: 'msg', threadId, message });
     },
   });
@@ -253,6 +259,8 @@ export function createHub(opts = {}) {
     login: new RateLimiter(opts.loginLimit ?? 10, 60_000, { now: cfg.now }),
     // WS-upgrade до всякой аутентификации: аноним не держит сокеты (как у логина)
     wsUpgrade: opts.wsUpgradeLimit ?? new RateLimiter(30, 10_000, { now: cfg.now }),
+    // per-IP лимит кадров /ws/widget поверх per-socket (0E-5: защищает от флуда hello/consent)
+    widgetWsMsg: opts.widgetWsMsgLimit ?? new RateLimiter(100, 10_000, { now: cfg.now }),
     join: new RateLimiter(opts.joinLimit ?? 10, 60_000, { now: cfg.now }),
     joinReport: new RateLimiter(opts.joinReportLimit ?? 30, 60_000, { now: cfg.now }),
     hooks: new RateLimiter(opts.hooksLimit ?? 60, 60_000, { now: cfg.now }),
@@ -303,7 +311,7 @@ export function createHub(opts = {}) {
     nowMs: cfg.now,
     claimTimeoutMs: CLAIM_TIMEOUT_MS,
     onSystem: (threadId, message) => {
-      broadcastConsole({ type: 'new-message', thread: threads.getThread(threadId)?.thread ?? null, message });
+      broadcastConsole({ type: 'new-message', thread: threads.getThreadMeta(threadId), message });
       pushToThreadGuests(threadId, { type: 'msg', threadId, message });
     },
   });
@@ -414,7 +422,12 @@ export function createHub(opts = {}) {
     if (id && !sub && method === 'GET') {
       const user = await hubUser(req, res);
       if (!user) return true;
-      const found = threads.getThread(id);
+      const q = url.searchParams;
+      const msgOpts = {
+        limit: q.has('limit') ? parseInt(q.get('limit'), 10) : 500,
+        offset: q.has('offset') ? parseInt(q.get('offset'), 10) : 0,
+      };
+      const found = threads.getThread(id, msgOpts);
       if (!found) return err(res, 404, 'not_found', 'Обращение не найдено');
       return ok(res, 200, { ...found, agents: agentsFor([found.thread], found.messages ?? []) });
     }
@@ -443,8 +456,8 @@ export function createHub(opts = {}) {
     if (id && sub === 'messages' && method === 'POST') {
       const user = await hubUser(req, res);
       if (!user) return true;
-      const found = threads.getThread(id);
-      if (!found) return err(res, 404, 'not_found', 'Обращение не найдено');
+      const threadMeta = threads.getThreadMeta(id);
+      if (!threadMeta) return err(res, 404, 'not_found', 'Обращение не найдено');
       const body = await readJson(req, res, THREADS_BODY_MAX);
       if (!body || typeof body !== 'object') return err(res, body === null ? 413 : 400, 'bad_request', 'Некорректный запрос');
       const message = threads.appendMessage(id, {
@@ -456,14 +469,14 @@ export function createHub(opts = {}) {
       if (!message) return err(res, 400, 'bad_request', 'Некорректный текст сообщения');
       // первый ответ клиенту берёт открытое обращение «В работе» (решение владельца
       // 21.10); заметки и карточки статус не трогают
-      if (message.type === 'text' && found.thread.status === 'open') threads.updateThread(id, { status: 'pending' });
+      if (message.type === 'text' && threadMeta.status === 'open') threads.updateThread(id, { status: 'pending' });
       // ответ оператора доходит гостю в реальном времени (заметки — не доходят)
       if (message.type === 'text') pushToThreadGuests(id, { type: 'msg', threadId: id, message });
       // Email-канал (T06): текстовый ответ агента уходит клиенту почтой;
       // note/card остаются внутри хаба. Доставка не блокирует ответ REST,
       // её сбой честно ложится в тред system-сообщением (см. sendReply).
-      if (message.type === 'text' && found.thread.channel === 'email' && settings.getEmail()) {
-        void emailChannel.sendReply(found.thread, user, message.body).catch((e) => {
+      if (message.type === 'text' && threadMeta.channel === 'email' && settings.getEmail()) {
+        void emailChannel.sendReply(threadMeta, user, message.body).catch((e) => {
           // сбой автоответа не должен проходить молча: ответ клиенту не ушёл
           console.error(`[hub:email] автоответ не удался: ${String(e?.message ?? e).slice(0, 200)}`);
         });
@@ -557,11 +570,21 @@ export function createHub(opts = {}) {
 
   const wssWidget = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const wssConsole = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-  const guestMeta = new Map(); // ws → {visitorId, consented, profile, helloed, limiter, typing}
+  const guestMeta = new Map(); // ws → {visitorId, consented, profile, helloed, limiter, typing, clientIp}
   const guestsByVisitor = new Map(); // visitorId → Set<ws>
-  const consoleMeta = new Map(); // ws → {user, limiter}
+  const guestSocketsByIp = new Map(); // ip → Set<ws> (0E-3: лимит открытых WS на IP)
+  const consoleMeta = new Map(); // ws → {user, sid, sidHash, expiresAt, limiter}
   const socketsByAgent = new Map(); // agentId → Set<ws>
+  const socketsBySid = new Map(); // sidHash → Set<ws> (0E-9: мгновенный разрыв при logout)
   let dbClosed = false; // close-обработчики сокетов переживают закрытие БД
+
+  function closeConsoleSession(sidHash, code = 4003, reason = 'session-revoked') {
+    const set = sidHash ? socketsBySid.get(sidHash) : null;
+    if (!set) return;
+    for (const ws of [...set]) {
+      try { ws.close(code, reason); } catch { /* уже закрыт */ }
+    }
+  }
 
   // Backpressure простой: очередь ≤WS_QUEUE_MAX сообщений или переполненный
   // буфер — сокет честно закрывается, гость переподключится с экспонентой.
@@ -595,8 +618,9 @@ export function createHub(opts = {}) {
   }
 
   function pushToThreadGuests(threadId, obj) {
-    const t = threads.getThread(threadId);
-    if (t?.thread?.contact?.visitorId) pushToVisitor(t.thread.contact.visitorId, obj);
+    // 0E-3 + 0E-8: точечный O(1) запрос без загрузки сообщений, строго channel='chat'.
+    const vid = threads.threadVisitorId(threadId, { channel: 'chat' });
+    if (vid) pushToVisitor(vid, obj);
   }
 
   function broadcastConsole(obj) {
@@ -605,14 +629,14 @@ export function createHub(opts = {}) {
 
   const nowIso = () => new Date(cfg.now()).toISOString();
 
-  // Контакт гостя: находится/дополняется по visitor_id; согласие — факт GDPR.
+  // Контакт гостя: находится/дополняется только по visitor_id (allowEmailMerge: false,
+  // 0E-8: неподтверждённый email виджета никогда не перехватывает email/manual контакт).
   function ensureGuestContact({ visitorId, name, email, consented }) {
-    // ensureContact отдаёт сырую строку (visitor_id/email/name) — нормализуем
-    // в наружный вид, чтобы швы тредов читали contact.visitorId честно.
     const row = threads.ensureContact({
       visitorId,
       email: email || null,
       name: name || null,
+      allowEmailMerge: false,
     });
     if (!row) return null;
     if (consented) threads.setConsentAt(row.id, nowIso());
@@ -629,6 +653,7 @@ export function createHub(opts = {}) {
       subject,
       contact: { visitorId: contact.visitorId, email: contact.email, name: contact.name },
       firstMessage: { author: 'contact', body: firstText },
+      allowEmailMerge: false,
     });
   }
 
@@ -653,7 +678,7 @@ export function createHub(opts = {}) {
     } else {
       thread = ensureGuestThread(contact, body);
       if (!thread) return { error: 'bad_message' };
-      message = threads.listMessages(thread.id).at(-1);
+      message = threads.recentGuestMessages(thread.id, 1).at(-1);
     }
     broadcastConsole({ type: 'new-message', thread, message });
     // эхо гостю (и его другим вкладкам): без него своё сообщение видно только
@@ -662,10 +687,8 @@ export function createHub(opts = {}) {
     return { thread, message };
   }
 
-  // Гостю виджета отдаём только адресованное ему: внутренние заметки агентов
-  // (type 'note') остаются в консоли — и в живой отправке, и в истории (ready
-  // при переподключении, widget/list). Ревью 20.12, R6-02.
-  const guestHistory = (threadId) => threads.listMessages(threadId).filter((m) => m && m.type !== 'note').slice(-WIDGET_HISTORY_MAX);
+  // Гостю виджета отдаём только последние WIDGET_HISTORY_MAX не-note сообщений (O(limit), 0E-3).
+  const guestHistory = (threadId) => threads.recentGuestMessages(threadId, WIDGET_HISTORY_MAX);
 
   function guestReadyPayload(visitorId) {
     const contact = threads.getContactByVisitor(visitorId);
@@ -682,15 +705,20 @@ export function createHub(opts = {}) {
     };
   }
 
-  function onGuestSocket(ws, req) {
+  function onGuestSocket(ws, req, clientIp) {
     ws.on('error', () => {});
     ws.on('pong', () => { ws.isAlive = true; });
     const meta = {
-      visitorId: null, helloed: false, consented: false, profile: {},
-      limiter: new RateLimiter(20, 10_000, { now: cfg.now }),
+      visitorId: null, helloed: false, consented: false, profile: {}, clientIp,
+      // 20/10с на все фреймы (включая hello/consent, 0E-5); первый hello не съедает
+      // бюджет сообщений (w.mjs шлёт 1 hello при открытии).
+      limiter: new RateLimiter(21, 10_000, { now: cfg.now }),
       typing: new RateLimiter(60, 10_000, { now: cfg.now }),
     };
     guestMeta.set(ws, meta);
+    let ipSet = guestSocketsByIp.get(clientIp);
+    if (!ipSet) { ipSet = new Set(); guestSocketsByIp.set(clientIp, ipSet); }
+    ipSet.add(ws);
     const helloTimer = setTimeout(() => { try { ws.close(4001, 'hello-timeout'); } catch { /* уже закрыт */ } }, cfg.widgetHelloMs);
     helloTimer.unref();
     ws.on('close', () => {
@@ -698,29 +726,48 @@ export function createHub(opts = {}) {
       guestMeta.delete(ws);
       const set = meta.visitorId ? guestsByVisitor.get(meta.visitorId) : null;
       if (set) { set.delete(ws); if (!set.size) guestsByVisitor.delete(meta.visitorId); }
+      const byIp = guestSocketsByIp.get(clientIp);
+      if (byIp) { byIp.delete(ws); if (!byIp.size) guestSocketsByIp.delete(clientIp); }
     });
     ws.on('message', (raw) => {
       let msg;
       try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
       if (!msg || typeof msg !== 'object') return ws.close(4002, 'bad-message');
+      // 0E-5: все фреймы (включая hello и consent) идут через per-socket и per-IP лимиты.
+      if (msg.type === 'typing') {
+        if (!meta.helloed) return ws.close(4002, 'hello-first');
+        if (!meta.typing.take(clientIp)) return; // индикатор не критичен — молча глотаем
+        const contact = threads.getContactByVisitor(meta.visitorId);
+        const thread = contact ? threads.latestContactThread(contact.id, 'chat') : null;
+        if (thread) broadcastConsole({ type: 'typing', threadId: thread.id });
+        return;
+      }
+      if (!meta.limiter.take(clientIp) || !limits.widgetWsMsg.take(clientIp)) {
+        return ws.close(1008, 'flood');
+      }
       if (!meta.helloed || msg.type === 'hello') {
         if (msg.type !== 'hello') return ws.close(4002, 'hello-first');
-        // cookie сильнее: localStorage-токен — fallback, когда куки блокированы
-        let visitorId = visitorCookieId(req) || '';
-        if (!visitorId && typeof msg.visitorId === 'string' && VISITOR_RE.test(msg.visitorId)) visitorId = msg.visitorId;
-        if (!visitorId) visitorId = newVisitorId();
-        meta.visitorId = visitorId;
-        meta.helloed = true;
-        clearTimeout(helloTimer);
-        if (msg.consent === true) meta.consented = true;
         const name = msg.name === undefined ? '' : sanitizeText(msg.name, 120);
         const email = msg.email === undefined || msg.email === '' ? '' : sanitizeEmail(msg.email);
         if (msg.name !== undefined && msg.name !== '' && !name) return ws.close(4003, 'bad-hello');
         if (msg.email !== undefined && msg.email !== '' && !email) return ws.close(4003, 'bad-hello');
+        // 0E-5: после первого hello visitorId сокета фиксирован — повторный hello
+        // (pre-chat форма) обновляет профиль/согласие, но не меняет visitorId и
+        // не плодит осиротевшие ключи в guestsByVisitor.
+        let visitorId = meta.visitorId;
+        if (!meta.helloed) {
+          visitorId = visitorCookieId(req) || '';
+          if (!visitorId && typeof msg.visitorId === 'string' && VISITOR_RE.test(msg.visitorId)) visitorId = msg.visitorId;
+          if (!visitorId) visitorId = newVisitorId();
+          meta.visitorId = visitorId;
+          meta.helloed = true;
+          clearTimeout(helloTimer);
+          let set = guestsByVisitor.get(visitorId);
+          if (!set) { set = new Set(); guestsByVisitor.set(visitorId, set); }
+          set.add(ws);
+        }
+        if (msg.consent === true) meta.consented = true;
         meta.profile = { name, email };
-        let set = guestsByVisitor.get(visitorId);
-        if (!set) { set = new Set(); guestsByVisitor.set(visitorId, set); }
-        set.add(ws);
         // согласие пришло позже контакта — фиксируем на контакте, если он уже есть
         if (meta.consented) {
           const contact = threads.getContactByVisitor(visitorId);
@@ -736,7 +783,6 @@ export function createHub(opts = {}) {
         return wsSend(ws, { type: 'ok' });
       }
       if (msg.type === 'msg') {
-        if (!meta.limiter.take(ip(req))) return ws.close(1008, 'flood');
         const r = guestAppend({
           visitorId: meta.visitorId,
           profile: meta.profile,
@@ -747,24 +793,25 @@ export function createHub(opts = {}) {
         if (r.error) return wsSend(ws, { type: 'error', code: 'bad_message' });
         return wsSend(ws, { type: 'sent', threadId: r.thread.id, message: r.message });
       }
-      if (msg.type === 'typing') {
-        if (!meta.typing.take(ip(req))) return; // индикатор не критичен — молча глотаем
-        const contact = threads.getContactByVisitor(meta.visitorId);
-        const thread = contact ? threads.latestContactThread(contact.id, 'chat') : null;
-        if (thread) broadcastConsole({ type: 'typing', threadId: thread.id });
-        return;
-      }
       return ws.close(4002, 'bad-message');
     });
   }
 
-  function onConsoleSocket(ws, user, req) {
+  function onConsoleSocket(ws, authResult, sid, req) {
+    const user = authResult.user;
+    const sidHash = authResult.sidHash;
+    const expiresAt = authResult.expiresAt;
     ws.on('error', () => {});
     ws.on('pong', () => { ws.isAlive = true; });
-    consoleMeta.set(ws, { user, limiter: new RateLimiter(20, 10_000, { now: cfg.now }) });
+    consoleMeta.set(ws, { user, sid, sidHash, expiresAt, limiter: new RateLimiter(20, 10_000, { now: cfg.now }) });
     let set = socketsByAgent.get(user.id);
     if (!set) { set = new Set(); socketsByAgent.set(user.id, set); }
     set.add(ws);
+    if (sidHash) {
+      let sidSet = socketsBySid.get(sidHash);
+      if (!sidSet) { sidSet = new Set(); socketsBySid.set(sidHash, sidSet); }
+      sidSet.add(ws);
+    }
     threads.setPresence(user.id, 'online'); // агент за консолью — честный онлай
     wsSend(ws, { type: 'ready', me: { id: user.id, login: user.login, name: user.name, role: user.role }, presence: threads.listPresence() });
     broadcastPresence();
@@ -778,26 +825,40 @@ export function createHub(opts = {}) {
           try { threads.setPresence(user.id, 'offline'); } catch { /* БД уже закрыта */ }
         }
       }
+      if (sidHash) {
+        const sidSet = socketsBySid.get(sidHash);
+        if (sidSet) { sidSet.delete(ws); if (!sidSet.size) socketsBySid.delete(sidHash); }
+      }
       broadcastPresence();
     });
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       let msg;
       try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
       if (!msg || typeof msg !== 'object') return ws.close(4002, 'bad-message');
+      const meta = consoleMeta.get(ws);
+      if (!meta) return;
       if (msg.type === 'reply') {
-        if (!consoleMeta.get(ws).limiter.take(ip(req))) return ws.close(1008, 'flood');
+        if (!meta.limiter.take(ip(req))) return ws.close(1008, 'flood');
+        // 0E-9: принудительная ревалидация перед отправкой ответа (maxAgeMs=0) —
+        // отозванный/разжалованный оператор не может слать reply через старый WS.
+        const check = await auth.authUser(meta.sid, { maxAgeMs: 0 });
+        if (!check.ok || (check.user.role !== 'operator' && check.user.role !== 'admin')) {
+          return ws.close(4003, 'session-revoked');
+        }
+        meta.user = check.user;
         const threadId = typeof msg.threadId === 'string' ? msg.threadId.slice(0, 64) : '';
         const body = sanitizeText(msg.text, 8000);
-        if (!threadId || !body || !threads.getThread(threadId)) return wsSend(ws, { type: 'error', code: 'bad_message' });
-        const message = threads.appendMessage(threadId, { author: 'agent', body, agentId: user.id });
+        if (!threadId || !body || !threads.getThreadMeta(threadId)) return wsSend(ws, { type: 'error', code: 'bad_message' });
+        const message = threads.appendMessage(threadId, { author: 'agent', body, agentId: meta.user.id });
         if (!message) return wsSend(ws, { type: 'error', code: 'bad_message' });
         pushToThreadGuests(threadId, { type: 'msg', threadId, message });
         broadcastConsole({ type: 'agent-message', threadId, message });
         return wsSend(ws, { type: 'ok' });
       }
       if (msg.type === 'typing') {
+        if (!auth.session(meta.sid)) return ws.close(4003, 'session-revoked');
         const threadId = typeof msg.threadId === 'string' ? msg.threadId.slice(0, 64) : '';
-        if (threadId && threads.getThread(threadId)) pushToThreadGuests(threadId, { type: 'agent-typing' });
+        if (threadId && threads.getThreadMeta(threadId)) pushToThreadGuests(threadId, { type: 'agent-typing' });
         return;
       }
       return ws.close(4002, 'bad-message');
@@ -810,12 +871,25 @@ export function createHub(opts = {}) {
     socket.destroy();
   }
 
-  // Origin гостя-WS: свой хаб или allowlist настроек; консоль — только свой origin.
-  function upgradeOriginAllowed(req) {
+  // 0E-10: строгий раздельный Origin для /ws/console (только свой origin хаба)
+  // и /ws/widget (свой хаб или widget origins allowlist).
+  function consoleUpgradeOriginAllowed(req) {
     const origin = req.headers.origin;
-    if (!origin) return true; // не браузер — аутентификация всё равно на сообщениях/cookie
-    let host;
-    try { host = new URL(origin).host.toLowerCase(); } catch { return false; }
+    if (!origin) return true; // не браузер — сессия всё равно проверяется по cookie
+    let u;
+    try { u = new URL(origin); } catch { return false; }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (secureCookie && u.protocol !== 'https:') return false;
+    return u.host.toLowerCase() === String(req.headers.host ?? '').toLowerCase();
+  }
+
+  function widgetUpgradeOriginAllowed(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    let u;
+    try { u = new URL(origin); } catch { return false; }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.host.toLowerCase();
     if (host === String(req.headers.host ?? '').toLowerCase()) return true;
     return settings.getWidget().origins.includes(host);
   }
@@ -825,37 +899,81 @@ export function createHub(opts = {}) {
       let path;
       try { path = new URL(req.url, `http://${req.headers.host || 'localhost'}`).pathname; } catch { socket.destroy(); return; }
       if (path !== '/ws/widget' && path !== '/ws/console') { socket.destroy(); return; }
-      if (!limits.wsUpgrade.take(ip(req))) return denyUpgrade(socket, 429, 'Too Many Requests');
-      if (!upgradeOriginAllowed(req)) return denyUpgrade(socket, 403, 'Forbidden');
+      const clientIp = ip(req);
+      if (!limits.wsUpgrade.take(clientIp)) return denyUpgrade(socket, 429, 'Too Many Requests');
       if (path === '/ws/widget') {
-        wssWidget.handleUpgrade(req, socket, head, (ws) => onGuestSocket(ws, req));
+        if (!widgetUpgradeOriginAllowed(req)) return denyUpgrade(socket, 403, 'Forbidden');
+        if (guestMeta.size >= cfg.maxGuestSockets || (guestSocketsByIp.get(clientIp)?.size ?? 0) >= cfg.maxGuestSocketsPerIp) {
+          return denyUpgrade(socket, 429, 'Too Many Requests');
+        }
+        wssWidget.handleUpgrade(req, socket, head, (ws) => onGuestSocket(ws, req, clientIp));
         return;
       }
+      if (!consoleUpgradeOriginAllowed(req)) return denyUpgrade(socket, 403, 'Forbidden');
       // /ws/console: hub-сессия по cookie до апгрейда (async authUser)
-      auth.authUser(cookieSid(req)).then((r) => {
+      const sid = cookieSid(req);
+      auth.authUser(sid).then((r) => {
         if (!r.ok || (r.user.role !== 'operator' && r.user.role !== 'admin')) {
           return denyUpgrade(socket, 401, 'Unauthorized');
         }
-        wssConsole.handleUpgrade(req, socket, head, (ws) => onConsoleSocket(ws, r.user, req));
+        wssConsole.handleUpgrade(req, socket, head, (ws) => onConsoleSocket(ws, r, sid, req));
       }).catch(() => socket.destroy());
     });
   }
 
-  // CORS гостевых HTTP-эндпоинтов: Origin-эхо только из allowlist (или свой
-  // origin); same-origin браузер помечает Sec-Fetch-Site — ему CORS не нужен.
+  // CORS гостевых HTTP-эндпоинтов: 0E-8 — если Origin передан, он ВСЕГДА
+  // проверяется (даже при наличии Sec-Fetch-Site: same-origin); без Origin
+  // допускается только same-origin браузера без чужого Referer.
   function widgetCors(req, res) {
-    const sec = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
-    if (sec === 'same-origin') return true;
+    const reqHost = String(req.headers.host ?? '').toLowerCase();
     const origin = req.headers.origin;
-    if (!origin) return false; // 403 без заголовка — честно, тишина не разрешение
-    let host;
-    try { host = new URL(origin).host.toLowerCase(); } catch { return false; }
-    const same = String(req.headers.host ?? '').toLowerCase() === host;
-    if (!same && !settings.getWidget().origins.includes(host)) return false;
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (origin !== undefined) {
+      let host;
+      try { host = new URL(origin).host.toLowerCase(); } catch { return false; }
+      const same = reqHost === host;
+      if (!same && !settings.getWidget().origins.includes(host)) return false;
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      return true;
+    }
+    const sec = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+    if (sec !== 'same-origin') return false;
+    const referer = req.headers.referer;
+    if (referer !== undefined) {
+      let refHost;
+      try { refHost = new URL(referer).host.toLowerCase(); } catch { return false; }
+      if (refHost !== reqHost) return false;
+    }
+    return true;
+  }
+
+  // 0E-6: CSRF-проверка для мутирующих маршрутов консоли (исключая виджет/join/hooks).
+  // Блокирует кросс-сайтовые/поддоменные формы и fetch с чужим Origin/Referer,
+  // Sec-Fetch-Site !== same-origin/none или не-JSON Content-Type.
+  function consoleCsrfOk(req) {
+    const method = req.method;
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+    const reqHost = String(req.headers.host ?? '').toLowerCase();
+    const secSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+    if (secSite && secSite !== 'same-origin' && secSite !== 'none') return false;
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      let u;
+      try { u = new URL(origin); } catch { return false; }
+      if (u.host.toLowerCase() !== reqHost) return false;
+      if (secureCookie && u.protocol !== 'https:') return false;
+    }
+    const referer = req.headers.referer;
+    if (referer !== undefined && origin === undefined) {
+      let u;
+      try { u = new URL(referer); } catch { return false; }
+      if (u.host.toLowerCase() !== reqHost) return false;
+      if (secureCookie && u.protocol !== 'https:') return false;
+    }
+    const ct = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (ct && ct !== 'application/json') return false;
     return true;
   }
 
@@ -918,7 +1036,8 @@ export function createHub(opts = {}) {
       const visitorId = visitorIdOf({ visitorId: url.searchParams.get('visitorId') ?? '' });
       if (!visitorId) return err(res, 400, 'bad_request', 'Некорректный visitorId');
       const contact = threads.getContactByVisitor(visitorId);
-      const items = contact ? threads.listContactThreads(contact.id, 20) : [];
+      // 0E-8: виджету доступны только его чат-треды, никогда email/manual.
+      const items = contact ? threads.listContactThreads(contact.id, 20, { channel: 'chat' }) : [];
       let thread = null;
       let messages = [];
       const wantId = (url.searchParams.get('threadId') ?? '').slice(0, 64);
@@ -936,16 +1055,20 @@ export function createHub(opts = {}) {
       const rating = body.rating;
       if (!visitorId || !threadId) return err(res, 400, 'bad_request', 'Некорректный запрос');
       if (!Number.isInteger(rating) || rating < 1 || rating > 5) return err(res, 400, 'bad_request', 'Оценка — целое 1..5');
-      const found = threads.getThread(threadId);
+      const found = threads.getThreadMeta(threadId);
       if (!found) return err(res, 404, 'not_found', 'Обращение не найдено');
-      if (found.thread.contact?.visitorId !== visitorId) return err(res, 403, 'forbidden', 'Обращение не ваше');
-      if (found.thread.status !== 'resolved') return err(res, 409, 'not_resolved', 'Оценить можно завершённый чат');
+      if (found.channel !== 'chat' || found.contact?.visitorId !== visitorId) return err(res, 403, 'forbidden', 'Обращение не ваше');
+      if (found.status !== 'resolved') return err(res, 409, 'not_resolved', 'Оценить можно завершённый чат');
       const updated = threads.setRating(threadId, rating);
       if (!updated) return err(res, 404, 'not_found', 'Обращение не найдено');
       return ok(res, 200, { thread: updated });
     }
 
     if (p === '/api/hub/widget/offline' && method === 'POST') {
+      // 0E-3: offline-форма уважает consentRequired, как и чат.
+      if (settings.getWidget().consentRequired && body.consent !== true) {
+        return err(res, 400, 'consent_required', 'Нужно согласие на обработку данных');
+      }
       const email = sanitizeEmail(body.email);
       const subject = sanitizeText(body.subject, 200);
       const text = sanitizeText(body.text, 8000);
@@ -956,15 +1079,16 @@ export function createHub(opts = {}) {
       if (body.name !== undefined && body.name !== '' && !name) return err(res, 400, 'bad_request', 'Некорректное имя');
       let visitorId = visitorIdOf(body);
       if (!visitorId) visitorId = newVisitorId();
-      ensureGuestContact({ visitorId, name, email, consented: false });
+      ensureGuestContact({ visitorId, name, email, consented: body.consent === true });
       const thread = threads.createThread({
         channel: 'email',
         subject,
         contact: { visitorId, email, name },
         firstMessage: { author: 'contact', body: text },
+        allowEmailMerge: false,
       });
       if (!thread) return err(res, 400, 'bad_request', 'Не удалось создать обращение');
-      broadcastConsole({ type: 'new-message', thread, message: threads.listMessages(thread.id).at(-1) });
+      broadcastConsole({ type: 'new-message', thread, message: threads.recentGuestMessages(thread.id, 1).at(-1) });
       return ok(res, 201, { thread, visitorId });
     }
 
@@ -1029,7 +1153,7 @@ export function createHub(opts = {}) {
                     : t('hub.join.systemEnded', { id: sessionId }, SYSTEM_LOCALE));
         const message = threads.appendMessage(threadId, { author: 'system', body: text });
         if (message) {
-          broadcastConsole({ type: 'new-message', thread: threads.getThread(threadId)?.thread ?? null, message });
+          broadcastConsole({ type: 'new-message', thread: threads.getThreadMeta(threadId), message });
           pushToThreadGuests(threadId, { type: 'msg', threadId, message });
         }
       }
@@ -1076,6 +1200,14 @@ export function createHub(opts = {}) {
       return ok(res, 200, { ok: true, enotdesk: await enotdeskUp() });
     }
 
+    // 0E-6: CSRF-защита для мутирующих маршрутов консоли (исключая кросс-доменные
+    // /api/hub/widget/* и /api/hub/join/:token/report).
+    const isCrossOriginHubApi = p.startsWith('/api/hub/widget/')
+      || /^\/api\/hub\/join\/[A-Za-z0-9_-]{16,128}\/report$/.test(p);
+    if (p.startsWith('/api/hub/') && !isCrossOriginHubApi && !consoleCsrfOk(req)) {
+      return err(res, 403, 'csrf_denied', 'Запрос отклонён политикой безопасности');
+    }
+
     if (p === '/api/hub/auth/login' && req.method === 'POST') {
       if (!limits.login.take(ip(req))) return err(res, 429, 'rate_limited', 'Слишком много попыток входа');
       const body = await readJson(req, res, BODY_MAX);
@@ -1093,6 +1225,7 @@ export function createHub(opts = {}) {
     if (p === '/api/hub/auth/logout' && req.method === 'POST') {
       const sid = cookieSid(req);
       const r = await auth.logout(sid);
+      if (r.sidHash) closeConsoleSession(r.sidHash, 4003, 'logout');
       res.setHeader('Set-Cookie', clearedCookie(secureCookie));
       if (!r.ok) return err(res, r.status, r.code, 'Требуется авторизация');
       return ok(res, 200, { ok: true });
@@ -1275,12 +1408,28 @@ export function createHub(opts = {}) {
     try { db.close(); } catch { /* уже закрыта */ }
   });
 
-  // WS-апгрейд вешается после создания сервера; ping/чистка мёртвых сокетов
+  // WS-апгрейд вешается после создания сервера; ping/чистка мёртвых сокетов +
+  // 0E-9: периодическая перепроверка консольных сессий (кэш 30 с без спама /auth/me).
   const pingTimer = setInterval(() => {
     for (const ws of [...guestMeta.keys(), ...consoleMeta.keys()]) {
       if (ws.isAlive === false) { ws.terminate(); continue; }
       ws.isAlive = false;
       ws.ping();
+    }
+    const nowStr = nowIso();
+    for (const [ws, meta] of [...consoleMeta.entries()]) {
+      if (meta.expiresAt && meta.expiresAt <= nowStr) {
+        try { ws.close(4003, 'session-expired'); } catch { /* уже закрыт */ }
+        continue;
+      }
+      void auth.authUser(meta.sid, { maxAgeMs: 30_000 }).then((r) => {
+        if (!consoleMeta.has(ws)) return;
+        if ((!r.ok && r.status === 401) || (r.ok && r.user.role !== 'operator' && r.user.role !== 'admin')) {
+          try { ws.close(4003, 'session-revoked'); } catch { /* уже закрыт */ }
+        } else if (r.ok) {
+          meta.user = r.user;
+        }
+      }).catch(() => {});
     }
   }, cfg.wsPingMs);
   pingTimer.unref();

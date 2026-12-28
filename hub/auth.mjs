@@ -33,9 +33,14 @@ export function createAuth({
     try { return decryptSecret(keyBytes, stored); } catch { return null; }
   };
 
-  function session(sid) {
+  function sidHashOf(sid) {
     if (typeof sid !== 'string' || sid.length < 16 || sid.length > 256) return null;
-    const h = sha256(sid);
+    return sha256(sid);
+  }
+
+  function session(sid) {
+    const h = sidHashOf(sid);
+    if (!h) return null;
     const row = db.prepare('SELECT * FROM hub_sessions WHERE sid_hash = ?').get(h);
     if (!row) return null;
     if (row.expires_at <= new Date(now()).toISOString()) {
@@ -83,13 +88,16 @@ export function createAuth({
     return { ok: true, sid, user, expiresAt };
   }
 
-  // authUser(sid) -> { ok:true, user } | { ok:false, status, code }
-  async function authUser(sid) {
+  // authUser(sid, { maxAgeMs }) -> { ok:true, user, sidHash, expiresAt } | { ok:false, status, code }
+  // maxAgeMs=0 принудительно обходит кэш и идёт в /api/v1/auth/me (0E-9).
+  async function authUser(sid, { maxAgeMs = revalidateMs } = {}) {
     const row = session(sid);
     if (!row) return { ok: false, status: 401, code: 'unauthorized' };
-    const h = sha256(sid);
+    const h = row.sid_hash;
     const hit = cache.get(h);
-    if (hit && now() - hit.at < revalidateMs) return { ok: true, user: hit.user };
+    if (maxAgeMs > 0 && hit && now() - hit.at < maxAgeMs) {
+      return { ok: true, user: hit.user, sidHash: h, expiresAt: row.expires_at };
+    }
     const bearer = loadBearer(row.bearer);
     if (!bearer) { dropSession(h); return { ok: false, status: 401, code: 'unauthorized' }; }
     let res;
@@ -108,22 +116,26 @@ export function createAuth({
     const user = body?.user ?? JSON.parse(row.user_json);
     db.prepare('UPDATE hub_sessions SET user_json = ? WHERE sid_hash = ?').run(JSON.stringify(user), h);
     cache.set(h, { user, at: now() });
-    return { ok: true, user };
+    return { ok: true, user, sidHash: h, expiresAt: row.expires_at };
   }
 
   // logout(sid): hub-сессия удаляется всегда, логаут в EnotDesk — best-effort.
   async function logout(sid) {
+    const h = sidHashOf(sid);
     const row = session(sid);
-    if (!row) return { ok: false, status: 401, code: 'unauthorized' };
-    dropSession(sha256(sid));
+    if (!row) {
+      if (h) cache.delete(h);
+      return { ok: false, status: 401, code: 'unauthorized', sidHash: h };
+    }
+    dropSession(h);
     const bearer = loadBearer(row.bearer);
     if (bearer) {
       try {
         await doFetch(`${base}/api/v1/auth/logout`, { method: 'POST', headers: { authorization: `Bearer ${bearer}` } });
       } catch { /* best-effort: hub-сессия уже удалена */ }
     }
-    return { ok: true };
+    return { ok: true, sidHash: h };
   }
 
-  return { login, authUser, logout, session };
+  return { login, authUser, logout, session, sidHashOf };
 }

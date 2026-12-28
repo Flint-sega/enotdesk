@@ -434,7 +434,7 @@ test('B6 этап 3: раздел «Аккаунт» — смена пароля
   assert.match(accountJs, /api\('PATCH', '\/auth\/password', \{ oldPassword: \$\('password-old'\)\.value, newPassword: \$\('password-new'\)\.value \}\)/);
   assert.match(accountJs, /api\('POST', '\/auth\/totp\/enable', \{ password \}\)/, 'шаг 1: секрет по паролю');
   assert.match(accountJs, /api\('POST', '\/auth\/totp\/enable', \{ password: totpSetupPassword, code:/, 'шаг 2: подтверждение кодом');
-  assert.match(accountJs, /api\('POST', '\/auth\/totp\/disable', \{ password: \$\('totp-disable-password'\)\.value \}\)/);
+  assert.match(accountJs, /api\('POST', '\/auth\/totp\/disable', \{ password: \$\('totp-disable-password'\)\.value, code: \$\('totp-disable-code'\)\.value\.trim\(\) \}\)/);
   // пароль настройки и секрет не переживают уход из раздела
   assert.match(accountJs, /btn-account-back'\)\.addEventListener\('click', \(\) => \{\s*resetPassword\(\);\s*resetTotp\(\);/);
   assert.ok(!/innerHTML/.test(accountJs), 'DOM — только через textContent/value');

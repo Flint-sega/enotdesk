@@ -23,10 +23,10 @@ DEPLOY_USER="${ENOT_DEPLOY_USER:-root}"
 DEPLOY_PORT="${ENOT_DEPLOY_PORT:-22}"
 PORT="${ENOT_PORT:-8080}"
 PROTO="${ENOT_DEPLOY_PROTO:-http}"
-REMOTE_DIR="/tmp/enotdesk-install"
-REMOTE_TAR="$REMOTE_DIR/app.tar.gz"
-REMOTE_INSTALLER="$REMOTE_DIR/install-server.sh"
-REMOTE_ENVFILE="$REMOTE_DIR/deploy.env"
+REMOTE_DIR=""
+REMOTE_TAR=""
+REMOTE_INSTALLER=""
+REMOTE_ENVFILE=""
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 for f in server hub assets web package.json package-lock.json scripts/install-server.sh client/lib client/renderer client/locales; do
@@ -49,7 +49,13 @@ fi
 DEST="$DEPLOY_USER@$HOST"
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+cleanup() {
+  rm -rf "$TMP"
+  if [ -n "${REMOTE_DIR:-}" ]; then
+    "${SSH[@]}" "$DEST" "rm -rf '$REMOTE_DIR'" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
 
 info "собираю tarball (server/, hub/, assets/, web/, client/lib/, client/renderer/, client/locales/, package.json, package-lock.json, scripts/install-server.sh)"
 # COPYFILE_DISABLE: macOS bsdtar иначе кладёт AppleDouble (._server и т.п.) —
@@ -80,12 +86,21 @@ chmod 600 "$ENV_FILE_LOCAL"
 chmod 600 "$ENV_FILE_LOCAL"
 
 if [ "$DEPLOY_USER" = "root" ]; then SUDO=""; else SUDO="sudo "; fi
+
+info "создаю временный каталог на $DEST"
+if ! REMOTE_DIR="$("${SSH[@]}" "$DEST" 'umask 077 && d=$(mktemp -d /tmp/enotdesk-install.XXXXXX) && chmod 0700 "$d" && printf "%s\n" "$d"' | tr -d '\r\n')"; then
+  die "не удалось подключиться к $DEST — проверьте ENOT_DEPLOY_HOST/USER/PORT и доступ (ключ или ENOT_DEPLOY_PASSWORD)"
+fi
+if ! printf '%s' "$REMOTE_DIR" | grep -Eq '^/tmp/enotdesk-install\.[A-Za-z0-9]+$'; then
+  REMOTE_DIR=""
+  die "сервер вернул некорректный путь временного каталога"
+fi
+REMOTE_TAR="$REMOTE_DIR/app.tar.gz"
+REMOTE_INSTALLER="$REMOTE_DIR/install-server.sh"
+REMOTE_ENVFILE="$REMOTE_DIR/deploy.env"
 OPEN_FIREWALL_HINT="ssh ${DEPLOY_PORT:+-p $DEPLOY_PORT }$DEST \"${SUDO}ENOT_PORT=$PORT bash $REMOTE_INSTALLER --open-firewall $REMOTE_TAR\""
 
 info "доставляю на $DEST:$REMOTE_DIR"
-if ! "${SSH[@]}" "$DEST" "mkdir -p '$REMOTE_DIR'"; then
-  die "не удалось подключиться к $DEST — проверьте ENOT_DEPLOY_HOST/USER/PORT и доступ (ключ или ENOT_DEPLOY_PASSWORD)"
-fi
 "${SCP[@]}" "$TMP/app.tar.gz" "$DEST:$REMOTE_TAR" || die "scp tarball не удался"
 "${SCP[@]}" "$ROOT/scripts/install-server.sh" "$DEST:$REMOTE_INSTALLER" || die "scp install-server.sh не удался"
 # deploy.env — права 0600 с момента появления на сервере: пустой файл создаётся с 0600

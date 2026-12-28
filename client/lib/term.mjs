@@ -26,21 +26,33 @@ export const TERM_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // простой до зак
 const TERM_MAX_MESSAGE = 8192; // символы в одном вводе оператора
 const TERM_REPLAY_CHUNK = 64 * 1024; // размер куска реплея буфера
 
+const SAFE_UNIX_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
+
 // Резолв оболочки по платформе: чистая функция, никаких запусков.
 // context — честная пометка учётки, от которой пойдёт оболочка.
-export function spawnShellFor(platform, { consoleUser, uid } = {}) {
+export function spawnShellFor(platform, { consoleUser, uid, selfUid = process.getuid?.() } = {}) {
+  const validUser = typeof consoleUser === 'string' && SAFE_UNIX_USER_RE.test(consoleUser) ? consoleUser : null;
   if (platform === 'win32') {
     // Служба агента работает от LocalSystem — оболочка честно помечается SYSTEM.
     return { file: 'powershell.exe', args: ['-NoProfile', '-NoLogo'], context: 'SYSTEM' };
   }
   if (platform === 'linux') {
-    if (consoleUser) return { file: 'sudo', args: ['-u', consoleUser, 'bash'], context: consoleUser };
+    if (validUser) return { file: 'sudo', args: ['-u', validUser, 'bash'], context: validUser };
     return { file: 'bash', args: [], context: 'service' };
   }
   if (platform === 'darwin') {
-    // best-effort: launchctl asuser требует uid, а не имя — его даёт вызывающий.
-    if (consoleUser && uid != null) {
-      return { file: 'launchctl', args: ['asuser', String(uid), '/bin/zsh'], context: consoleUser };
+    // 0C-7: launchctl asuser меняет только Mach bootstrap namespace, но НЕ сбрасывает
+    // UID/GID если агент запущен от root (legacy LaunchDaemon). При selfUid === 0
+    // принудительно сбрасываем привилегии через /usr/bin/sudo -u <consoleUser> -H.
+    if (validUser && Number.isInteger(uid) && uid >= 0) {
+      if (selfUid === 0) {
+        return {
+          file: 'launchctl',
+          args: ['asuser', String(uid), '/usr/bin/sudo', '-u', validUser, '-H', '/bin/zsh'],
+          context: validUser,
+        };
+      }
+      return { file: 'launchctl', args: ['asuser', String(uid), '/bin/zsh'], context: validUser };
     }
     return { file: '/bin/zsh', args: [], context: 'service' };
   }
@@ -79,8 +91,11 @@ export function killProcessTree({ pid, platform = process.platform, killImpl }) 
 
 function defaultSpawn({ shell }) {
   const detached = process.platform !== 'win32';
+  // Убираем одноразовый код регистрации из окружения дочерней оболочки
+  const baseEnv = { ...(shell.env ?? process.env) };
+  delete baseEnv.EDESK_AGENT_CODE;
   const child = nodeSpawn(shell.file, shell.args ?? [], {
-    ...(shell.env ? { env: shell.env } : {}),
+    env: baseEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     // POSIX: своя группа процессов — чтобы килл снимал дерево (см. killProcessTree).
     // Граница: при КРАХЕ агента detached-оболочка доживёт до рестарта службы —

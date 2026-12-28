@@ -19,6 +19,8 @@ REM Имя машины в списке (по умолчанию - имя ком
 set "AGENT_NAME=%COMPUTERNAME%"
 REM Имя службы Windows.
 set "SVC_NAME=EnotDeskAgent"
+set "SYS32=%SystemRoot%\System32"
+set "PS_EXE=%SYS32%\WindowsPowerShell\v1.0\powershell.exe"
 
 if not exist "%APP_EXE%" (
   echo [ошибка] не найден %APP_EXE% - укажите APP_EXE и повторите.
@@ -37,7 +39,7 @@ REM --- allowInsecureHttp обязателен для http://-адресов: б
 REM --- такой serverUrl невалидным и молча сбрасывается на дефолт 127.0.0.1:8080
 REM --- (живой прогон идемпотентности 15.10: агент после bat уходил в ECONNREFUSED).
 set "AGENT_PROFILE=%SystemRoot%\System32\config\systemprofile\AppData\Roaming\EnotDesk\agent"
-powershell.exe -NoProfile -Command "$d='%AGENT_PROFILE%'; $u='%SERVER_URL%'; New-Item -ItemType Directory -Force -Path $d | Out-Null; [System.IO.File]::WriteAllText((Join-Path $d 'settings.json'), (@{serverUrl=$u; allowInsecureHttp=($u -like 'http://*')} | ConvertTo-Json) + [Environment]::NewLine); icacls $d /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-544:(OI)(CI)F' | Out-Null; exit $LASTEXITCODE"
+"%PS_EXE%" -NoProfile -Command "$d='%AGENT_PROFILE%'; $u='%SERVER_URL%'; New-Item -ItemType Directory -Force -Path $d | Out-Null; [System.IO.File]::WriteAllText((Join-Path $d 'settings.json'), (@{serverUrl=$u; allowInsecureHttp=($u -like 'http://*')} | ConvertTo-Json) + [Environment]::NewLine); & '%SYS32%\icacls.exe' $d /L /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-544:(OI)(CI)F' | Out-Null; exit $LASTEXITCODE"
 REM Права выдаются по well-known SID (SYSTEM=*S-1-5-18, Администраторы=*S-1-5-32-544):
 REM имена групп локализованы — на русской Windows 'Administrators' не резолвится
 REM (живой сеанс 28.09: «Сопоставление между именами и SID не было произведено»).
@@ -56,15 +58,15 @@ REM --- дело не доходило). Старт отложенный (delaye
 REM --- загрузке SCM-таймаут старта не лечится failure-действиями, а
 REM --- отложенный старт уходит от пикового шторма диска (ADR 0029; живой
 REM --- случай 08.10: агент ВМ102 не поднялся после ребута, 7009).
-sc.exe query "%SVC_NAME%" >nul 2>&1
+"%SYS32%\sc.exe" query "%SVC_NAME%" >nul 2>&1
 if errorlevel 1 (
-  sc.exe create "%SVC_NAME%" binPath= "\"%APP_EXE%\"" start= delayed-auto obj= LocalSystem DisplayName= "EnotDesk Agent"
+  "%SYS32%\sc.exe" create "%SVC_NAME%" binPath= "\"%APP_EXE%\"" start= delayed-auto obj= LocalSystem DisplayName= "EnotDesk Agent"
   if errorlevel 1 goto :fail
 ) else (
-  sc.exe config "%SVC_NAME%" binPath= "\"%APP_EXE%\"" start= delayed-auto obj= LocalSystem DisplayName= "EnotDesk Agent"
+  "%SYS32%\sc.exe" config "%SVC_NAME%" binPath= "\"%APP_EXE%\"" start= delayed-auto obj= LocalSystem DisplayName= "EnotDesk Agent"
   if errorlevel 1 goto :fail
 )
-sc.exe description "%SVC_NAME%" "EnotDesk: unattended agent. Auto-registers on the EnotDesk server, waits for operator claims. No window by design; managed via this service (see docs/AGENT.md)."
+"%SYS32%\sc.exe" description "%SVC_NAME%" "EnotDesk: unattended agent. Auto-registers on the EnotDesk server, waits for operator claims. No window by design; managed via this service (see docs/AGENT.md)."
 if errorlevel 1 goto :fail
 
 REM --- Переменные окружения для процесса службы. EDESK_AGENT_SVC=1 включает
@@ -76,13 +78,13 @@ REM --- механизм SCM), AppEnvironment оставлен для совме
 REM --- srvany/nssm и старой документацией (ревью 28.09: AppEnvironment SCM
 REM --- не читает — раньше из-за этого переменные до процесса не доходили).
 REM --- Разделитель строк в REG_MULTI_SZ - \0.
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\%SVC_NAME%" /v Environment /t REG_MULTI_SZ /d "EDESK_AGENT=1\0EDESK_AGENT_NAME=%AGENT_NAME%\0EDESK_AGENT_SVC=1" /f
+"%SYS32%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Services\%SVC_NAME%" /v Environment /t REG_MULTI_SZ /d "EDESK_AGENT=1\0EDESK_AGENT_NAME=%AGENT_NAME%\0EDESK_AGENT_SVC=1" /f
 if errorlevel 1 goto :fail
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\%SVC_NAME%" /v AppEnvironment /t REG_MULTI_SZ /d "EDESK_AGENT=1\0EDESK_AGENT_NAME=%AGENT_NAME%\0EDESK_AGENT_SVC=1" /f
+"%SYS32%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Services\%SVC_NAME%" /v AppEnvironment /t REG_MULTI_SZ /d "EDESK_AGENT=1\0EDESK_AGENT_NAME=%AGENT_NAME%\0EDESK_AGENT_SVC=1" /f
 if errorlevel 1 goto :fail
 
 REM --- Автоперезапуск при сбое: 5с, 10с, затем каждые 30с в течение суток ---
-sc.exe failure "%SVC_NAME%" reset= 86400 actions= restart/5000/restart/10000/restart/30000
+"%SYS32%\sc.exe" failure "%SVC_NAME%" reset= 86400 actions= restart/5000/restart/10000/restart/30000
 if errorlevel 1 goto :fail
 
 REM --- Гарантированный старт (и рестарт при апгрейде: новые файлы подхватит
@@ -91,23 +93,23 @@ REM --- Состояние проверяем через PowerShell .Status: enu
 REM --- локаль-независимо (вывод sc.exe локализован: ru-RU печатает «РАБОТАЕТ»,
 REM --- слова RUNNING там нет — ревью v0.5). Start-Sleep вместо timeout.exe:
 REM --- timeout отказывает при перенаправленном stdin (WinRM/schtasks).
-powershell.exe -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
+"%PS_EXE%" -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
 if errorlevel 1 goto :ensure-started
-sc.exe stop "%SVC_NAME%" >nul 2>&1
+"%SYS32%\sc.exe" stop "%SVC_NAME%" >nul 2>&1
 set WAITN=0
 :wait-stop-loop
-powershell.exe -NoProfile -Command "Start-Sleep -Seconds 2"
-powershell.exe -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
+"%PS_EXE%" -NoProfile -Command "Start-Sleep -Seconds 2"
+"%PS_EXE%" -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
 if errorlevel 1 goto :ensure-started
 set /a WAITN=%WAITN%+1
 if %WAITN% lss 10 goto :wait-stop-loop
 echo [предупреждение] служба не остановилась за 20 с - продолжаем со стартом поверх.
 :ensure-started
-sc.exe start "%SVC_NAME%"
+"%SYS32%\sc.exe" start "%SVC_NAME%"
 if errorlevel 1 (
   REM 1056 = служба уже работает (гонка STOP_PENDING) — это не ошибка установки;
   REM проверяем через PowerShell .Status (локаль-независимо: на русской Windows sc.exe пишет «РАБОТАЕТ»).
-  powershell.exe -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
+  "%PS_EXE%" -NoProfile -Command "if ((Get-Service -Name '%SVC_NAME%' -ErrorAction SilentlyContinue).Status -eq 'Running') { exit 0 } else { exit 1 }"
   if errorlevel 1 (
     echo [ошибка] служба создана, но не запустилась - см. Event Viewer ^(System^) и "sc query %SVC_NAME%".
     exit /b 1

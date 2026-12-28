@@ -29,20 +29,22 @@ export function icaclsPath(env = process.env) {
   return path.win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe');
 }
 
-// Аргументы icacls по шагам — отдельно, чтобы тест сверял их без Windows
+// Аргументы icacls по шагам — отдельно, чтобы тест сверял их без Windows.
+// 0C-6: /L на всех вызовах icacls гарантирует, что icacls работает над самим
+// объектом и никогда не следует по symlink/junction на чужие файлы системы.
 export function aclPlan(dir) {
   const helper = path.win32.join(dir, 'helper');
   return [
-    [dir, '/setowner', SID_SYSTEM, '/Q'],
-    [dir, '/reset', '/Q'],
+    [dir, '/setowner', SID_SYSTEM, '/L', '/Q'],
+    [dir, '/reset', '/L', '/Q'],
     [dir, '/inheritance:r', '/grant:r',
-      `${SID_SYSTEM}:(OI)(CI)F`, `${SID_ADMINS}:(OI)(CI)F`, `${SID_USERS}:(RX)`, '/Q'],
+      `${SID_SYSTEM}:(OI)(CI)F`, `${SID_ADMINS}:(OI)(CI)F`, `${SID_USERS}:(RX)`, '/L', '/Q'],
     // дети наследуют новый ACL (старые файлы читались всеми) и принадлежат
     // SYSTEM: журнал, созданный хелпером от токена пользователя, оставался
     // его собственностью — владелец вернул бы себе доступ (ВМ лабы, 22.10)
-    [path.win32.join(dir, '*'), '/reset', '/T', '/C', '/Q'],
-    [path.win32.join(dir, '*'), '/setowner', SID_SYSTEM, '/T', '/C', '/Q'],
-    [helper, '/grant', `${SID_USERS}:(OI)(CI)RX`, '/Q'],
+    [path.win32.join(dir, '*'), '/reset', '/T', '/C', '/L', '/Q'],
+    [path.win32.join(dir, '*'), '/setowner', SID_SYSTEM, '/T', '/C', '/L', '/Q'],
+    [helper, '/grant', `${SID_USERS}:(OI)(CI)RX`, '/L', '/Q'],
   ];
 }
 
@@ -58,8 +60,12 @@ export function isPlainFile(p, fsApi = fs) {
   }
 }
 
-// Удаляет ссылки на уровне `dir` и одну ступень вглубь (helper\)
+const MAX_DROP_LINKS_DEPTH = 64;
+
+// Рекурсивно удаляет все symlink/junction и файлы с nlink>1 внутри `dir`
+// на произвольной глубине (0C-6), не следуя по ссылкам.
 function dropLinks(dir, fsApi, removed, depth = 0) {
+  if (depth > MAX_DROP_LINKS_DEPTH) return;
   for (const ent of fsApi.readdirSync(dir, { withFileTypes: true })) {
     const p = path.win32.join(dir, ent.name);
     let st;
@@ -71,7 +77,7 @@ function dropLinks(dir, fsApi, removed, depth = 0) {
     } else if (st.isFile() && st.nlink > 1) {
       fsApi.unlinkSync(p); // удаляется только наше имя, чужой файл цел
       removed.push(ent.name);
-    } else if (st.isDirectory() && depth === 0) {
+    } else if (st.isDirectory()) {
       dropLinks(p, fsApi, removed, depth + 1);
     }
   }

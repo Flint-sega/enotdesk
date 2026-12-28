@@ -90,14 +90,32 @@ export function findTextPart(node) {
 
 // Поток из download() imapflow (библиотека уже раскрыла transfer-encoding,
 // format=flowed и charset → UTF-8) → строка не длиннее maxBytes байтов.
+// 0E-2: на границе maxBytes немедленно уничтожаем поток, не вычитывая мегабайты.
 export async function readTextStream(stream, maxBytes = EMAIL_LIMITS.partBytes) {
   const chunks = [];
   let total = 0;
-  for await (const chunk of stream) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (total >= maxBytes) continue;
-    chunks.push(buf);
-    total += buf.length;
+  let truncated = false;
+  try {
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = maxBytes - total;
+      if (remaining <= 0) {
+        truncated = true;
+        stream.destroy?.();
+        break;
+      }
+      if (buf.length >= remaining) {
+        chunks.push(buf.subarray(0, remaining));
+        total += remaining;
+        truncated = true;
+        stream.destroy?.();
+        break;
+      }
+      chunks.push(buf);
+      total += buf.length;
+    }
+  } catch (e) {
+    if (!truncated) throw e;
   }
   return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8');
 }
@@ -190,7 +208,23 @@ export function messageFromImap(msg, text = '') {
   };
 }
 
-export function createEmailChannel({ db, store, config, now = Date.now, onMessage, ImapClient, transporter, log, intervalMs = 60_000 } = {}) {
+const IMAP_CLIENT_TIMEOUTS = {
+  connectionTimeout: 15_000,
+  greetingTimeout: 10_000,
+  socketTimeout: 30_000,
+  maxLiteralSize: 1024 * 1024,
+};
+
+const SMTP_CLIENT_TIMEOUTS = {
+  connectionTimeout: 15_000,
+  greetingTimeout: 10_000,
+  socketTimeout: 30_000,
+};
+
+export function createEmailChannel({
+  db, store, config, now = Date.now, onMessage, ImapClient, transporter, log,
+  intervalMs = 60_000, pollTimeoutMs = 90_000, poisonLimit = 3,
+} = {}) {
   // Таблица email_seen (+индекс) — миграция v5 в hub/db.mjs: schema ведётся
   // только там; каналу остаётся доступ через prepared statements ниже.
 
@@ -212,12 +246,20 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
     if (!mail) return null;
     const seen = seenGet(mail.messageId);
     if (seen !== null) return { status: 'duplicate', threadId: seen || null };
-    // Тред: In-Reply-To, затем References — первый известный id решает.
+    // Тред: In-Reply-To, затем References — первый известный id решает, но
+    // 0E-7: сверяем mail.from.email с email контакта исходного треда; чужой
+    // отправитель с подставленным In-Reply-To не подменяет исходный контакт.
     const chain = [...(mail.inReplyTo ? [mail.inReplyTo] : []), ...mail.references];
     let threadId = null;
     for (const id of chain) {
-      const t = seenGet(id);
-      if (t && store.getThread(t)) { threadId = t; break; }
+      const tid = seenGet(id);
+      if (!tid) continue;
+      const found = store.getThreadMeta ? store.getThreadMeta(tid) : store.getThread(tid)?.thread;
+      if (!found) continue;
+      const expectedEmail = typeof found.contact?.email === 'string' ? found.contact.email.trim().toLowerCase() : '';
+      if (!expectedEmail || mail.from.email !== expectedEmail) continue;
+      threadId = tid;
+      break;
     }
     if (!mail.text) {
       // Виденным помечаем всегда — иначе html-only письмо вечно возвращается
@@ -271,8 +313,34 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
   let polling = false;
   let imapFlowPromise = null;
   let nodemailerPromise = null;
+  const poisonCounts = new Map(); // uid → число подряд сбоев (карантин при >= poisonLimit, 0E-2)
 
   const errText = (e) => String(e?.message ?? e).slice(0, 200);
+
+  function notePoison(uid) {
+    const key = String(uid);
+    const next = (poisonCounts.get(key) ?? 0) + 1;
+    if (poisonCounts.size >= 1000 && !poisonCounts.has(key)) {
+      const oldest = poisonCounts.keys().next().value;
+      if (oldest !== undefined) poisonCounts.delete(oldest);
+    }
+    poisonCounts.set(key, next);
+    return next;
+  }
+
+  function makeImapClient(Cls, imap) {
+    const client = new Cls({
+      host: imap.host,
+      port: imap.port,
+      secure: imap.tls !== false,
+      auth: { user: imap.user, pass: imap.pass },
+      logger: false,
+      ...IMAP_CLIENT_TIMEOUTS,
+    });
+    // 0E-1: подписка до connect() гасит асинхронные ECONNRESET без падения процесса.
+    client.on?.('error', (err) => { log?.(`email: ошибка IMAP: ${errText(err)}`); });
+    return client;
+  }
 
   async function resolveImapClass() {
     if (ImapClient) return ImapClient;
@@ -294,60 +362,91 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
       port: c.smtp.port,
       secure: c.smtp.tls !== false,
       auth: c.smtp.user ? { user: c.smtp.user, pass: c.smtp.pass } : undefined,
+      ...SMTP_CLIENT_TIMEOUTS,
     });
   }
 
   async function pollOnce() {
     if (polling) return; // предыдущий опрос ещё идёт — не наслаиваемся
     polling = true;
-    try {
+    let activeClient = null;
+    let deadlineTimer = null;
+    const run = async () => {
       const c = config?.();
       if (!c?.imap?.host) return; // канал выключен — тик пустой
       const Cls = await resolveImapClass();
       if (!Cls) { log?.('email: imapflow недоступен'); return; }
-      const client = new Cls({
-        host: c.imap.host,
-        port: c.imap.port,
-        secure: c.imap.tls !== false,
-        auth: { user: c.imap.user, pass: c.imap.pass },
-        logger: false,
-      });
+      const client = makeImapClient(Cls, c.imap);
+      activeClient = client;
       await client.connect();
-      // Настоящий API imapflow 2.x: getMailboxLock() отдаёт {path, release()} —
-      // запросы идут методами клиента, пока замок держится (HUB-01, ревью 11.12:
-      // client.getMailbox и lock.fetch/addFlags не существуют, живой канал
-      // падал на первом же опросе).
-      const lock = await client.getMailboxLock('INBOX');
+      let lock = null;
       try {
-        // Настоящие формы imapflow (сверено с 2.5.8): fetch {headers:true} отдаёт
-        // заголовки буфером, текста в сообщении нет — тело text/plain-части
-        // забирается отдельным download(). Письма сначала собираются (за опрос —
-        // не больше perPoll, остальные ждут непрочитанными), затем идут по одному.
+        // 0E-1: getMailboxLock внутри try/finally — при ошибке logout всё равно зовётся.
+        lock = await client.getMailboxLock('INBOX');
         const batch = [];
-        for await (const message of client.fetch({ seen: false }, { uid: true, envelope: true, headers: true, bodyStructure: true })) {
-          if (message?.uid !== undefined) batch.push(message);
-          if (batch.length >= EMAIL_LIMITS.perPoll) break;
+        const fetchOpts = { uid: true, envelope: true, headers: true, bodyStructure: true };
+        // 0E-2: сначала search({ seen: false }, { uid: true }) → UID FETCH только
+        // первых perPoll писем (не тянем весь ящик). Фейки без search() используют fetch.
+        if (typeof client.search === 'function') {
+          const allUids = await client.search({ seen: false }, { uid: true });
+          const uids = Array.isArray(allUids) ? allUids.slice(0, EMAIL_LIMITS.perPoll) : [];
+          if (uids.length) {
+            for await (const message of client.fetch(uids, fetchOpts, { uid: true })) {
+              if (message?.uid !== undefined) batch.push(message);
+              if (batch.length >= EMAIL_LIMITS.perPoll) break;
+            }
+          }
+        } else {
+          for await (const message of client.fetch({ seen: false }, fetchOpts)) {
+            if (message?.uid !== undefined) batch.push(message);
+            if (batch.length >= EMAIL_LIMITS.perPoll) break;
+          }
         }
         for (const message of batch) {
           try {
             processMessage(messageFromImap(message, await textOfMessage(client, message)));
+            poisonCounts.delete(String(message.uid));
           } catch (e) {
-            // Не разобралось или тело не получено — письмо остаётся непрочитанным
-            // и вернётся в следующем опросе: потерять письмо хуже, чем повторить.
-            log?.(`email: письмо отложено до следующего опроса: ${errText(e)}`);
-            continue;
+            const attempts = notePoison(message.uid);
+            if (attempts < poisonLimit) {
+              // Не разобралось или тело не получено — письмо остаётся непрочитанным
+              // и вернётся в следующем опросе: потерять письмо хуже, чем повторить.
+              log?.(`email: письмо отложено до следующего опроса: ${errText(e)}`);
+              continue;
+            }
+            // 0E-2: карантин «ядовитого» письма после poisonLimit сбоев, чтобы
+            // не блокировать очередь писем #51+.
+            poisonCounts.delete(String(message.uid));
+            log?.(`email: письмо uid=${message.uid} отправлено в карантин после ${attempts} сбоев: ${errText(e)}`);
+            const mid = normalizeMessageId(messageFromImap(message, '')?.messageId);
+            if (mid && seenGet(mid) === null) seenPut(mid, '');
           }
           try { await client.messageFlagsAdd({ uid: message.uid }, ['\\Seen']); } catch (e) { log?.(`email: \\Seen не поставлен: ${errText(e)}`); }
         }
       } finally {
-        lock.release();
-        try { await client.logout?.(); } catch { /* уже закрыт */ }
+        try { lock?.release?.(); } catch { /* уже отпущен */ }
+        try { await client.logout?.(); } catch { try { client.close?.(); } catch { /* уже закрыт */ } }
+      }
+    };
+    try {
+      if (pollTimeoutMs > 0) {
+        const deadline = new Promise((_, reject) => {
+          deadlineTimer = setTimeout(() => {
+            try { activeClient?.close?.(); } catch { /* ignore */ }
+            reject(new Error(`poll timeout (${pollTimeoutMs}ms)`));
+          }, pollTimeoutMs);
+          deadlineTimer.unref?.();
+        });
+        await Promise.race([run(), deadline]);
+      } else {
+        await run();
       }
     } catch (e) {
       // Любая ошибка поллера — только строка в log, хаб не падает; креды
       // в сообщения лога намеренно не попадают (только текст ошибки).
       log?.(`email: опрос не удался: ${errText(e)}`);
     } finally {
+      clearTimeout(deadlineTimer);
       polling = false;
     }
   }
@@ -415,19 +514,15 @@ export function createEmailChannel({ db, store, config, now = Date.now, onMessag
     try {
       const Cls = await resolveImapClass();
       if (!Cls) throw new Error('imapflow недоступен');
-      const client = new Cls({
-        host: c.imap.host,
-        port: c.imap.port,
-        secure: c.imap.tls !== false,
-        auth: { user: c.imap.user, pass: c.imap.pass },
-        logger: false,
-      });
+      const client = makeImapClient(Cls, c.imap);
       await client.connect();
+      let lock = null;
       try {
-        const lock = await client.getMailboxLock('INBOX');
-        try { result.imap = { ok: true }; } finally { lock.release(); }
+        lock = await client.getMailboxLock('INBOX');
+        result.imap = { ok: true };
       } finally {
-        try { await client.logout?.(); } catch { /* уже закрыт */ }
+        try { lock?.release?.(); } catch { /* уже отпущен */ }
+        try { await client.logout?.(); } catch { try { client.close?.(); } catch { /* уже закрыт */ } }
       }
     } catch (e) {
       result.imap = { ok: false, error: errText(e) };

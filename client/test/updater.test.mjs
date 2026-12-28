@@ -149,9 +149,17 @@ test('mac с самообновлением (подписанная сборка
   );
 });
 
-test('W-11: headless-агент Windows NSIS обновляется сам, portable — только вручную', () => {
+test('W-11 + 0E-14: headless-агент Windows NSIS требует подпись (win-unsigned без подписи), portable — вручную', () => {
+  assert.deepEqual(
+    agentUpdatePolicy({ platform: 'win32', packaged: true, winInstalled: true, winSigned: false }),
+    { enabled: false, reason: 'win-unsigned' },
+  );
   assert.deepEqual(
     agentUpdatePolicy({ platform: 'win32', packaged: true, winInstalled: true }),
+    { enabled: false, reason: 'win-unsigned' },
+  );
+  assert.deepEqual(
+    agentUpdatePolicy({ platform: 'win32', packaged: true, winInstalled: true, winSigned: true }),
     { enabled: true, reason: null, installWhenIdle: true },
   );
   assert.deepEqual(

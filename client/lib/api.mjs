@@ -10,8 +10,8 @@ const OPERATIONS = {
   'session.create': { method: 'POST', path: '/sessions' },
   'session.policy': { method: 'PATCH', path: (p) => `/sessions/${encodeURIComponent(p.sessionId)}/policy`, auth: 'host' },
   'session.guest-invite': { method: 'POST', path: (p) => `/sessions/${encodeURIComponent(p.sessionId)}/guest-invite`, auth: 'host' },
-  'session.decision': { method: 'POST', path: (p) => `/sessions/${p.sessionId}/decision`, auth: 'host' },
-  'session.end': { method: 'POST', path: (p) => `/sessions/${p.sessionId}/end`, auth: 'host' },
+  'session.decision': { method: 'POST', path: (p) => `/sessions/${encodeURIComponent(p.sessionId)}/decision`, auth: 'host' },
+  'session.end': { method: 'POST', path: (p) => `/sessions/${encodeURIComponent(p.sessionId)}/end`, auth: 'host' },
   'rtc.config': { method: 'GET', path: '/rtc-config', auth: 'host' },
   downloads: { method: 'GET', path: '/downloads' },
 };
@@ -74,6 +74,7 @@ export function createApi({ baseUrl, fetchImpl = fetch, hostCredentials = null }
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: hasBody ? JSON.stringify(body) : undefined,
+          redirect: 'error',
         });
       } catch (e) {
         throw new Error(`Сервер недоступен: ${e?.cause?.code ?? e.message}`, { cause: e });

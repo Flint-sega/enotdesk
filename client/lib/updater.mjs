@@ -99,11 +99,16 @@ export function agentUpdatePolicy({
   platform = process.platform,
   packaged = false,
   winInstalled = false,
+  winSigned = false,
   appImage = false,
   macSelfUpdate = false,
 } = {}) {
   if (packaged !== true) return { enabled: false, reason: 'not-packaged' };
   if (platform === 'win32' && winInstalled !== true) return { enabled: false, reason: 'windows-portable' };
+  // 0E-14: electron-updater@6.8.9 пропускает проверку Authenticode, когда в сборке
+  // не задана подпись (win.publisherName). Пока подпись не включена — тихое обновление
+  // от LocalSystem отключено fail-closed (win-unsigned).
+  if (platform === 'win32' && winSigned !== true) return { enabled: false, reason: 'win-unsigned' };
   if (platform === 'linux' && appImage !== true) return { enabled: false, reason: 'linux-extracted-agent' };
   if (platform === 'darwin' && macSelfUpdate !== true) return { enabled: false, reason: 'mac-unsigned' };
   if (!['win32', 'linux', 'darwin'].includes(platform)) return { enabled: false, reason: 'unsupported-platform' };

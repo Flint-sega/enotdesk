@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
 // Последняя версия схемы; растёт с каждым версионированным шагом (A01 и далее).
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 // Версионированные шаги схемы (A01): каждая база — старая или новая — проходит
 // недостающие шаги по порядку, версия хранится в таблице schema_version.
@@ -237,6 +237,21 @@ const MIGRATIONS = [
     version: 13,
     up: (db) => {
       try { db.exec('ALTER TABLE sessions ADD COLUMN auto_approve_password INTEGER NOT NULL DEFAULT 0'); } catch { /* колонка уже есть */ }
+    },
+  },
+  {
+    // v14 (Волна 0B-2): привязка постоянного 9-значного hostId к секрету владельца.
+    // Сервер хранит только sha256(hostSecret) в owner_hash; чужой POST /sessions
+    // с тем же hostId не может завершить или угнать закреплённый ID.
+    version: 14,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS host_identities (
+          host_id TEXT PRIMARY KEY,
+          owner_hash TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
     },
   },
 ];
