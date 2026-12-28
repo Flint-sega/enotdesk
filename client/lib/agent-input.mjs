@@ -4,7 +4,7 @@
 // принцип, что у Windows-хелпера: комментарий в agent.mjs ondatachannel).
 // Масштабирование нормализованных координат делает dispatch (bounds из
 // размера X-дисплея адаптера), валидация и throttle — тоже внутри dispatch.
-export function createAgentInputSink({ nativeInput, getBounds, log } = {}) {
+export function createAgentInputSink({ nativeInput, getBounds, onSelectDisplay = null, onVideoProfile = null, log } = {}) {
   return {
     handleChannel(ch) {
       ch.onmessage = (m) => {
@@ -14,8 +14,7 @@ export function createAgentInputSink({ nativeInput, getBounds, log } = {}) {
         const reply = (obj) => {
           try { if (typeof ch.send === 'function' && ch.readyState === 'open') ch.send(JSON.stringify(obj)); } catch { /* канал закрывается */ }
         };
-        // Гашение дисплея, SAS, блокировка ввода, смена монитора и пресет качества —
-        // фичи Windows-хелпера; на Linux/macOS v1 честно не поддерживаются.
+        // Гашение дисплея, SAS, блокировка ввода — фичи Windows-хелпера; на Linux/macOS v1 честно не поддерживаются.
         if (ev?.display === 'off' || ev?.display === 'on') {
           reply({ type: 'action-result', action: 'display', ok: false, reason: 'platform-unsupported' });
           return;
@@ -28,12 +27,37 @@ export function createAgentInputSink({ nativeInput, getBounds, log } = {}) {
           reply({ type: 'action-result', action: 'block-input', ok: false, reason: 'platform-unsupported' });
           return;
         }
+        // Волна 2: мультимонитор Linux X11 / macOS unattended-агента (select-display с обновлением bounds)
+        if (ev?.type === 'select-display' && typeof ev.id === 'string') {
+          if (typeof onSelectDisplay !== 'function') {
+            reply({ type: 'action-result', action: 'select-display', ok: false, reason: 'platform-unsupported' });
+            return;
+          }
+          Promise.resolve(onSelectDisplay(ev.id))
+            .then((r) => reply({
+              type: 'action-result',
+              action: 'select-display',
+              ok: !!r?.ok,
+              ...(r?.ok ? { id: ev.id } : { reason: r?.reason || 'switch-failed' }),
+            }))
+            .catch(() => reply({ type: 'action-result', action: 'select-display', ok: false, reason: 'switch-failed' }));
+          return;
+        }
         if (Number.isInteger(ev?.monitor)) {
           reply({ type: 'action-result', action: 'monitor', ok: false, reason: 'platform-unsupported' });
           return;
         }
-        if (typeof ev?.quality === 'string') {
-          reply({ type: 'action-result', action: 'quality', ok: false, reason: 'platform-unsupported' });
+        if ((ev?.type === 'video-profile' && typeof ev.profile === 'string') || typeof ev?.quality === 'string') {
+          if (typeof onVideoProfile !== 'function') {
+            reply({ type: 'action-result', action: 'quality', ok: false, reason: 'platform-unsupported' });
+            return;
+          }
+          const ok = Boolean(onVideoProfile(ev));
+          reply({ type: 'action-result', action: 'quality', ok, quality: ev.profile || ev.quality });
+          return;
+        }
+        if (ev?.type === 'audio-toggle') {
+          reply({ type: 'audio-state', state: 'unavailable', reason: 'audio-unavailable' });
           return;
         }
         if (ev?.type === 'annotate') {

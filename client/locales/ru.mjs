@@ -1222,4 +1222,19 @@ export default {
   "tray.resumeAccept": "Возобновить приём",
   "tray.restartSession": "Начать заново",
   "tray.quit": "Выход",
+
+  // Волна 2 (v1.2.0): системный звук, видеопрофили и Host Mini-HUD
+  "hud.muteAudio": "Выключить звук для оператора",
+  "hud.unmuteAudio": "Включить звук для оператора",
+  "hud.chat": "Открыть чат",
+  "hud.collapse": "Свернуть панель",
+  "hud.expand": "Развернуть панель",
+  "web.audio.toggle": "Звук удалённого ПК",
+  "web.audio.on": "Звук вкл",
+  "web.audio.off": "Звук выкл",
+  "web.audio.mutedByHost": "Звук выключен клиентом",
+  "web.audio.unavailable": "Звук недоступен",
+  "web.audio.volume": "Громкость",
+  "web.quality.crisp": "Чёткий (текст)",
+  "web.quality.smooth": "Плавный (60 FPS)",
 };

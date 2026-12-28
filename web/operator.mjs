@@ -20,6 +20,7 @@ import {
   ANNOTATE_DEFAULT_COLOR, createAnnotateStore, parseAnnotateMessage,
 } from '../client/lib/annotate.mjs';
 import { summarizeStats, formatQuality } from '../client/lib/rtc-stats.mjs';
+import { parseAudioState } from '../client/lib/audio-policy.mjs';
 import { wireBrowserInput } from './input-source.mjs';
 import { createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS } from './machine-resume.mjs';
 import { bindTeam, teamRoute, resetTeam } from './team.js';
@@ -192,6 +193,9 @@ let recordingStartedAt = 0;
 let typeTextEpoch = 0;
 let typeTextRunning = false;
 let lastMachineMonitorsKey = '';
+let remoteStream = null;
+let remoteAudioWanted = false;
+let remoteAudioState = 'off';
 const latchedModifiers = new Set();
 // оффер/ответ в полёте: replay 'approved' при переподключении не должен собрать второй pc
 let offerStarting = false;
@@ -503,7 +507,19 @@ function stopMedia() {
   try { state.pc?.close(); } catch { /* уже закрыт */ }
   state.pc = null; state.dc = null; state.dcs = null; state.fileRx = null; fileTx.cancel();
   state.iceQueue = [];
-  $('remote-video').srcObject = null;
+  remoteStream = null;
+  remoteAudioWanted = false;
+  remoteAudioState = 'off';
+  const rv = $('remote-video');
+  if (rv) { rv.srcObject = null; rv.muted = true; }
+  const audioBtn = $('btn-audio-toggle');
+  if (audioBtn) {
+    hide(audioBtn);
+    audioBtn.classList.remove('active');
+    audioBtn.setAttribute('aria-pressed', 'false');
+  }
+  text($('audio-btn-label'), t('web.audio.off'));
+  hide($('audio-volume-row'));
   clearRtcHold(); // сеанс закрыт — hold №15 не должен переживать его
   stopResumeTimer(); // контроль повторного оффера — тоже (RV-02-3)
   resume.reset();
@@ -760,6 +776,7 @@ async function doOperatorAnswer(offerSdp) {
       };
       if (state.dc.readyState === 'open') state.dc.onopen();
       show($('quality-preset'));
+      show($('btn-audio-toggle'));
     } else if (ch.label === 'chat') {
       ch.onmessage = (m) => {
         const msg = parseChatMessage(m.data);
@@ -775,7 +792,8 @@ async function doOperatorAnswer(offerSdp) {
       ch.onmessage = (m) => fileMessage(ch, m.data);
     }
   };
-  pc.ontrack = (e) => { $('remote-video').srcObject = e.streams[0] ?? new MediaStream([e.track]); };
+  remoteStream = null;
+  pc.ontrack = (e) => { attachRemoteTrack(e); };
   startTimers(pc);
   await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
   drainIce(pc);
@@ -828,11 +846,13 @@ async function machineOffer() {
     show($('power-menu-group'));
     show($('btn-drawer-term'));
     show($('quality-preset')); // пресет качества доступен и в machine-, и в attended-сеансе
+    show($('btn-audio-toggle'));
     state.dcs = { term: termCh, chat: chatCh, file: fileCh, input: inputCh };
+    remoteStream = null;
     pc.ontrack = (e) => {
       // ADR 0027: агент отвечает replaceTrack'ом на transceiver без трека —
       // у track нет msid, e.streams пуст; живьём на v0.6.0 (V8-приёмка).
-      $('remote-video').srcObject = e.streams[0] ?? new MediaStream([e.track]);
+      attachRemoteTrack(e);
       // кадры пошли — статус «нет видео» больше не нужен
       setVideoStatus(null);
     };
@@ -888,8 +908,63 @@ function wireControlChannel(ch) {
     else if (msg.type === 'session-info' && msg.video === false) setVideoStatus(t('op.videoSlotsFull'));
     else if (msg.type === 'participants') renderParticipants(msg);
     else if (msg.type === 'displays-list') renderAttendedMonitors(msg);
+    else if (msg.type === 'audio-state') {
+      const parsed = parseAudioState(msg);
+      if (parsed) setRemoteAudioUi(parsed.state, parsed.reason);
+    }
     else if (msg.type === 'action-result') handleActionResult(msg);
   };
+}
+
+function attachRemoteTrack(e) {
+  const video = $('remote-video');
+  if (!video) return;
+  if (!remoteStream) {
+    remoteStream = new MediaStream();
+    video.muted = !(remoteAudioWanted && remoteAudioState === 'live');
+    const vol = Number($('audio-volume')?.value ?? 0.8);
+    if (Number.isFinite(vol)) video.volume = Math.max(0, Math.min(1, vol));
+    video.srcObject = remoteStream;
+  }
+  const incoming = e.streams?.[0]?.getTracks?.() ?? (e.track ? [e.track] : []);
+  for (const tr of incoming) {
+    if (tr && !remoteStream.getTracks().some((existing) => existing.id === tr.id)) {
+      remoteStream.addTrack(tr);
+    }
+  }
+  if (e.track?.kind === 'video') {
+    video.play?.().catch(() => {});
+  }
+}
+
+function setRemoteAudioUi(nextState, reason = '') {
+  remoteAudioState = nextState;
+  const btn = $('btn-audio-toggle');
+  const lbl = $('audio-btn-label');
+  const volRow = $('audio-volume-row');
+  const video = $('remote-video');
+  const live = nextState === 'live';
+  if (!live && nextState === 'unavailable') remoteAudioWanted = false;
+  if (video) video.muted = !(remoteAudioWanted && live);
+  if (btn) {
+    const active = remoteAudioWanted && live;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  const key = nextState === 'live'
+    ? 'web.audio.on'
+    : nextState === 'muted-by-host'
+      ? 'web.audio.mutedByHost'
+      : nextState === 'unavailable'
+        ? 'web.audio.unavailable'
+        : 'web.audio.off';
+  text(lbl, t(key));
+  (live ? show : hide)(volRow);
+  if (nextState === 'unavailable' && reason) {
+    showActionToast(t('web.audio.unavailable'));
+  } else if (nextState === 'muted-by-host' && remoteAudioWanted) {
+    showActionToast(t('web.audio.mutedByHost'));
+  }
 }
 
 // ---- инструменты окна управления ПК (RuDesktop-паритет в Neon Emerald) ----
@@ -2982,15 +3057,34 @@ function wire() {
     text($('btn-privacy'), t(privacyDimmed ? 'web.privacy.on' : 'web.privacy.off'));
   });
 
-  // W2: пресет качества — {quality:'high|medium|low'} по input-каналу, хост
-  // маппит в параметры хелпера ({cmd:'quality',jpegQ,maxFps}). Пустое «Качество»
-  // — сброс вида, команду не шлём (параметры остаются до конца сеанса).
+  // W2 + Волна 2: видеопрофили — {type:'video-profile', profile, quality} по input-каналу.
   $('quality-preset')?.addEventListener('change', () => {
     const inputCh = state.dcs?.input;
     if (!inputCh || inputCh.readyState !== 'open') return;
     const value = $('quality-preset').value;
     if (!value) return;
-    try { inputCh.send(JSON.stringify({ quality: value })); } catch { /* канал закрывается */ }
+    try { inputCh.send(JSON.stringify({ type: 'video-profile', profile: value, quality: value })); } catch { /* канал закрывается */ }
+  });
+
+  // Волна 2: системный звук удалённого ПК (opt-in по клику оператора, без автоплея)
+  $('btn-audio-toggle')?.addEventListener('click', () => {
+    const inputCh = state.dcs?.input;
+    if (!inputCh || inputCh.readyState !== 'open') return;
+    remoteAudioWanted = !remoteAudioWanted;
+    const video = $('remote-video');
+    if (video) {
+      video.muted = !remoteAudioWanted;
+      if (remoteAudioWanted) video.play?.().catch(() => {});
+    }
+    try { inputCh.send(JSON.stringify({ type: 'audio-toggle', enabled: remoteAudioWanted })); } catch { /* канал закрывается */ }
+    if (!remoteAudioWanted) setRemoteAudioUi('off');
+  });
+
+  $('audio-volume')?.addEventListener('input', (e) => {
+    const video = $('remote-video');
+    if (!video) return;
+    const vol = Number(e.target.value);
+    if (Number.isFinite(vol)) video.volume = Math.max(0, Math.min(1, vol));
   });
 
   $('btn-reconnect')?.addEventListener('click', () => {

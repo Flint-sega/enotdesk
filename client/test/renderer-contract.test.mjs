@@ -21,9 +21,9 @@ function listJs(dirPath) {
 }
 
 const html = readFileSync(path.join(dir, 'index.html'), 'utf8');
-// chat-widget.html и annotate-overlay.html — отдельные документы со своими id
+// chat-widget.html, annotate-overlay.html и session-hud.html — отдельные документы со своими id
 // (отдельные BrowserWindow в main): проверяются собственными контрактами ниже.
-const STANDALONE_JS = new Set(['chat-widget.js', 'annotate-overlay.js']);
+const STANDALONE_JS = new Set(['chat-widget.js', 'annotate-overlay.js', 'session-hud.js']);
 const jsFiles = listJs(dir);
 const allJs = jsFiles
   .filter((f) => !STANDALONE_JS.has(path.basename(f)))
@@ -67,6 +67,19 @@ test('оверлей указки: все id из annotate-overlay.js есть �
   for (const id of new Set(referenced)) {
     assert.ok(ids.has(id), `id «${id}» отсутствует в annotate-overlay.html`);
   }
+});
+
+test('Host Mini-HUD: все id из session-hud.js есть в session-hud.html, CSP без unsafe-inline', () => {
+  const hudHtml = readFileSync(path.join(dir, 'session-hud.html'), 'utf8');
+  const hudJs = readFileSync(path.join(dir, 'session-hud.js'), 'utf8');
+  const ids = new Set([...hudHtml.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
+  const referenced = [...hudJs.matchAll(/\$\('([^']+)'\)|getElementById\('([^']+)'\)/g)].map((m) => m[1] ?? m[2]);
+  assert.ok(referenced.length >= 6);
+  for (const id of new Set(referenced)) {
+    assert.ok(ids.has(id), `id «${id}» отсутствует в session-hud.html`);
+  }
+  assert.ok(!/unsafe-inline/.test(hudHtml), 'CSP HUD не должен разрешать unsafe-inline');
+  assert.ok(!/\sstyle="/.test(hudHtml), 'в session-hud.html нет inline style');
 });
 
 test('анти-мёртвые-кнопки: каждая кнопка из HTML подключена в JS через $(id)', () => {

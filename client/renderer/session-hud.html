@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EnotDesk HUD</title>
+  <link rel="stylesheet" href="session-hud.css">
+</head>
+<body>
+  <div id="hud-pill" class="hud-pill" role="region" aria-label="EnotDesk">
+    <button id="hud-collapse" class="hud-dot-btn" type="button" aria-label="Свернуть панель" title="Свернуть панель">
+      <span id="hud-dot" class="hud-dot" aria-hidden="true"></span>
+    </button>
+    <div id="hud-body" class="hud-body">
+      <div class="hud-meta">
+        <span id="hud-operator" class="hud-op">—</span>
+        <span id="hud-timer" class="hud-timer">00:00</span>
+      </div>
+      <div class="hud-actions">
+        <button id="hud-pause" class="hud-btn" type="button" aria-label="Скрыть экран" title="Скрыть экран">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M1 1l22 22"/></svg>
+        </button>
+        <button id="hud-audio" class="hud-btn" type="button" aria-label="Звук" title="Звук">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        </button>
+        <button id="hud-chat" class="hud-btn" type="button" aria-label="Чат" title="Чат">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </button>
+        <button id="hud-end" class="hud-btn hud-btn--danger" type="button" aria-label="Завершить сеанс" title="Завершить сеанс">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+  <script src="session-hud.js" type="module"></script>
+</body>
+</html>

@@ -12,6 +12,8 @@ import { participantsMessage, parseControlMessage } from '../lib/input-arbiter.m
 import { rejectTermChannel } from '../lib/term-protocol.mjs';
 import { parseClipMessage, clipMessage } from '../lib/clipboard-sync.mjs';
 import { parseAnnotateMessage, createAnnotateRateLimiter } from '../lib/annotate.mjs';
+import { parseAudioCommand } from '../lib/audio-policy.mjs';
+import { parseVideoProfileCommand } from '../lib/video-profile.mjs';
 import {
   parseFileControl, createFileReceiver, createFileSender,
   fileMeta, fileAccept, fileReject, makeFileId,
@@ -23,6 +25,8 @@ let mediaControls = {
   broadcastDisplaysList: () => Promise.resolve(),
   switchToDisplayId: () => Promise.resolve({ ok: false, reason: 'switch-unavailable' }),
   setOperatorQuality: () => false,
+  toggleSystemAudio: () => Promise.resolve({ ok: false, state: 'unavailable', reason: 'audio-unavailable' }),
+  sendAudioState: () => {},
 };
 export function registerMediaControls(hooks) {
   mediaControls = { ...mediaControls, ...hooks };
@@ -61,9 +65,17 @@ function handleHostInputAction(ch, raw, opKey) {
       .catch(() => reply({ type: 'action-result', action: 'select-display', ok: false, reason: 'switch-failed' }));
     return true;
   }
-  if (typeof ev.quality === 'string' && ['auto', 'high', 'medium', 'low'].includes(ev.quality)) {
-    const ok = mediaControls.setOperatorQuality(opKey, ev.quality);
-    reply({ type: 'action-result', action: 'quality', ok, quality: ev.quality });
+  const audioCmd = parseAudioCommand(ev);
+  if (audioCmd) {
+    mediaControls.toggleSystemAudio(audioCmd.enabled)
+      .then((r) => reply({ type: 'action-result', action: 'audio-toggle', ok: !!r?.ok, state: r?.state ?? 'unavailable', ...(r?.reason ? { reason: r.reason } : {}) }))
+      .catch(() => reply({ type: 'action-result', action: 'audio-toggle', ok: false, state: 'unavailable', reason: 'audio-unavailable' }));
+    return true;
+  }
+  const profileCmd = parseVideoProfileCommand(ev);
+  if (profileCmd) {
+    const ok = mediaControls.setOperatorQuality(opKey, ev);
+    reply({ type: 'action-result', action: 'quality', ok, quality: profileCmd.id });
     return true;
   }
   if (ev.cmd === 'sas' || ev.cmd === 'lock') {
@@ -162,8 +174,9 @@ export function wireHostChannel(ch, opKey = 'primary') {
       if (state.inputParticipants) {
         try { ch.send(JSON.stringify(participantsMessage(state.inputParticipants, opKey, operatorName))); } catch { /* канал закрывается */ }
       }
-      // Список мониторов хоста для переключателя в окне управления ПК
+      // Список мониторов хоста и текущий статус системного звука (Волна 2)
       mediaControls.broadcastDisplaysList(ch).catch(() => {});
+      mediaControls.sendAudioState(ch);
     };
     // W-C5: деградация без видео — честный статус по input-каналу оператора,
     // как только канал открыт (каналы открываются после answer)

@@ -178,6 +178,7 @@ const OPERATOR_ASSETS = {
       'csv.mjs': 'text/javascript', // экспорт CSV истории/журнала (web/records.js)
       'connect-input.mjs': 'text/javascript', 'operator-window.mjs': 'text/javascript',
       'invite-link.mjs': 'text/javascript', 'server-url.mjs': 'text/javascript',
+      'audio-policy.mjs': 'text/javascript', 'video-profile.mjs': 'text/javascript',
       'annotate.mjs': 'text/javascript',
     },
   },

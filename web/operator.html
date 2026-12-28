@@ -136,6 +136,9 @@ body.session-window #op-waiting,body.session-window #op-reconnect,body.session-w
 .tb-seg .tb-btn.active{color:var(--accent-ink);background:var(--btn-grad)}
 .tb-popover select{width:100%;min-height:36px;padding:6px 10px;font-size:13.5px}
 .tb-popover .check{padding:8px 10px;font-size:13px;margin:0}
+.tb-range-row{display:flex;align-items:center;gap:8px;padding:4px 2px;font-size:13px;color:var(--text-2)}
+.tb-range-row.hidden{display:none}
+.tb-range-row input[type="range"]{flex:1;min-width:0;accent-color:var(--accent)}
 .tb-menu-list{display:flex;flex-direction:column;gap:5px}
 .tb-menu-item{appearance:none;width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:34px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-inset);color:var(--text);font:500 13px/1.2 var(--font-body);text-align:left;cursor:pointer;transition:border-color var(--t-fast) var(--ease),background var(--t-fast) var(--ease)}
 .tb-menu-item:hover{border-color:var(--accent-line);background:var(--accent-dim)}
@@ -879,10 +882,14 @@ video.cursor-hidden{cursor:none}
             <label for="quality-preset" class="note" data-i18n="web.quality.label">Качество</label>
             <select id="quality-preset" class="hidden" data-i18n-aria-label="web.quality.label" aria-label="Качество">
               <option value="auto" data-i18n="web.quality.auto">Авто</option>
-              <option value="high" data-i18n="web.quality.high">Высокое</option>
-              <option value="medium" data-i18n="web.quality.medium">Среднее</option>
+              <option value="crisp" data-i18n="web.quality.crisp">Чёткий (текст)</option>
+              <option value="smooth" data-i18n="web.quality.smooth">Плавный (60 FPS)</option>
               <option value="low" data-i18n="web.quality.low">Низкое</option>
             </select>
+            <div id="audio-volume-row" class="tb-range-row hidden">
+              <label for="audio-volume" data-i18n="web.audio.volume">Громкость</label>
+              <input id="audio-volume" type="range" min="0" max="1" step="0.05" value="0.8">
+            </div>
             <label class="check" for="toggle-local-cursor"><input type="checkbox" id="toggle-local-cursor" checked> <span data-i18n="web.tools.localCursor">Показывать свой курсор</span></label>
             <button id="btn-privacy" class="tb-menu-item hidden" type="button" data-i18n="web.privacy.off">Погасить экран</button>
             <button id="btn-block-input" class="tb-menu-item hidden" type="button" data-i18n="web.tools.blockInput">Блокировать ввод пользователя</button>
@@ -959,6 +966,11 @@ video.cursor-hidden{cursor:none}
         <button id="btn-record" class="tb-btn" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>
           <span id="record-btn-label" data-i18n="web.tools.recordStart">Запись</span>
+        </button>
+
+        <button id="btn-audio-toggle" class="tb-btn hidden" type="button" aria-pressed="false" data-i18n-title="web.audio.toggle" title="Звук удалённого ПК">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          <span id="audio-btn-label" data-i18n="web.audio.off">Звук выкл</span>
         </button>
 
         <span class="tb-sep" aria-hidden="true"></span>

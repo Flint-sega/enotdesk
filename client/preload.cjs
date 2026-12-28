@@ -23,6 +23,15 @@ contextBridge.exposeInMainWorld('enot', {
   },
   selectSource: (id) => ipcRenderer.invoke('enot:selectSource', id),
   selectPrimaryScreen: (opts) => ipcRenderer.invoke('enot:selectPrimaryScreen', opts),
+  setAudioCapture: (enabled) => ipcRenderer.invoke('enot:setAudioCapture', Boolean(enabled)),
+  hudUpdate: (payload) => ipcRenderer.invoke('enot:hudUpdate', payload ?? {}),
+  hudClose: () => ipcRenderer.invoke('enot:hudClose'),
+  onHudAction: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, action) => callback(action);
+    ipcRenderer.on('enot:hud-action', listener);
+    return () => ipcRenderer.removeListener('enot:hud-action', listener);
+  },
   openSystemSettings: (kind) => ipcRenderer.invoke('enot:openSystemSettings', String(kind ?? '')),
   requestPermission: (kind) => ipcRenderer.invoke('enot:requestPermission', String(kind ?? '')),
   appVersion: () => ipcRenderer.invoke('enot:appVersion'),

@@ -1222,4 +1222,19 @@ export default {
   "tray.resumeAccept": "Resume incoming",
   "tray.restartSession": "Start again",
   "tray.quit": "Quit",
+
+  // Wave 2 (v1.2.0): system audio, video profiles & Host Mini-HUD
+  "hud.muteAudio": "Mute audio for operator",
+  "hud.unmuteAudio": "Share audio with operator",
+  "hud.chat": "Open chat",
+  "hud.collapse": "Collapse HUD",
+  "hud.expand": "Expand HUD",
+  "web.audio.toggle": "Remote PC audio",
+  "web.audio.on": "Audio on",
+  "web.audio.off": "Audio off",
+  "web.audio.mutedByHost": "Audio muted by host",
+  "web.audio.unavailable": "Audio unavailable",
+  "web.audio.volume": "Volume",
+  "web.quality.crisp": "Crisp (text)",
+  "web.quality.smooth": "Smooth (60 FPS)",
 };

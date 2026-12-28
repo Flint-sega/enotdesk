@@ -81,7 +81,7 @@ if (!api) {
   async function adaptTick() {
     const now = Date.now();
     for (const peer of peers.values()) {
-      if (!peer.videoAttached || typeof peer.pc.getStats !== 'function') continue;
+      if (!peer.videoAttached || peer.manualBitrate != null || typeof peer.pc.getStats !== 'function') continue;
       try {
         const summary = summarizeStats(await peer.pc.getStats());
         if (!summary) continue;
@@ -184,6 +184,9 @@ if (!api) {
   let gdmStopped = false;
   let gdmStream = null;
   let gdmTrack = null;
+  let agentDisplays = [];
+  let activeAgentDisplayId = null;
+  let activeVideoProfile = null;
   function ensureCanvas(w, h) {
     if (!videoCanvas) {
       videoCanvas = document.createElement('canvas');
@@ -237,7 +240,85 @@ if (!api) {
       api.gdmStatus?.('unavailable', String(e?.message ?? e).slice(0, 200));
     }
   }
-  api.onVideoMode?.((cfg) => { if (cfg?.gdm) void startGdm(); });
+  function broadcastAgentDisplays(targetCh = null) {
+    if (!agentDisplays.length) return;
+    const payload = JSON.stringify({
+      type: 'displays-list',
+      displays: agentDisplays.map((d) => ({ ...d, active: d.id === activeAgentDisplayId })),
+      activeId: activeAgentDisplayId,
+    });
+    if (targetCh) {
+      if (targetCh.readyState === 'open') { try { targetCh.send(payload); } catch { /* closing */ } }
+      return;
+    }
+    for (const peer of peers.values()) {
+      const ch = peer.dcs.get('input');
+      if (ch && ch.readyState === 'open') { try { ch.send(payload); } catch { /* closing */ } }
+    }
+  }
+
+  async function applyBridgeVideoProfile(profile) {
+    activeVideoProfile = profile;
+    if (videoTrack && profile?.contentHint) {
+      try { videoTrack.contentHint = profile.contentHint; } catch { /* ignore */ }
+    }
+    for (const peer of peers.values()) {
+      if (!peer.videoSender) continue;
+      if (profile?.adaptive) {
+        peer.manualBitrate = null;
+        await applyVideoCap(peer, peer.adaptive.target);
+      } else if (profile?.maxBitrate) {
+        peer.manualBitrate = profile.maxBitrate;
+        try {
+          const p = peer.videoSender.getParameters();
+          p.encodings = p.encodings?.length ? p.encodings : [{}];
+          p.encodings[0].maxBitrate = profile.maxBitrate;
+          if (profile.maxFramerate) p.encodings[0].maxFramerate = profile.maxFramerate;
+          if (profile.degradationPreference) p.degradationPreference = profile.degradationPreference;
+          await peer.videoSender.setParameters(p);
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  async function switchGdmDisplay() {
+    if (helperLive || !gdmStarted || gdmStopped) return;
+    try {
+      const nextStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const nextTrack = nextStream.getVideoTracks()[0] ?? null;
+      if (!nextTrack) { nextStream.getTracks().forEach((t) => t.stop()); return; }
+      nextTrack.contentHint = activeVideoProfile?.contentHint || 'detail';
+      const oldStream = gdmStream;
+      gdmStream = nextStream;
+      gdmTrack = nextTrack;
+      videoTrack = nextTrack;
+      nextTrack.addEventListener?.('ended', () => {
+        if (gdmTrack === nextTrack) stopGdm('capture-ended', 'unavailable');
+      });
+      for (const peer of peers.values()) {
+        if (peer.videoDenied) continue;
+        if (peer.videoSender) {
+          try { await peer.videoSender.replaceTrack(nextTrack); } catch { /* closing */ }
+        }
+      }
+      try { oldStream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+      broadcastAgentDisplays();
+    } catch { /* keep previous display on switch error */ }
+  }
+
+  api.onVideoMode?.((cfg) => {
+    if (Array.isArray(cfg?.displays)) agentDisplays = cfg.displays;
+    if (typeof cfg?.activeId === 'string') activeAgentDisplayId = cfg.activeId;
+    if (cfg?.videoProfile) void applyBridgeVideoProfile(cfg.videoProfile);
+    if (cfg?.switchDisplay) {
+      void switchGdmDisplay();
+      return;
+    }
+    if (cfg?.gdm) {
+      void startGdm();
+      broadcastAgentDisplays();
+    }
+  });
 
   function answerChain(op, offerSdp) {
     const peer = peers.get(op);
@@ -316,8 +397,11 @@ if (!api) {
       ch.onopen = () => {
         api.dcOpened(ch.label, op);
         // деградация без видео (W-C5): сказать честно, как только канал открыт
-        if (ch.label === 'input' && peer.videoDenied) {
-          try { ch.send(SESSION_INFO_VIDEO_FULL); } catch { /* канал закрывается */ }
+        if (ch.label === 'input') {
+          if (peer.videoDenied) {
+            try { ch.send(SESSION_INFO_VIDEO_FULL); } catch { /* канал закрывается */ }
+          }
+          broadcastAgentDisplays(ch);
         }
       };
       ch.onmessage = (m) => {

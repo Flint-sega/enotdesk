@@ -11,22 +11,158 @@ import { videoAllowed } from '../lib/multiop-limits.mjs';
 import { setVideoEnabled } from '../lib/media-toggle.mjs';
 import { summarizeStats } from '../lib/rtc-stats.mjs';
 import { nextTarget, TOP_BITRATE } from '../lib/adaptive-bitrate.mjs';
+import { supportsSystemAudio, audioStateMessage } from '../lib/audio-policy.mjs';
+import { parseVideoProfileCommand, sortCodecPreferences } from '../lib/video-profile.mjs';
 // Цикл client-view ↔ session-media безопасен: client-view берёт cleanupSession
 // только во время исполнения, здесь clientShow — тоже.
 import { clientShow } from './views/client-view.js';
 
-// Пауза трансляции: чёрные кадры оператору, явный статус у клиента.
+// Пауза трансляции: чёрные кадры оператору, явный статус у клиента + синхронное гашение аудио (0C-3).
 let streamPaused = false;
-$('btn-pause-stream').addEventListener('click', () => {
+let sessionStartedAt = 0;
+let hostAudioWanted = false;
+let hostAudioMuted = false;
+let audioTrack = null;
+let audioStatus = 'off';
+
+function syncHud() {
+  if (!state.session) return;
+  const opName = $('connected-operator')?.textContent?.trim() || state.pendingClaim?.callerDisplay || '—';
+  enot.hudUpdate?.({
+    operator: opName,
+    startedAt: sessionStartedAt || Date.now(),
+    paused: streamPaused,
+    audioLive: audioStatus === 'live' && !streamPaused && !hostAudioMuted,
+  }).catch(() => {});
+}
+
+function broadcastAudioState(nextState, reason = '', targetCh = null) {
+  audioStatus = nextState;
+  const payload = JSON.stringify(audioStateMessage(nextState, reason));
+  if (targetCh) {
+    if (targetCh.readyState === 'open') { try { targetCh.send(payload); } catch { /* closing */ } }
+    return;
+  }
+  for (const op of state.operators.values()) {
+    const ch = op.dcs?.input;
+    if (ch?.readyState === 'open') { try { ch.send(payload); } catch { /* closing */ } }
+  }
+  syncHud();
+}
+
+function syncAudioTrackEnabled() {
+  if (!audioTrack) return;
+  const live = !streamPaused && !hostAudioMuted && hostAudioWanted;
+  try { audioTrack.enabled = live; } catch { /* track stopped */ }
+  broadcastAudioState(live ? 'live' : (streamPaused || hostAudioMuted ? 'muted-by-host' : 'off'));
+}
+
+async function replaceAudioTrackOnAllPeers(nextTrack) {
+  for (const op of state.operators.values()) {
+    if (op.noVideo) continue;
+    try {
+      const tr = op.pc.getTransceivers().find((t) => t.sender?.track?.kind === 'audio' || t.receiver?.track?.kind === 'audio');
+      if (tr?.sender) await tr.sender.replaceTrack(nextTrack ?? null);
+    } catch { /* closing */ }
+  }
+}
+
+export async function toggleSystemAudio(enabled, { byHost = false } = {}) {
+  const want = Boolean(enabled);
+  if (byHost) {
+    hostAudioMuted = !want;
+    if (audioTrack) {
+      syncAudioTrackEnabled();
+      return { ok: true, state: audioStatus };
+    }
+    if (!want) {
+      broadcastAudioState('muted-by-host');
+      return { ok: true, state: 'muted-by-host' };
+    }
+  }
+  hostAudioWanted = want;
+  if (!want) {
+    try { audioTrack?.stop(); } catch { /* ignore */ }
+    audioTrack = null;
+    await enot.setAudioCapture?.(false).catch(() => {});
+    await replaceAudioTrackOnAllPeers(null);
+    broadcastAudioState('off');
+    return { ok: true, state: 'off' };
+  }
+  if (hostAudioMuted && !byHost) {
+    broadcastAudioState('muted-by-host');
+    return { ok: false, state: 'muted-by-host', reason: 'muted-by-host' };
+  }
+  const perms = await enot.permissions().catch(() => ({}));
+  if (!supportsSystemAudio(perms?.platform)) {
+    hostAudioWanted = false;
+    broadcastAudioState('unavailable', 'audio-unavailable');
+    return { ok: false, state: 'unavailable', reason: 'audio-unavailable' };
+  }
+  const cap = await enot.setAudioCapture?.(true).catch(() => ({ ok: false }));
+  if (!cap?.ok) {
+    hostAudioWanted = false;
+    broadcastAudioState('unavailable', 'audio-unavailable');
+    return { ok: false, state: 'unavailable', reason: 'audio-unavailable' };
+  }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    const nextAudio = stream.getAudioTracks()[0] ?? null;
+    // Оставляем только аудиотрек, видео-дубликат сразу останавливаем, чтобы не рвать основной видеопоток
+    stream.getVideoTracks().forEach((tr) => tr.stop());
+    if (!nextAudio) {
+      hostAudioWanted = false;
+      await enot.setAudioCapture?.(false).catch(() => {});
+      broadcastAudioState('unavailable', 'audio-unavailable');
+      return { ok: false, state: 'unavailable', reason: 'audio-unavailable' };
+    }
+    try { audioTrack?.stop(); } catch { /* ignore */ }
+    audioTrack = nextAudio;
+    nextAudio.addEventListener?.('ended', () => {
+      if (audioTrack === nextAudio) {
+        audioTrack = null;
+        hostAudioWanted = false;
+        void replaceAudioTrackOnAllPeers(null);
+        broadcastAudioState('off');
+      }
+    });
+    await replaceAudioTrackOnAllPeers(audioTrack);
+    syncAudioTrackEnabled();
+    return { ok: true, state: audioStatus };
+  } catch {
+    hostAudioWanted = false;
+    await enot.setAudioCapture?.(false).catch(() => {});
+    broadcastAudioState('unavailable', 'audio-unavailable');
+    return { ok: false, state: 'unavailable', reason: 'audio-unavailable' };
+  }
+}
+
+function toggleHostStreamPause() {
   if (!state.localStream) return;
   streamPaused = !streamPaused;
   setVideoEnabled(state.localStream, !streamPaused);
+  if (audioTrack) syncAudioTrackEnabled();
   text($('btn-pause-stream'), streamPaused ? t('client.showScreen') : t('client.hideScreen'));
   text($('client-live-note'), streamPaused ? t('client.pausedNote') : '');
   // Помощнику — пояснение вместо немого чёрного поля (приёмка 21.12): тем же
   // статусом, что сбой захвата; снова показывает — running.
   enot.captureStatus(streamPaused ? 'paused' : 'running', streamPaused ? 'host-hidden' : '').catch(() => {});
   if (streamPaused) enot.annotateClear?.().catch(() => {});
+  syncHud();
+}
+
+$('btn-pause-stream').addEventListener('click', toggleHostStreamPause);
+
+enot.onHudAction?.((action) => {
+  if (action === 'toggle-pause') toggleHostStreamPause();
+  else if (action === 'toggle-audio') {
+    const currentlyLive = audioStatus === 'live' && !hostAudioMuted;
+    void toggleSystemAudio(!currentlyLive, { byHost: true });
+  } else if (action === 'open-chat') {
+    $('client-chat-input')?.focus();
+  } else if (action === 'end-session') {
+    $('btn-stop')?.click();
+  }
 });
 
 // Адаптивный битрейт (A3): решение по тем же rtc-stats принимает чистая
@@ -74,12 +210,18 @@ function stopAdaptive() {
 export function cleanupSession() {
   stopMedia();
   enot.chatWidgetEnd?.(); // чат-виджет сессионный — закрываем вместе с сеансом
+  enot.hudClose?.().catch(() => {});
+  enot.setAudioCapture?.(false).catch(() => {});
   enot.clipWatch?.(false).catch(() => {});
   enot.annotateClear?.().catch(() => {});
   removeCaptureCard(); // карточка ретрая не переживает сеанс (ревью GLM-5.3 v0.3.0)
   removeSourcePicker();
   enot.closeSignal().catch(() => {});
   streamPaused = false;
+  sessionStartedAt = 0;
+  hostAudioWanted = false;
+  hostAudioMuted = false;
+  audioStatus = 'off';
   text($('btn-pause-stream'), t('client.hideScreen'));
   text($('client-live-note'), '');
   state.session = null;
@@ -91,6 +233,8 @@ export function cleanupSession() {
 export function stopMedia() {
   stopAllOperators(); // персональные pc всех операторов закрываются вместе с сеансом
   try { state.localStream?.getTracks().forEach((track) => track.stop()); } catch { /* треки уже остановлены */ }
+  try { audioTrack?.stop(); } catch { /* уже остановлен */ }
+  audioTrack = null;
   for (const ch of Object.values(state.dcs ?? {})) { try { ch.close(); } catch { /* уже закрыт */ } }
   state.localStream = null;
   state.dcs = null;
@@ -287,7 +431,9 @@ export async function startHostRtc(opts = {}) {
     const stream = got.stream;
     if (epoch !== hostRtcEpoch) { stream.getTracks().forEach((track) => track.stop()); return; }
     state.localStream = stream;
+    if (!sessionStartedAt) sessionStartedAt = Date.now();
     captureStartedStatus();
+    syncHud();
     // Пауза трансляции переживает грейс-переподключение: новый стрим обязан
     // наследовать «Скрыть экран», иначе после reconnect'а оператор снова видит
     // экран при UI «на паузе» (ревью v0.4.3, приватность).
@@ -424,6 +570,14 @@ async function attachOperatorNow(claimId, name) {
   const grantVideo = videoAllowed(videoOperatorCount());
   if (grantVideo) {
     for (const track of state.localStream.getTracks()) pc.addTrack(track, state.localStream);
+    // Волна 2: резервируем sendonly аудио-трансивер, чтобы включать/выключать системный
+    // звук через replaceTrack без разрыва P2P и без ренегоциации.
+    if (typeof pc.addTransceiver === 'function') {
+      try {
+        const at = pc.addTransceiver('audio', { direction: 'sendonly' });
+        if (audioTrack && at?.sender) await at.sender.replaceTrack(audioTrack);
+      } catch { /* фейковый pc без addTransceiver */ }
+    }
     applyVideoCap(pc);
   }
   const op = { pc, iceQueue: [], dcs: {}, name, noVideo: !grantVideo, manualBitrate: null, adaptive: { target: adaptive.target, lastChangeAt: Date.now() } };
@@ -609,16 +763,30 @@ async function acquireStream(id, pickEl) {
   }
 }
 
-// Потолок качества исходящего видео: по умолчанию — текущая ступень
-// адаптивного битрейта (в начале сеанса это верхняя, 2.5 Мбит/с), дальше
-// startAdaptive ведёт её сам по качеству сети.
-function applyVideoCap(pc, maxBitrate = adaptive.target) {
+// Потолок качества и видеопрофиль исходящего видео (Волна 2: auto/crisp/smooth/low).
+function applyVideoCap(pc, maxBitrate = adaptive.target, profile = null) {
   try {
+    if (profile?.contentHint && state.localStream) {
+      for (const vt of state.localStream.getVideoTracks()) {
+        try { vt.contentHint = profile.contentHint; } catch { /* ignore */ }
+      }
+    }
+    if (profile?.preferredCodecs?.length && typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
+      const caps = RTCRtpSender.getCapabilities('video');
+      const sorted = sortCodecPreferences(caps?.codecs ?? [], profile.preferredCodecs);
+      const vTrans = pc.getTransceivers?.().find((tr) => tr.sender?.track?.kind === 'video');
+      if (sorted.length && typeof vTrans?.setCodecPreferences === 'function') {
+        try { vTrans.setCodecPreferences(sorted); } catch { /* ignore */ }
+      }
+    }
     for (const sender of pc.getSenders()) {
       if (sender.track?.kind !== 'video') continue;
       const p = sender.getParameters();
       p.encodings = p.encodings?.length ? p.encodings : [{}];
       p.encodings[0].maxBitrate = maxBitrate;
+      if (profile?.maxFramerate) p.encodings[0].maxFramerate = profile.maxFramerate;
+      else delete p.encodings[0].maxFramerate;
+      if (profile?.degradationPreference) p.degradationPreference = profile.degradationPreference;
       sender.setParameters(p).catch(() => { /* не применилось — не критично */ });
     }
   } catch { /* не критично */ }
@@ -747,23 +915,35 @@ export async function switchToDisplayId(id, requesterOpKey) {
   }
 }
 
-// Ручной пресет качества видео для конкретного оператора (attended).
-export function setOperatorQuality(claimId, preset) {
+// Ручной видеопрофиль / пресет качества для конкретного оператора (Волна 2).
+export function setOperatorQuality(claimId, cmdOrPreset) {
   const op = state.operators.get(claimId);
   if (!op || op.noVideo) return false;
-  if (preset === 'auto') {
+  const spec = typeof cmdOrPreset === 'string'
+    ? parseVideoProfileCommand({ quality: cmdOrPreset })
+    : parseVideoProfileCommand(cmdOrPreset);
+  if (!spec) return false;
+  if (spec.adaptive) {
     op.manualBitrate = null;
-    applyVideoCap(op.pc, op.adaptive.target);
+    op.videoProfile = spec;
+    applyVideoCap(op.pc, op.adaptive.target, spec);
     return true;
   }
-  const cap = MANUAL_QUALITY_BITRATES[preset];
+  const cap = spec.maxBitrate ?? MANUAL_QUALITY_BITRATES[spec.id];
   if (!cap) return false;
   op.manualBitrate = cap;
-  applyVideoCap(op.pc, cap);
+  op.videoProfile = spec;
+  applyVideoCap(op.pc, cap, spec);
   return true;
 }
 
-registerMediaControls({ broadcastDisplaysList, switchToDisplayId, setOperatorQuality });
+registerMediaControls({
+  broadcastDisplaysList,
+  switchToDisplayId,
+  setOperatorQuality,
+  toggleSystemAudio: (enabled) => toggleSystemAudio(enabled, { byHost: false }),
+  sendAudioState: (ch) => broadcastAudioState(audioStatus, audioStatus === 'unavailable' ? 'audio-unavailable' : '', ch),
+});
 
 // Смена источника трансляции на ходу (без ренегоциации).
 $('btn-switch-source').addEventListener('click', () => {

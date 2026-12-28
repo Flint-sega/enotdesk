@@ -19,7 +19,9 @@ import { createInputPipeline } from './lib/input-pipeline.mjs';
 import { createInputArbiter } from './lib/input-arbiter.mjs';
 import { INPUT_KEYS, GUEST_INVITE_RE, GUEST_GRANT_TOKEN_RE } from './lib/protocol.mjs';
 import { normalizeHostId, formatHostId, sanitizeCallerName } from './lib/connect-input.mjs';
-import { macSettingsUrl, resolvePrimaryScreen, resolveDisplayMediaRequest } from './lib/capture-policy.mjs';
+import { macSettingsUrl, resolvePrimaryScreen, resolveDisplayMediaRequest, displayBounds } from './lib/capture-policy.mjs';
+import { supportsSystemAudio } from './lib/audio-policy.mjs';
+import { parseVideoProfileCommand } from './lib/video-profile.mjs';
 import { sanitizeFileName } from './lib/file-transfer.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
 import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
@@ -962,8 +964,10 @@ function finishSignal() {
   const wasHost = signalRole === 'host' || gate.isOpen();
   stopClipWatcher();
   destroyAnnotateOverlay();
+  destroySessionHud();
   annotateLimiter.reset();
   hostStreamPaused = false;
+  captureWithAudio = false;
   keepAwake.release();
   stopSignal();
   // 0C-2: ротируем одноразовый helpPassword после завершения host-сеанса
@@ -1179,11 +1183,15 @@ const coordScale = (display) => (process.platform === 'darwin' ? 1 : display.sca
 // - всегда переиспользуем уже выбранный DesktopCapturerSource (без двойного getSources);
 // - все ветки защищены от reject — callback вызывается гарантированно;
 // - резервный macOS system picker включается только по явному запросу пользователя.
+let captureWithAudio = false;
+
 function configureDisplayMediaHandler(useSystemPicker = false) {
   const picker = Boolean(useSystemPicker && process.platform === 'darwin');
   session.defaultSession.setDisplayMediaRequestHandler((_opts, callback) => {
     resolveDisplayMediaRequest({
       selectedSource,
+      withAudio: captureWithAudio,
+      platform: process.platform,
       getSources: () => desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } }),
     }).then((res) => {
       if (!res.video) selectedSource = null;
@@ -1370,6 +1378,92 @@ function destroyChatWidget() {
   chatWidgetLoaded = false;
   chatWidgetQueue.length = 0;
   chatWidgetState = { visible: false, collapsed: false, unread: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// Host Mini-HUD (Волна 2): компактная плавающая пилюля 360×48 (сворачивается
+// в 48×48) в верхней части экрана во время активного сеанса. Строгий харденинг:
+// sandbox: true, contextIsolation: true, nodeIntegration: false, CSP без inline,
+// will-navigate & setWindowOpenHandler deny, автоуборка в finishSignal/quit.
+// ---------------------------------------------------------------------------
+let sessionHudWin = null;
+let sessionHudLoaded = false;
+let sessionHudLastState = null;
+
+function positionSessionHud(w, width = 360) {
+  try {
+    const wa = screen.getPrimaryDisplay().workArea;
+    const x = Math.round(wa.x + (wa.width - width) / 2);
+    const y = Math.round(wa.y + 12);
+    w.setBounds({ x, y, width, height: 48 });
+  } catch { /* дефолтная позиция */ }
+}
+
+function createSessionHud() {
+  if (SMOKE || AGENT) return null;
+  if (sessionHudWin && !sessionHudWin.isDestroyed()) return sessionHudWin;
+  sessionHudWin = new BrowserWindow({
+    width: 360, height: 48,
+    show: false, frame: false, resizable: false, movable: true,
+    alwaysOnTop: true, skipTaskbar: true, focusable: true,
+    title: 'EnotDesk HUD',
+    webPreferences: {
+      preload: path.join(import.meta.dirname, 'renderer', 'session-hud-preload.cjs'),
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      backgroundThrottling: false, spellcheck: false,
+    },
+  });
+  positionSessionHud(sessionHudWin, 360);
+  sessionHudWin.webContents.on('will-navigate', (ev) => ev.preventDefault());
+  sessionHudWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  sessionHudWin.webContents.on('render-process-gone', (_ev, details) => {
+    bootLog.write('session-hud', `render-process-gone ${JSON.stringify(details)}`);
+    destroySessionHud();
+  });
+  sessionHudWin.on('closed', () => { sessionHudWin = null; sessionHudLoaded = false; });
+  sessionHudWin.webContents.once('did-finish-load', () => {
+    sessionHudLoaded = true;
+    if (sessionHudLastState && sessionHudWin && !sessionHudWin.isDestroyed()) {
+      sessionHudWin.webContents.send('enot:hud-state', sessionHudLastState);
+      sessionHudWin.showInactive();
+    }
+  });
+  sessionHudWin.loadFile(path.join(import.meta.dirname, 'renderer', 'session-hud.html')).catch(() => destroySessionHud());
+  return sessionHudWin;
+}
+
+function updateSessionHud(payload = {}) {
+  if (SMOKE || AGENT || !gate.isOpen() || signalRole !== 'host') return;
+  const st = {
+    theme: effectiveTheme(),
+    operator: typeof payload.operator === 'string' ? payload.operator.slice(0, 80) : '—',
+    startedAt: Number.isFinite(payload.startedAt) ? payload.startedAt : Date.now(),
+    paused: payload.paused === true,
+    audioLive: payload.audioLive === true,
+    labels: {
+      pause: t(payload.paused ? 'client.showScreen' : 'client.hideScreen'),
+      audio: t(payload.audioLive ? 'hud.muteAudio' : 'hud.unmuteAudio'),
+      chat: t('hud.chat'),
+      end: t('client.endSession'),
+      collapse: t('hud.collapse'),
+      expand: t('hud.expand'),
+    },
+  };
+  sessionHudLastState = st;
+  const w = createSessionHud();
+  if (w && sessionHudLoaded && !w.isDestroyed()) {
+    w.webContents.send('enot:hud-state', st);
+    if (!w.isVisible()) w.showInactive();
+  }
+}
+
+function destroySessionHud() {
+  if (sessionHudWin && !sessionHudWin.isDestroyed()) {
+    try { sessionHudWin.destroy(); } catch { /* уже закрыто */ }
+  }
+  sessionHudWin = null;
+  sessionHudLoaded = false;
+  sessionHudLastState = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2306,6 +2400,48 @@ function registerIpc() {
   ipcMain.on('enot:chat-widget-end', (e) => {
     if (!fromOurRenderer(e)) return; // сеанс завершён — виджет больше не нужен
     destroyChatWidget();
+  });
+
+  ipcMain.handle('enot:setAudioCapture', (e, enabled) => {
+    guard(e);
+    const want = Boolean(enabled);
+    if (want && !supportsSystemAudio(process.platform)) {
+      captureWithAudio = false;
+      return { ok: false, reason: 'audio-unavailable', supported: false };
+    }
+    captureWithAudio = want;
+    configureDisplayMediaHandler(Boolean(selectedSource?.useSystemPicker));
+    return { ok: true, enabled: captureWithAudio, supported: supportsSystemAudio(process.platform) };
+  });
+  ipcMain.handle('enot:hudUpdate', (e, payload = {}) => {
+    guard(e);
+    updateSessionHud(payload);
+    return { ok: true };
+  });
+  ipcMain.handle('enot:hudClose', (e) => {
+    guard(e);
+    destroySessionHud();
+    return { ok: true };
+  });
+  const HUD_ACTIONS = new Set(['toggle-pause', 'toggle-audio', 'open-chat', 'end-session']);
+  ipcMain.on('enot:hud-action', (e, action) => {
+    if (!sessionHudWin || sessionHudWin.isDestroyed() || e.sender !== sessionHudWin.webContents) return;
+    if (typeof action !== 'string' || !HUD_ACTIONS.has(action)) return;
+    if (action === 'open-chat' && win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    sendToRenderer('enot:hud-action', action);
+  });
+  ipcMain.on('enot:hud-collapse', (e, collapsed) => {
+    if (!sessionHudWin || sessionHudWin.isDestroyed() || e.sender !== sessionHudWin.webContents) return;
+    try {
+      const b = sessionHudWin.getBounds();
+      const nextW = collapsed ? 48 : 360;
+      const nextX = Math.round(b.x + (b.width - nextW) / 2);
+      sessionHudWin.setBounds({ x: nextX, y: b.y, width: nextW, height: 48 });
+    } catch { /* ignore */ }
   });
 
   ipcMain.handle('enot:getSettings', (e) => {
@@ -3413,30 +3549,60 @@ function createWindow() {
 // фиксированным IPC-каналам (BRIDGE_IPC) через createBridgeRelay. Мост живёт
 // только внутри сеанса: pcLike.close() на ended/stop; краш страницы не роняет
 // агента — терминал честно закрывается (relay.destroy → onclose канала).
-function createAgentRtc({ fetchIceServers, videoForward = null } = {}) {
+function createAgentRtc({ fetchIceServers, videoForward = null, agentDisplayState = null } = {}) {
   return () => {
     let win = null;
     let relay = null;
     const ipcHandlers = [];
-    // ADR 0031: Linux unattended-видео — getDisplayMedia в мосту требует
-    // хендлер источника. Интерактивного пикера нет (и не должно быть: согласие
-    // даёт операторский claim зачисленной машины) — авто-выбор первичного
-    // экрана. Ставится только в агент-режиме на linux и macOS (ADR 0038: на
-    // Mac агент живёт LaunchAgent'ом в сеансе пользователя); attended-окно
-    // ставит свой хендлер в createWindow() (там пикер по selectedSource).
+    const listAgentDisplays = async () => {
+      try {
+        const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+        const allDisplays = screen.getAllDisplays();
+        const primary = allDisplays.length ? screen.getPrimaryDisplay() : null;
+        return sources.map((src, idx) => {
+          const disp = allDisplays.find((d) => String(d.id) === String(src.display_id)) ?? primary ?? allDisplays[0];
+          const b = disp ? displayBounds(disp, process.platform) : null;
+          return {
+            id: src.id,
+            displayId: String(src.display_id ?? ''),
+            name: src.name || String(idx + 1),
+            width: b?.width ?? 0,
+            height: b?.height ?? 0,
+            originX: b?.originX ?? 0,
+            originY: b?.originY ?? 0,
+            primary: Boolean(primary && disp && disp.id === primary.id),
+            source: src,
+          };
+        });
+      } catch {
+        return [];
+      }
+    };
     if (BRIDGE_CAPTURE) {
       session.defaultSession.setDisplayMediaRequestHandler((_opts, callback) => {
-        desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
-          .then((sources) => {
-            const primary = screen.getPrimaryDisplay();
-            const src = sources.find((s) => String(s.display_id ?? '') === String(primary.id)) ?? sources[0];
-            if (src) callback({ video: src });
-            else callback({});
+        listAgentDisplays()
+          .then((items) => {
+            if (!items.length) { callback({}); return; }
+            const wantedId = agentDisplayState?.activeId;
+            const chosen = (wantedId ? items.find((d) => d.id === wantedId) : null)
+              ?? items.find((d) => d.primary)
+              ?? items[0];
+            if (agentDisplayState && chosen) {
+              agentDisplayState.activeId = chosen.id;
+              agentDisplayState.bounds = {
+                width: chosen.width,
+                height: chosen.height,
+                originX: chosen.originX,
+                originY: chosen.originY,
+              };
+            }
+            callback({ video: chosen.source });
           })
           .catch(() => callback({}));
       }, { useSystemPicker: false });
     }
     const cleanup = () => {
+      if (agentDisplayState) agentDisplayState.sendVideoMode = null;
       for (const [channel, handler] of ipcHandlers.splice(0)) ipcMain.removeListener(channel, handler);
       if (win) {
         const w = win;
@@ -3499,10 +3665,32 @@ function createAgentRtc({ fetchIceServers, videoForward = null } = {}) {
     }
     win.webContents.on('did-finish-load', () => {
       relay.markReady(); // мост готов получать offer
-      // ADR 0031/0038: включаем захват в мосту (gdm) — linux и macOS, env
-      // EDESK_AGENT_VIDEO=off отключает; кадры Windows-хелпера приоритетнее.
+      // ADR 0031/0038 + Волна 2: включаем захват в мосту (gdm) и отдаём список дисплеев
       if (BRIDGE_CAPTURE) {
-        win.webContents.send('enot:video-mode', { gdm: true });
+        const sendMode = (payload) => {
+          if (win && !win.isDestroyed()) win.webContents.send('enot:video-mode', payload);
+        };
+        if (agentDisplayState) {
+          agentDisplayState.sendVideoMode = sendMode;
+          agentDisplayState.listDisplays = listAgentDisplays;
+        }
+        listAgentDisplays().then((items) => {
+          const primary = items.find((d) => d.primary) ?? items[0];
+          if (agentDisplayState && primary && !agentDisplayState.activeId) {
+            agentDisplayState.activeId = primary.id;
+            agentDisplayState.bounds = {
+              width: primary.width, height: primary.height,
+              originX: primary.originX, originY: primary.originY,
+            };
+          }
+          sendMode({
+            gdm: true,
+            activeId: agentDisplayState?.activeId ?? primary?.id ?? null,
+            displays: items.map(({ id, name, width, height, primary: isP }) => ({
+              id, name, width, height, ...(isP ? { primary: true } : {}),
+            })),
+          });
+        }).catch(() => sendMode({ gdm: true }));
       }
     });
     win.webContents.on('render-process-gone', () => {
@@ -3672,15 +3860,8 @@ function startAgentMode() {
     });
   }
   // Контракт для agent.mjs (deps.video): жизненный цикл, ввод, статусы.
-  // W2 (0.6.8): пресеты качества — оператор шлёт {quality:'high|medium|low'}
-  // по input-каналу, хост маппит в параметры хелпера (хелпер сам клампит
-  // jpegQ 40..90, maxFps 1..60; параметры живут до конца сеанса хелпера).
-  const QUALITY_PRESETS = {
-    auto: { jpegQ: 70, maxFps: 24 },
-    high: { jpegQ: 90, maxFps: 24 },
-    medium: { jpegQ: 70, maxFps: 15 },
-    low: { jpegQ: 45, maxFps: 8 },
-  };
+  // W2 + Волна 2: видеопрофили — оператор шлёт {type:'video-profile',profile,fps?}
+  // или {quality:'high|medium|low'}, хост маппит через parseVideoProfileCommand.
   const video = {
     bind: () => {}, // relay привязывается в createAgentRtc (videoForward.setRelay)
     start: () => {
@@ -3746,10 +3927,19 @@ function startAgentMode() {
           });
           return;
         }
-        // W2: пресет качества — тем же каналом, тем же доверием
-        if (typeof ev?.quality === 'string' && QUALITY_PRESETS[ev.quality]) {
-          const ok = videoHost.sendCommand({ cmd: 'quality', ...QUALITY_PRESETS[ev.quality] });
-          reply({ type: 'action-result', action: 'quality', ok, quality: ev.quality, ...(ok ? {} : { reason: 'helper-not-ready' }) });
+        // W2 + Волна 2: видеопрофили (auto/crisp/smooth/low + legacy high/medium + fps)
+        const vp = parseVideoProfileCommand(ev);
+        if (vp) {
+          const ok = videoHost.sendCommand({ cmd: 'quality', jpegQ: vp.helperJpegQ, fps: vp.helperFps, maxFps: vp.helperFps });
+          reply({
+            type: 'action-result', action: 'video-profile', ok, profile: vp.id, quality: vp.id,
+            ...(ok ? {} : { reason: 'helper-not-ready' }),
+          });
+          return;
+        }
+        // Захват системного звука недоступен для headless Windows-хелпера в Session 0/консоли (честный отказ)
+        if (ev?.type === 'audio-toggle') {
+          reply({ type: 'audio-state', state: 'unavailable', reason: 'audio-unavailable' });
           return;
         }
         // Интерактивный оверлей указки работает только в attended-клиенте (ADR 0044)
@@ -3774,10 +3964,38 @@ function startAgentMode() {
   // поэтому у него есть Electron screen — границы первичного экрана в точках,
   // в тех же координатах, что CGEvent. Без GUI-сеанса (старый LaunchDaemon)
   // screen бросает — sink честно молчит (no-bounds), видео тоже не стартует.
+  const agentDisplayState = { activeId: null, bounds: null, sendVideoMode: null, listDisplays: null };
   const macBounds = () => { try { return screen.getPrimaryDisplay().bounds; } catch { return null; } };
   const inputSink = (process.platform === 'linux' || process.platform === 'darwin') ? createAgentInputSink({
     nativeInput,
-    getBounds: () => (process.platform === 'darwin' ? macBounds() : nativeInput.bounds()),
+    getBounds: () => agentDisplayState.bounds ?? (process.platform === 'darwin' ? macBounds() : nativeInput.bounds()),
+    onSelectDisplay: BRIDGE_CAPTURE ? async (id) => {
+      if (typeof id !== 'string' || !id.startsWith('screen:') || typeof agentDisplayState.listDisplays !== 'function') {
+        return { ok: false, reason: 'switch-unavailable' };
+      }
+      const items = await agentDisplayState.listDisplays();
+      const target = items.find((d) => d.id === id);
+      if (!target) return { ok: false, reason: 'source-unavailable' };
+      agentDisplayState.activeId = target.id;
+      agentDisplayState.bounds = {
+        width: target.width, height: target.height,
+        originX: target.originX, originY: target.originY,
+      };
+      agentDisplayState.sendVideoMode?.({
+        switchDisplay: true,
+        activeId: target.id,
+        displays: items.map(({ id: did, name, width, height, primary }) => ({
+          id: did, name, width, height, ...(primary ? { primary: true } : {}),
+        })),
+      });
+      return { ok: true, id: target.id };
+    } : null,
+    onVideoProfile: BRIDGE_CAPTURE ? (ev) => {
+      const prof = parseVideoProfileCommand(ev);
+      if (!prof) return false;
+      agentDisplayState.sendVideoMode?.({ videoProfile: prof });
+      return true;
+    } : null,
     log: { warn: (...a) => { console.warn(...a); svcDiag.write('input', a.map(String).join(' ')); } },
   }) : null;
 
@@ -3846,6 +4064,7 @@ function startAgentMode() {
       // зарегистрирована; отзыв/не-200/зависание хук честно отчитает.
       fetchIceServers: createIceServersFetcher({ api: agentApi, tokenLoad: () => tokenStore.load() }),
       videoForward,
+      agentDisplayState,
     }),
     // Сообщение на экран машины (R08): платформа известна здесь, текст приходит
     // из heartbeat-ответа сервера. Показ не блокирует цикл (см. deliverToast).
@@ -3965,6 +4184,7 @@ app.on('window-all-closed', () => {
   // выходу процесса, и сеанс умирал host-lost после ВСЕГО грейса вместо честного
   // 'ended' — оператор 30 с смотрел «переподключается» на намеренное закрытие.
   // Ждём revoke до 1.2 с, только потом quit (+5с страховка от зависшего выхода).
+  destroySessionHud();
   const revokeDone = (api.hostSessionId && api.hostToken)
     ? Promise.race([startHostRevoke(), new Promise((resolve) => setTimeout(resolve, 1200))])
     : Promise.resolve();

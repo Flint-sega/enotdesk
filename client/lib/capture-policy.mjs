@@ -1,6 +1,7 @@
-// Политика захвата экрана и прав ОС (ADR 0041): чистая логика без Electron,
-// проверяется юнит-тестами. Устраняет хардкодные ошибки, ложное пустое getSources()
-// на macOS (TCC Screen Recording) и зависание setDisplayMediaRequestHandler без .catch().
+// Политика захвата экрана и прав ОС (ADR 0041 + Волна 2 системный звук): чистая логика
+// без Electron, проверяется юнит-тестами. Устраняет хардкодные ошибки, ложное пустое
+// getSources() на macOS (TCC Screen Recording) и зависание setDisplayMediaRequestHandler.
+import { supportsSystemAudio } from './audio-policy.mjs';
 
 // Разрешённые deep-link'и Системных настроек macOS (allowlist).
 const MAC_SETTINGS_URLS = {
@@ -119,9 +120,11 @@ export async function resolvePrimaryScreen({
 // 1. Всегда переиспользует уже выбранный DesktopCapturerSource (selectedSource.source)
 //    без повторного обхода всех окон ОС.
 // 2. Никогда не выбрасывает исключений и не зависает без вызова callback.
-export async function resolveDisplayMediaRequest({ selectedSource, getSources }) {
+// 3. При withAudio && supportsSystemAudio(platform) добавляет audio: 'loopback'.
+export async function resolveDisplayMediaRequest({ selectedSource, getSources, withAudio = false, platform = '' }) {
   if (!selectedSource) return {};
-  if (selectedSource.source) return { video: selectedSource.source };
+  const audioOpt = withAudio && supportsSystemAudio(platform) ? { audio: 'loopback' } : {};
+  if (selectedSource.source) return { video: selectedSource.source, ...audioOpt };
   if (typeof getSources !== 'function') return {};
   try {
     const sources = await getSources();
@@ -131,7 +134,7 @@ export async function resolveDisplayMediaRequest({ selectedSource, getSources })
       ? sources.find((s) => String(s.display_id ?? '') === selectedSource.displayId)
       : null;
     const src = byId ?? byDisplay ?? sources[0];
-    return src ? { video: src } : {};
+    return src ? { video: src, ...audioOpt } : {};
   } catch {
     return {};
   }

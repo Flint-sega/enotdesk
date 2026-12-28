@@ -748,9 +748,12 @@ fn handle_command(
                 *shared.jpeg_q.lock().unwrap_or_else(|p| p.into_inner()) =
                     q.clamp(40.0, 90.0) as f32;
             }
-            if let Some(f) = doc.get("maxFps").and_then(Json::as_num) {
-                *shared.max_fps.lock().unwrap_or_else(|p| p.into_inner()) =
-                    f.clamp(1.0, 60.0) as u32;
+            if let Some(f) = doc
+                .get("fps")
+                .or_else(|| doc.get("maxFps"))
+                .and_then(Json::as_num)
+            {
+                *shared.max_fps.lock().unwrap_or_else(|p| p.into_inner()) = clamp_helper_fps(f);
             }
         }
         other => set_last_err(shared, &format!("cmd: unknown command '{}'", ascii(other))),
@@ -1947,6 +1950,30 @@ fn spawn_ticker(shared: Arc<Shared>) {
             ));
         }
     });
+}
+
+fn clamp_helper_fps(raw: f64) -> u32 {
+    if !raw.is_finite() {
+        return 24;
+    }
+    raw.round().clamp(5.0, 60.0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_helper_fps;
+
+    #[test]
+    fn clamp_helper_fps_enforces_5_to_60_bounds() {
+        assert_eq!(clamp_helper_fps(0.0), 5);
+        assert_eq!(clamp_helper_fps(-10.0), 5);
+        assert_eq!(clamp_helper_fps(15.0), 15);
+        assert_eq!(clamp_helper_fps(30.0), 30);
+        assert_eq!(clamp_helper_fps(60.0), 60);
+        assert_eq!(clamp_helper_fps(144.0), 60);
+        assert_eq!(clamp_helper_fps(f64::NAN), 24);
+        assert_eq!(clamp_helper_fps(f64::INFINITY), 24);
+    }
 }
 
 // v0.6: stdin lifecycle watcher removed — the helper is spawned DETACHED
