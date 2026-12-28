@@ -9,7 +9,7 @@ import { createSettingsStore } from './settings.mjs';
 import { createEmailChannel } from './email.mjs';
 import { createJoinStore, createJoinReporter, SESSION_ID_RE, SYSTEM_LOCALE } from './join.mjs';
 import { secretKeyBytes, decryptSecret } from '../server/totp.mjs';
-import { RateLimiter } from '../server/app.mjs';
+import { RateLimiter, parseTrustedProxyList, addrTrusted } from '../server/net-utils.mjs';
 import { t, pickLocale } from '../client/lib/i18n.mjs';
 import { consoleHtml, stubHtml, widgetHtml, joinHtml } from './pages.mjs';
 
@@ -120,46 +120,6 @@ function sessionCookie(sid, secure) {
 
 function clearedCookie(secure) {
   return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
-}
-
-// ---- Доверенные прокси (ENOT_TRUSTED_PROXY): зеркало server/app.mjs ----
-// Пусто — никому не доверяем, ip() всегда адрес сокета: X-Forwarded-For
-// подделывает любой клиент, без этого лимит логина обходится спуфом.
-// IPv6 поддержан точными адресами; IPv6-CIDR честно не поддержан.
-
-function parseTrustedProxyList(value) {
-  return String(value ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-}
-
-// '::ffff:1.2.3.4' или '1.2.3.4' → '1.2.3.4' (с валидацией октетов 0..255, 0E-4)
-function ipv4Of(addr) {
-  const s = String(addr ?? '').trim().toLowerCase();
-  const raw = s.startsWith('::ffff:') ? s.slice(7) : s;
-  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(raw)) return null;
-  return v4ToInt(raw) !== null ? raw : null;
-}
-
-function v4ToInt(ip) {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-}
-
-function addrTrusted(addr, entry) {
-  const slash = entry.indexOf('/');
-  if (slash === -1) return (ipv4Of(addr) ?? String(addr ?? '')).toLowerCase() === (ipv4Of(entry) ?? entry).toLowerCase();
-  const base = ipv4Of(entry.slice(0, slash));
-  if (!base) return false; // IPv6-CIDR не поддержан (см. выше)
-  const lenStr = entry.slice(slash + 1);
-  if (!/^\d{1,2}$/.test(lenStr)) return false;
-  const addrV4 = ipv4Of(addr);
-  const len = parseInt(lenStr, 10);
-  const ai = addrV4 ? v4ToInt(addrV4) : null;
-  const bi = v4ToInt(base);
-  if (ai == null || bi == null || !Number.isInteger(len) || len < 0 || len > 32) return false;
-  if (len === 0) return true;
-  const mask = (0xFFFFFFFF << (32 - len)) >>> 0;
-  return (ai & mask) === (bi & mask);
 }
 
 // Статика консоли: только разрешённые файлы — traversal исключён.
