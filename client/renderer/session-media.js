@@ -431,8 +431,8 @@ export async function startHostRtc(opts = {}) {
     const stream = got.stream;
     if (epoch !== hostRtcEpoch) { stream.getTracks().forEach((track) => track.stop()); return; }
     state.localStream = stream;
-    if (!sessionStartedAt) sessionStartedAt = Date.now();
     captureStartedStatus();
+    if (!sessionStartedAt) sessionStartedAt = Date.now();
     syncHud();
     // Пауза трансляции переживает грейс-переподключение: новый стрим обязан
     // наследовать «Скрыть экран», иначе после reconnect'а оператор снова видит

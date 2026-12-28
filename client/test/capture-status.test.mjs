@@ -59,7 +59,7 @@ test('клиент помощи: на Wayland окно GNOME «поделить�
   assert.equal((pickAny.match(/source: src,/g) ?? []).length, 2, 'и при смене экрана');
   const policy = read('lib', 'capture-policy.mjs');
   const handler = policy.slice(policy.indexOf('export async function resolveDisplayMediaRequest'));
-  const reuse = handler.indexOf('if (selectedSource.source) return { video: selectedSource.source };');
+  const reuse = handler.indexOf('if (selectedSource.source) return { video: selectedSource.source, ...audioOpt };');
   assert.ok(reuse > 0 && reuse < handler.indexOf('await getSources()'), 'до повторного getSources');
   assert.match(main, /function configureDisplayMediaHandler\([\s\S]{0,600}resolveDisplayMediaRequest\(/);
   assert.match(main, /function permissionsReport\(\) \{\s*const wayland = isWaylandSession\(\);/);
@@ -95,8 +95,9 @@ test('мост: enot:captureStatus проверяет отправителя и 
 // экран» на паузе показывал ему новую картинку. Хост сообщает статус (machine-video:
 // paused / снова running), /operator пишет поверх поля, новый источник на паузе гасится.
 test('клиент помощи: «Скрыть экран» объясняет помощнику чёрное поле', () => {
-  const toggle = media.slice(media.indexOf("$('btn-pause-stream').addEventListener('click'"), media.indexOf('// Адаптивный битрейт'));
+  const toggle = media.slice(media.indexOf('function toggleHostStreamPause('), media.indexOf('// Адаптивный битрейт'));
   assert.match(toggle, /setVideoEnabled\(state\.localStream, !streamPaused\);[\s\S]*enot\.captureStatus\(streamPaused \? 'paused' : 'running', streamPaused \? 'host-hidden' : ''\)\.catch\(\(\) => \{\}\);/);
+  assert.match(toggle, /\$\('btn-pause-stream'\)\.addEventListener\('click', toggleHostStreamPause\);/);
   // оператор, (пере)подключившийся при скрытом экране, получает статус заново — до своего оффера
   const attach = media.slice(media.indexOf('export async function attachOperator('), media.indexOf('function scheduleReattach'));
   assert.match(attach, /^export async function attachOperator\([^)]*\) \{\s*if \(!claimId \|\| typeof claimId !== 'string'\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(streamPaused && state\.localStream\) enot\.captureStatus\('paused', 'host-hidden'\)\.catch\(\(\) => \{\}\);/);
