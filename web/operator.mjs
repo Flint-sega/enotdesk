@@ -16,9 +16,7 @@ import {
   parseFileControl, createFileReceiver, createFileSender, createAcceptGate,
   fileMeta, fileAccept, makeFileId, FILE_MAX,
 } from '../client/lib/file-transfer.mjs';
-import {
-  ANNOTATE_DEFAULT_COLOR, createAnnotateStore, parseAnnotateMessage,
-} from '../client/lib/annotate.mjs';
+import { createAnnotateStore } from '../client/lib/annotate.mjs';
 import { summarizeStats, formatQuality } from '../client/lib/rtc-stats.mjs';
 import { parseAudioState } from '../client/lib/audio-policy.mjs';
 import { wireBrowserInput } from './input-source.mjs';
@@ -26,10 +24,8 @@ import { createMachineResume, createLinkWatch, RESUME_TIMEOUT_MS } from './machi
 import { bindTeam, teamRoute, resetTeam } from './team.js';
 import { bindRecords } from './records.js';
 import { bindAccount } from './account.js';
-import {
-  comboToKeyEvents, textToKeyEvents, extractDetailedStats,
-  scaleModeClasses, makeCaptureFilename, SOFT_KEY_GROUPS,
-} from './remote-tools.mjs';
+import { scaleModeClasses } from './remote-tools.mjs';
+import { createAnnotateController, createSessionMediaTools } from './op-session-tools.mjs';
 import { createFileManagerUi } from './file-manager-ui.mjs';
 
 // Свой файл клиенту уходит только после его «Принять» (решение владельца 25.10):
@@ -186,19 +182,12 @@ let currentUserName = '';
 let activeScaleMode = 'fit';
 let activeDrawerTab = null;
 let unreadChatCount = 0;
-let prevStatsSample = null;
 let actionToastTimer = null;
-let activeRecorder = null;
-let recordingTimer = null;
-let recordingStartedAt = 0;
-let typeTextEpoch = 0;
-let typeTextRunning = false;
 let lastMachineMonitorsKey = '';
 let remoteStream = null;
 let remoteAudioWanted = false;
 let remoteAudioState = 'off';
 let fmUi = null;
-const latchedModifiers = new Set();
 // оффер/ответ в полёте: replay 'approved' при переподключении не должен собрать второй pc
 let offerStarting = false;
 // RV-02-3: восстановление экрана machine-сеанса — решение принимает machine-resume.mjs
@@ -464,7 +453,7 @@ function leaveSession(reason, message) {
   const { sessionId } = state.connect ?? {};
   const guest = state.connect?.guest === true;
   const closingSocket = ws;
-  const wasRecording = Boolean(activeRecorder && activeRecorder.state !== 'inactive');
+  const wasRecording = sessionTools.isRecording();
   // Отмена до согласия хоста (!graceEligible): закрываем WS без /end,
   // чтобы сервер вернул хоста в waiting и не сбросил его 9-значный ID (ADR 0041).
   // Исключение (ревью P2-7): при autoApproved операторском claim сервер уже перевёл
@@ -494,15 +483,12 @@ function stopMedia() {
   // (ревью v0.4.3 — найдено конфирмером рантайм-прогоном)
   inputDetach?.detach?.();
   inputDetach = null;
-  typeTextEpoch += 1;
-  typeTextRunning = false;
   lastMachineMonitorsKey = '';
   clearMonitorSwitchBusy();
   resetFileQueue();
   fmUi?.reset();
-  resetAnnotateState();
-  stopRecordingIfActive();
-  releaseAllSoftModifiers();
+  annotate.reset();
+  sessionTools.reset();
   closeAllPopovers();
   closeDrawer();
   try { state.dc?.close(); } catch { /* уже закрыт */ }
@@ -553,8 +539,6 @@ function stopMedia() {
   text($('op-clip-status'), '');
   hide($('file-drop-overlay'));
   dropDragDepth = 0;
-  prevStatsSample = null;
-  resetDetailedStats();
   const qp = $('quality-preset'); // пресет качества тоже не переживает сеанс
   if (qp) qp.value = 'auto';
   hide(qp);
@@ -592,7 +576,7 @@ function startTimers(pc) {
         const checking = Boolean(state.connect?.machineId) && linkWatch.unconfirmed({ rttMs: summary?.rttMs });
         const quality = checking ? t('op.checkingLink') : formatQuality(t('status.connected'), summary);
         showStatus(videoNote ? `${videoNote} · ${quality}` : quality);
-        updateDetailedStats(report);
+        sessionTools.updateDetailedStats(report);
       }
     } catch { /* соединение закрывается — не критично */ }
   }, 2000);
@@ -1015,7 +999,7 @@ function handleActionResult(msg) {
         showActionToast(t('web.video.hidden'));
         return;
       }
-      setAnnotateMode('off');
+      annotate.setMode('off');
       showActionToast(t('web.tools.annotateUnsupported'));
       return;
     }
@@ -1191,297 +1175,22 @@ function renderMachineMonitors(count, activeIdx) {
   show(bar);
 }
 
-// ---- Интерактивная указка и рисование поверх экрана (ADR 0044) ----
-const annotateStore = createAnnotateStore();
-let annotateMode = 'off'; // 'off' | 'laser' | 'draw'
-let annotateColor = ANNOTATE_DEFAULT_COLOR;
-let annotateRafId = 0;
-let annotateDrawingId = null;
-let annotateLastPt = null;
-let annotateStrokeSeq = 0;
-let annotateLastSentAt = 0;
-
-function videoContentRect(video) {
-  const r = video.getBoundingClientRect();
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  if (!vw || !vh || !r.width || !r.height) {
-    return { left: r.left, top: r.top, ox: 0, oy: 0, dw: r.width || 1, dh: r.height || 1 };
-  }
-  const scale = video.classList.contains('fit-cover')
-    ? Math.max(r.width / vw, r.height / vh)
-    : Math.min(r.width / vw, r.height / vh);
-  const dw = vw * scale;
-  const dh = vh * scale;
-  const ox = (r.width - dw) / 2;
-  const oy = (r.height - dh) / 2;
-  return { left: r.left, top: r.top, ox, oy, dw, dh };
-}
-
-function normVideoPoint(e) {
-  const video = $('remote-video');
-  if (!video) return { x: 0, y: 0 };
-  const m = videoContentRect(video);
-  return {
-    x: Math.min(1, Math.max(0, (e.clientX - m.left - m.ox) / m.dw)),
-    y: Math.min(1, Math.max(0, (e.clientY - m.top - m.oy) / m.dh)),
-  };
-}
-
-function renderAnnotateFrame() {
-  annotateRafId = 0;
-  const canvas = $('annotate-canvas');
-  const video = $('remote-video');
-  if (!canvas || !video) return;
-  const box = $('video-box');
-  const rect = (box || video).getBoundingClientRect();
-  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
-  const cw = Math.max(1, Math.round(rect.width));
-  const ch = Math.max(1, Math.round(rect.height));
-  if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
-    canvas.width = Math.round(cw * dpr);
-    canvas.height = Math.round(ch * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cw, ch);
-
-  const m = videoContentRect(video);
-  const offX = (m.left - rect.left) + m.ox;
-  const offY = (m.top - rect.top) + m.oy;
-  const { strokes, lasers } = annotateStore.snapshot(Date.now());
-
-  for (const s of strokes) {
-    if (!s.points.length) continue;
-    ctx.save();
-    ctx.globalAlpha = s.alpha;
-    ctx.strokeStyle = s.hex;
-    ctx.fillStyle = s.hex;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 4;
-    ctx.shadowColor = s.hex;
-    ctx.shadowBlur = 12;
-    if (s.points.length === 1) {
-      ctx.beginPath();
-      ctx.arc(offX + s.points[0].x * m.dw, offY + s.points[0].y * m.dh, 4, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(offX + s.points[0].x * m.dw, offY + s.points[0].y * m.dh);
-      for (let i = 1; i < s.points.length; i += 1) {
-        ctx.lineTo(offX + s.points[i].x * m.dw, offY + s.points[i].y * m.dh);
-      }
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  for (const l of lasers) {
-    const px = offX + l.x * m.dw;
-    const py = offY + l.y * m.dh;
-    ctx.save();
-    ctx.globalAlpha = l.alpha;
-    ctx.beginPath();
-    ctx.arc(px, py, 14, 0, Math.PI * 2);
-    ctx.strokeStyle = l.hex;
-    ctx.lineWidth = 2.2;
-    ctx.shadowColor = l.hex;
-    ctx.shadowBlur = 16;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(px, py, 5, 0, Math.PI * 2);
-    ctx.fillStyle = l.hex;
-    ctx.fill();
-    ctx.restore();
-  }
-
-  if (strokes.length || lasers.length) {
-    annotateRafId = window.requestAnimationFrame(renderAnnotateFrame);
-  } else if (annotateMode === 'off') {
-    hide(canvas);
-  }
-}
-
-function scheduleAnnotateRender() {
-  const canvas = $('annotate-canvas');
-  if (canvas) show(canvas);
-  if (!annotateRafId) annotateRafId = window.requestAnimationFrame(renderAnnotateFrame);
-}
-
-function emitAnnotate(payload, { force = false } = {}) {
-  const parsed = parseAnnotateMessage(payload);
-  if (!parsed) return;
-  const now = Date.now();
-  if (!force && now - annotateLastSentAt < 35) return;
-  annotateLastSentAt = now;
-  annotateStore.apply(parsed, { sender: 'self', now });
-  scheduleAnnotateRender();
-  sendInputObject(parsed);
-}
-
-function setAnnotateMode(mode) {
-  annotateMode = ['off', 'laser', 'draw'].includes(mode) ? mode : 'off';
-  annotateDrawingId = null;
-  annotateLastPt = null;
-  const active = annotateMode !== 'off';
-  const btn = $('btn-annotate');
-  if (btn) {
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-  }
-  $('btn-annotate-off')?.classList.toggle('active', annotateMode === 'off');
-  $('btn-annotate-laser')?.classList.toggle('active', annotateMode === 'laser');
-  $('btn-annotate-draw')?.classList.toggle('active', annotateMode === 'draw');
-  const canvas = $('annotate-canvas');
-  if (canvas) {
-    canvas.classList.toggle('active', active);
-    if (active) show(canvas);
-    else if (!annotateStore.prune(Date.now())) hide(canvas);
-  }
-  if (active) showActionToast(t(annotateMode === 'laser' ? 'web.tools.annotateLaserOn' : 'web.tools.annotateDrawOn'));
-}
-
-function setAnnotateColor(color) {
-  annotateColor = ['emerald', 'amber', 'coral', 'sky'].includes(color) ? color : ANNOTATE_DEFAULT_COLOR;
-  const box = $('annotate-colors');
-  if (!box) return;
-  for (const sw of box.querySelectorAll('.color-swatch')) {
-    sw.classList.toggle('active', sw.dataset.color === annotateColor);
-  }
-}
-
-function clearAnnotations() {
-  annotateStore.clear();
-  annotateDrawingId = null;
-  sendInputObject({ type: 'annotate', action: 'clear' });
-  scheduleAnnotateRender();
-}
-
-function resetAnnotateState() {
-  annotateMode = 'off';
-  annotateDrawingId = null;
-  annotateLastPt = null;
-  annotateStore.clear();
-  if (annotateRafId) {
-    window.cancelAnimationFrame(annotateRafId);
-    annotateRafId = 0;
-  }
-  const canvas = $('annotate-canvas');
-  if (canvas) {
-    canvas.classList.remove('active');
-    hide(canvas);
-    const ctx = canvas.getContext('2d');
-    ctx?.clearRect(0, 0, canvas.width, canvas.height);
-  }
-  const btn = $('btn-annotate');
-  if (btn) {
-    btn.classList.remove('active');
-    btn.setAttribute('aria-pressed', 'false');
-  }
-  $('btn-annotate-off')?.classList.add('active');
-  $('btn-annotate-laser')?.classList.remove('active');
-  $('btn-annotate-draw')?.classList.remove('active');
-}
-
+// ---- Интерактивная указка, запись, скриншоты и сочетания (вынесено в op-session-tools.mjs, CS-5) ----
 function sendInputObject(obj) {
   const dc = state.dcs?.input;
   if (!dc || dc.readyState !== 'open') return false;
   try { dc.send(JSON.stringify(obj)); return true; } catch { return false; }
 }
 
-function runNamedCombo(comboId) {
-  const spec = comboToKeyEvents(comboId);
-  if (!spec) return;
-  closeAllPopovers();
-  if (spec.kind === 'sas') {
-    if (!sendInputObject(spec.command)) showActionToast(t('web.tools.actionUnsupported', { reason: 'no-channel' }));
-    return;
-  }
-  let ok = true;
-  for (const ev of spec.events) ok = sendInputObject(ev) && ok;
-  if (ok) showActionToast(t('web.tools.actionSent'));
-}
-
-async function runTypeText() {
-  if (typeTextRunning) return;
-  const input = $('type-text-input');
-  const raw = input?.value ?? '';
-  if (!raw) return;
-  const dc = state.dcs?.input;
-  if (!dc || dc.readyState !== 'open') {
-    showActionToast(t('web.tools.actionUnsupported', { reason: 'no-channel' }));
-    return;
-  }
-  const { events, skipped } = textToKeyEvents(raw);
-  if (!events.length) {
-    showActionToast(t('web.tools.typeTextEmpty'));
-    return;
-  }
-  input.value = '';
-  closeAllPopovers();
-  const myEpoch = typeTextEpoch;
-  typeTextRunning = true;
-  let sentAll = true;
-  try {
-    for (const ev of events) {
-      if (myEpoch !== typeTextEpoch || dc.readyState !== 'open') { sentAll = false; break; }
-      try { dc.send(JSON.stringify(ev)); } catch { sentAll = false; break; }
-      await new Promise((resolve) => setTimeout(resolve, 8));
-    }
-  } finally {
-    if (myEpoch === typeTextEpoch) typeTextRunning = false;
-  }
-  if (myEpoch !== typeTextEpoch) return;
-  if (!sentAll) {
-    showActionToast(t('web.tools.actionUnsupported', { reason: 'channel-closed' }));
-    return;
-  }
-  showActionToast(skipped > 0 ? t('web.tools.typeTextPartial', { skipped }) : t('web.tools.typeTextSent'));
-}
-
-function releaseAllSoftModifiers() {
-  for (const key of [...latchedModifiers]) {
-    sendInputObject({ type: 'key', key, down: false });
-    latchedModifiers.delete(key);
-  }
-  for (const el of document.querySelectorAll('.soft-key.latched')) el.classList.remove('latched');
-}
-
-function buildSoftKeysDock() {
-  const modBox = $('soft-keys-mod');
-  const sysBox = $('soft-keys-sys');
-  const fnBox = $('soft-keys-fn');
-  if (!modBox || !sysBox || !fnBox) return;
-  const makeKey = (item, isMod) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'soft-key';
-    btn.textContent = item.label;
-    btn.addEventListener('click', () => {
-      if (isMod) {
-        const latched = latchedModifiers.has(item.key);
-        if (latched) {
-          latchedModifiers.delete(item.key);
-          btn.classList.remove('latched');
-          sendInputObject({ type: 'key', key: item.key, down: false });
-        } else if (sendInputObject({ type: 'key', key: item.key, down: true })) {
-          latchedModifiers.add(item.key);
-          btn.classList.add('latched');
-        }
-        return;
-      }
-      sendInputObject({ type: 'key', key: item.key, down: true });
-      sendInputObject({ type: 'key', key: item.key, down: false });
-      releaseAllSoftModifiers();
-    });
-    return btn;
-  };
-  modBox.replaceChildren(...SOFT_KEY_GROUPS.modifiers.map((k) => makeKey(k, true)));
-  sysBox.replaceChildren(...SOFT_KEY_GROUPS.system.map((k) => makeKey(k, false)));
-  fnBox.replaceChildren(...SOFT_KEY_GROUPS.fn.map((k) => makeKey(k, false)));
-}
+const annotateStore = createAnnotateStore();
+const annotate = createAnnotateController({
+  $, show, hide, t, store: annotateStore, sendInputObject, onToast: showActionToast,
+});
+const sessionTools = createSessionMediaTools({
+  $, text, show, hide, t, state, sendInputObject, closeAllPopovers,
+  onToast: showActionToast,
+  getTargetLabel: () => currentTargetName || state.connect?.sessionId,
+});
 
 async function runMachinePower(action) {
   const machineId = state.connect?.machineId;
@@ -1498,113 +1207,6 @@ async function runMachinePower(action) {
   if (outcome && outcome.ok === true) showActionToast(t('web.tools.powerSent'));
   else if (outcome && outcome.ok === false) showActionToast(t('web.tools.powerFailed', { reason: outcome.reason ?? '?' }));
   else showActionToast(t('web.tools.powerNoConfirm'));
-}
-
-function triggerDownloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
-
-function takeScreenshot() {
-  const video = $('remote-video');
-  if (!video || !video.videoWidth || !video.videoHeight) {
-    showActionToast(t('web.tools.screenshotNoFrame'));
-    return;
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-  canvas.toBlob((blob) => {
-    if (!blob) return;
-    triggerDownloadBlob(blob, makeCaptureFilename(currentTargetName || state.connect?.sessionId, 'png'));
-    showActionToast(t('web.tools.screenshotSaved'));
-  }, 'image/png');
-}
-
-function clearRecordingUi(rec = null) {
-  if (rec && activeRecorder && activeRecorder !== rec) return;
-  if (recordingTimer) { clearInterval(recordingTimer); recordingTimer = null; }
-  hide($('op-rec-badge'));
-  $('btn-record')?.classList.remove('tb-recording');
-  text($('record-btn-label'), t('web.tools.recordStart'));
-  activeRecorder = null;
-}
-
-function stopRecordingIfActive() {
-  const rec = activeRecorder;
-  clearRecordingUi(rec);
-  if (rec && rec.state !== 'inactive') {
-    try { rec.stop(); } catch { /* уже остановлена */ }
-  }
-}
-
-function toggleRecording() {
-  if (activeRecorder && activeRecorder.state !== 'inactive') {
-    stopRecordingIfActive();
-    return;
-  }
-  const video = $('remote-video');
-  const stream = video?.srcObject;
-  if (typeof MediaRecorder === 'undefined' || !stream) {
-    showActionToast(t('web.tools.recordUnsupported'));
-    return;
-  }
-  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
-    .find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
-  try {
-    const chunks = [];
-    const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
-    rec.onerror = () => clearRecordingUi(rec);
-    rec.onstop = () => {
-      clearRecordingUi(rec);
-      if (!chunks.length) return;
-      const blob = new Blob(chunks, { type: mime || 'video/webm' });
-      triggerDownloadBlob(blob, makeCaptureFilename(currentTargetName || state.connect?.sessionId, 'webm'));
-      showActionToast(t('web.tools.recordSaved'));
-    };
-    rec.start(1000);
-    activeRecorder = rec;
-    recordingStartedAt = Date.now();
-    $('btn-record')?.classList.add('tb-recording');
-    text($('record-btn-label'), t('web.tools.recordStop'));
-    text($('op-rec-time'), 'REC 00:00');
-    show($('op-rec-badge'));
-    recordingTimer = setInterval(() => {
-      const sec = Math.floor((Date.now() - recordingStartedAt) / 1000);
-      text($('op-rec-time'), `REC ${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`);
-    }, 1000);
-  } catch {
-    showActionToast(t('web.tools.recordUnsupported'));
-  }
-}
-
-function resetDetailedStats() {
-  for (const id of ['stat-res', 'stat-fps', 'stat-bitrate', 'stat-rtt', 'stat-loss', 'stat-transport', 'stat-codec']) {
-    text($(id), '—');
-  }
-}
-
-function updateDetailedStats(report) {
-  const { stats, sample } = extractDetailedStats(report, prevStatsSample);
-  prevStatsSample = sample;
-  if (!stats) return;
-  text($('stat-res'), stats.width && stats.height ? `${stats.width}×${stats.height}` : '—');
-  text($('stat-fps'), stats.fps !== null ? String(stats.fps) : '—');
-  text($('stat-bitrate'), stats.bitrateKbps !== null ? `${stats.bitrateKbps} kbps` : '—');
-  text($('stat-rtt'), stats.rttMs !== null ? `${stats.rttMs} ms` : '—');
-  text($('stat-loss'), stats.lossPct !== null ? `${stats.lossPct}%` : '—');
-  text($('stat-transport'), stats.candidateType ?? '—');
-  text($('stat-codec'), stats.codec ?? '—');
 }
 
 // Открытие отдельного окна управления ПК: в desktop через RAM main-процесса
@@ -3329,71 +2931,13 @@ function wire() {
   $('btn-menu-display')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-menu-display', 'menu-display'); });
   $('btn-menu-actions')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-menu-actions', 'menu-actions'); });
   $('btn-annotate')?.addEventListener('click', (e) => { e.stopPropagation(); togglePopover('btn-annotate', 'menu-annotate'); });
-  $('btn-annotate-off')?.addEventListener('click', () => { setAnnotateMode('off'); closeAllPopovers(); });
-  $('btn-annotate-laser')?.addEventListener('click', () => { setAnnotateMode('laser'); closeAllPopovers(); });
-  $('btn-annotate-draw')?.addEventListener('click', () => { setAnnotateMode('draw'); closeAllPopovers(); });
-  $('btn-annotate-clear')?.addEventListener('click', () => { clearAnnotations(); closeAllPopovers(); });
-  $('annotate-colors')?.addEventListener('click', (e) => {
-    const sw = e.target instanceof Element ? e.target.closest('.color-swatch[data-color]') : null;
-    if (sw) setAnnotateColor(sw.dataset.color);
-  });
-
-  // Слой указки и маркера поверх удалённого экрана (ADR 0044)
-  const annCanvas = $('annotate-canvas');
-  annCanvas?.addEventListener('pointerdown', (e) => {
-    if (annotateMode === 'off') return;
-    e.preventDefault();
-    const { x, y } = normVideoPoint(e);
-    try { annCanvas.setPointerCapture?.(e.pointerId); } catch { /* ok */ }
-    if (annotateMode === 'laser') {
-      emitAnnotate({ type: 'annotate', action: 'laser', x, y, color: annotateColor }, { force: true });
-      return;
-    }
-    annotateStrokeSeq += 1;
-    annotateDrawingId = `s${annotateStrokeSeq}`;
-    annotateLastPt = { x, y };
-    emitAnnotate({ type: 'annotate', action: 'draw', strokeId: annotateDrawingId, phase: 'start', x, y, color: annotateColor }, { force: true });
-  });
-  annCanvas?.addEventListener('pointermove', (e) => {
-    if (annotateMode === 'off') return;
-    const { x, y } = normVideoPoint(e);
-    if (annotateMode === 'laser') {
-      emitAnnotate({ type: 'annotate', action: 'laser', x, y, color: annotateColor });
-    } else if (annotateMode === 'draw' && annotateDrawingId) {
-      annotateLastPt = { x, y };
-      emitAnnotate({ type: 'annotate', action: 'draw', strokeId: annotateDrawingId, phase: 'point', x, y, color: annotateColor });
-    }
-  });
-  const finishAnnotateStroke = (e) => {
-    if (!annotateDrawingId) return;
-    const { x, y } = normVideoPoint(e);
-    const id = annotateDrawingId;
-    annotateDrawingId = null;
-    annotateLastPt = null;
-    emitAnnotate({ type: 'annotate', action: 'draw', strokeId: id, phase: 'end', x, y, color: annotateColor }, { force: true });
-  };
-  annCanvas?.addEventListener('pointerup', finishAnnotateStroke);
-  annCanvas?.addEventListener('pointercancel', finishAnnotateStroke);
+  annotate.wire({ closeAllPopovers });
 
   // Горячие клавиши окна сеанса: Esc выключает указку, Alt+1..9 переключает мониторы (ADR 0044)
   // stopImmediatePropagation гарантирует, что перехваченные клавиши не пробьют в wireBrowserInput.
   document.addEventListener('keydown', (e) => {
     if ($('op-remote')?.classList.contains('hidden')) return;
-    if (e.key === 'Escape' && annotateMode !== 'off') {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      if (annotateDrawingId) {
-        const id = annotateDrawingId;
-        const pt = annotateLastPt;
-        annotateDrawingId = null;
-        annotateLastPt = null;
-        if (pt) {
-          emitAnnotate({ type: 'annotate', action: 'draw', strokeId: id, phase: 'end', x: pt.x, y: pt.y, color: annotateColor }, { force: true });
-        }
-      }
-      setAnnotateMode('off');
-      return;
-    }
+    if (annotate.handleEscape(e)) return;
     if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
       const tag = e.target?.tagName?.toUpperCase?.() ?? '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -3411,36 +2955,10 @@ function wire() {
     if (!(e.target instanceof Element) || !e.target.closest('.tb-menu-wrap')) closeAllPopovers();
   });
 
-  $('combo-list')?.addEventListener('click', (e) => {
-    const btn = e.target instanceof Element ? e.target.closest('button[data-combo]') : null;
-    if (btn) runNamedCombo(btn.dataset.combo);
-  });
-  $('btn-type-text')?.addEventListener('click', () => void runTypeText());
-  $('type-text-input')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); void runTypeText(); }
-  });
   $('btn-power-lock')?.addEventListener('click', () => void runMachinePower('lock'));
   $('btn-power-reboot')?.addEventListener('click', () => void runMachinePower('reboot'));
 
-  buildSoftKeysDock();
-  $('btn-soft-keys')?.addEventListener('click', () => {
-    const bar = $('soft-keys-bar');
-    if (!bar) return;
-    const willOpen = bar.classList.contains('hidden');
-    (willOpen ? show : hide)(bar);
-    $('btn-soft-keys')?.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-    $('btn-soft-keys')?.classList.toggle('active', willOpen);
-    if (!willOpen) releaseAllSoftModifiers();
-  });
-  $('btn-soft-keys-close')?.addEventListener('click', () => {
-    hide($('soft-keys-bar'));
-    $('btn-soft-keys')?.setAttribute('aria-expanded', 'false');
-    $('btn-soft-keys')?.classList.remove('active');
-    releaseAllSoftModifiers();
-  });
-
-  $('btn-screenshot')?.addEventListener('click', () => takeScreenshot());
-  $('btn-record')?.addEventListener('click', () => toggleRecording());
+  sessionTools.wire();
 
   fmUi = createFileManagerUi({
     $, text, show, hide, t, getLocale,

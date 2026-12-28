@@ -126,8 +126,9 @@ const OPERATOR_ASSETS = {
       'account.js': 'text/javascript',
       // machine-resume.mjs — восстановление экрана сеанса машины (RV-02-3), операторский модуль страницы
       'machine-resume.mjs': 'text/javascript',
-      // remote-tools.mjs — инструменты окна управления ПК (сочетания, печать текста, статистика, запись)
+      // remote-tools.mjs + op-session-tools.mjs — инструменты окна управления ПК (сочетания, указка, печать, статистика, запись)
       'remote-tools.mjs': 'text/javascript',
+      'op-session-tools.mjs': 'text/javascript',
       'file-manager-ui.mjs': 'text/javascript',
       // site.css — раскладка витрины и /downloads (server/landing.mjs)
       'theme.css': 'text/css', 'site.css': 'text/css', 'grain.svg': 'image/svg+xml',
