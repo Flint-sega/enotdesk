@@ -15,6 +15,9 @@ files:
   - client/**/*
   - "!client/test/**"
   - "!**/.DS_Store"
+  - "!**/*.map"
+  - "!**/*.pdb"
+  - "!**/*.d.ts"
   # Бренд-лого (10.10): WebP вместо PNG — визуально 1:1, в бандле в 4 раза легче
   - assets/mascot-app.webp
   - assets/mascot-mini.webp
