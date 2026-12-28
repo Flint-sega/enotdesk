@@ -8,13 +8,12 @@ import {
   openDb, endLiveSessions, auditLog, runRetention, retentionPolicy, setSetting, getSetting,
   purgeAudit, purgeHistory, RETENTION_CHOICES,
 } from './db.mjs';
-import { sanitizeFileName } from '../client/lib/file-transfer.mjs';
 import { createMachinesStore, sanitizeInventory } from './machines.mjs';
 import { createWebhooks } from './webhooks.mjs';
-import { RateLimiter, parseTrustedProxyList, addrTrusted } from './net-utils.mjs';
+import { RateLimiter, createIpResolver, err, ok, readJson } from './net-utils.mjs';
+import { createRelayHandler, createStaticHandler } from './routes-relay-static.mjs';
 
 export { RateLimiter };
-import { page, downloadsHtml, inviteHtml, operatorPage, isInsecurePage } from './pages.mjs';
 import { t, pickLocale } from '../client/lib/i18n.mjs';
 import { GUEST_INVITE_RE, GUEST_GRANT_TOKEN_RE } from '../client/lib/protocol.mjs';
 import { normalizeHostId, sanitizeCallerName } from '../client/lib/connect-input.mjs';
@@ -35,59 +34,6 @@ const SIGNAL_MAX = 150;
 // писать пачки аудита и гнать БД.
 const HB_WINDOW_MS = 10_000;
 const hbBudget = (ms) => Math.max(30, Math.ceil((HB_WINDOW_MS / ms) * 4));
-
-function err(res, status, code, message) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ error: { code, message } }));
-}
-
-function ok(res, status, body) {
-  // no-store: API-ответы (токены, состояние сеансов) не должны оседать в кешах
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify(body));
-}
-
-function readJson(req, res, maxBytes) {
-  return new Promise((resolve) => {
-    let size = 0; const chunks = [];
-    let done = false;
-    const finish = (v) => { if (!done) { done = true; resolve(v); } };
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > maxBytes) {
-        // тело больше лимита: отдаём 413, но НЕ рвём сокет сразу — destroy с
-        // непрочитанным телом на Windows даёт RST раньше, чем undici дочитает
-        // 413 (fetch failed → ECONNRESET). Паттерн: discard-режим (resume без
-        // data-слушателя — поток течёт вникула, приёмный буфер пуст), после
-        // ответа — FIN (socket.end), страховка от slow-body — destroy через 10 c
-        // (DoS-защита). Connection: close остаётся — клиент ждёт конца ответа.
-        req.removeAllListeners('data');
-        req.resume();
-        res.setHeader('Connection', 'close');
-        const kill = setTimeout(() => req.destroy(), 10000);
-        kill.unref();
-        let closed = false;
-        const closeAfterResponse = () => {
-          if (closed) return;
-          closed = true;
-          clearTimeout(kill);
-          const s = req.socket;
-          if (s && !s.destroyed) s.end();
-        };
-        res.on('finish', closeAfterResponse);
-        res.on('close', closeAfterResponse);
-        finish(null);
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      try { finish(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch { finish(undefined); }
-    });
-    req.on('error', () => finish(null));
-  });
-}
 
 const BRAND_FILES = {
   'enot-mascot.svg': 'image/svg+xml',
@@ -157,33 +103,6 @@ const OPERATOR_ASSETS = {
     files: { 'ru.mjs': 'text/javascript', 'en.mjs': 'text/javascript' },
   },
 };
-
-// RFC 9110: невалидный/чужой Range игнорируем (null → 200), валидный неудовлетворимый → {unsatisfiable} (416),
-// единственный диапазон `bytes=start-end` / `bytes=start-` / `bytes=-suffix` → {start,end} (206).
-function parseRange(header, size) {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header ?? '').trim());
-  if (!m || (m[1] === '' && m[2] === '')) return null;
-  let start; let end;
-  if (m[1] === '') {
-    const suffix = parseInt(m[2], 10);
-    if (suffix === 0) return { unsatisfiable: true };
-    start = Math.max(size - suffix, 0);
-    end = size - 1;
-  } else {
-    start = parseInt(m[1], 10);
-    end = m[2] === '' ? Number.POSITIVE_INFINITY : parseInt(m[2], 10);
-    if (end < start) return null; // last-byte-pos < first-byte-pos — byte-range-spec невалиден, игнорируем
-    if (end > size - 1) end = size - 1;
-  }
-  if (size === 0 || start >= size) return { unsatisfiable: true };
-  return { start, end };
-}
-
-function streamOut(stream, res) {
-  stream.on('error', () => res.destroy());
-  res.on('close', () => stream.destroy());
-  stream.pipe(res);
-}
 
 // ADR 0037 (Р11): что доступно админу, пока он не включил обязательную 2FA.
 const TOTP_SETUP_ALLOWED = new Set([
@@ -537,133 +456,6 @@ export function createServer(opts = {}) {
     return { hostWait, opWait, any: hostWait || opWait };
   }
 
-  // ---- файловый релей (v0.4.x): резервный канал, файлы хранятся TTL дней ----
-  const relayDir = cfg.relayDir ?? path.join(path.dirname(cfg.dbPath), 'relay');
-  fs.mkdirSync(relayDir, { recursive: true });
-  let relayInFlightBytes = 0;
-
-  function relayTotalBytes() {
-    return db.prepare('SELECT COALESCE(SUM(size), 0) AS total FROM relay_files').get().total;
-  }
-
-  // Загрузка в релей: оператор (Bearer) или хост утверждённого сеанса (hostToken).
-  // Тело — сырые байты стримом в файл (лимит relayMax); синхронный резерв
-  // relayInFlightBytes закрывает TOCTOU-гонку квоты при параллельных загрузках (0B-9/0B-10).
-  async function handleRelayUpload(req, res) {
-    const token = bearer(req);
-    if (!token) return err(res, 401, 'unauthorized', 'Требуется авторизация');
-    let actor = null;
-    const u = authUser(req);
-    if (u) {
-      if (adminTotpBlocked(u)) {
-        return err(res, 403, 'totp_setup_required', t('err.totp_setup_required', {}, pickLocale(req.headers['accept-language'])));
-      }
-      if (['admin', 'operator'].includes(u.role)) actor = u.id;
-    }
-    if (!actor) {
-      const nowIso = new Date().toISOString();
-      const hs = db.prepare(
-        "SELECT id, machine_id FROM sessions WHERE host_token_hash = ? AND state = 'approved' AND lease_expires_at > ?"
-      ).get(sha256(token), nowIso);
-      if (!hs) return err(res, 401, 'unauthorized', 'Требуется авторизация');
-      if (hs.machine_id) {
-        const mach = machinesStore.get(hs.machine_id);
-        if (!mach || mach.revoked_at) return err(res, 401, 'unauthorized', 'Требуется авторизация');
-      }
-      actor = `host:${hs.id}`;
-    }
-    if (!cfg.limits.relayUpload.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много загрузок');
-    const declaredRaw = req.headers['content-length'];
-    if (declaredRaw === undefined) return err(res, 411, 'length_required', 'Требуется Content-Length');
-    const declared = Number(declaredRaw);
-    if (!Number.isFinite(declared) || declared < 0) return err(res, 400, 'bad_request', 'Некорректный Content-Length');
-    if (declared > cfg.relayMax) return err(res, 413, 'too_large', `Файл больше ${Math.round(cfg.relayMax / 1048576)} МБ`);
-    const quotaLimit = cfg.relayMax * 10;
-    if (relayTotalBytes() + relayInFlightBytes + declared > quotaLimit) {
-      return err(res, 507, 'insufficient_storage', 'Хранилище релея переполнено — повторите позже');
-    }
-    relayInFlightBytes += declared;
-    let name;
-    try { name = sanitizeFileName(decodeURIComponent(String(req.headers['x-file-name'] ?? 'file'))) || 'file'; }
-    catch { name = 'file'; }
-    const id = `r-${crypto.randomBytes(12).toString('base64url')}`;
-    const dlToken = crypto.randomBytes(24).toString('base64url');
-    const filePath = path.join(relayDir, `${id}.bin`);
-    try {
-      const out = fs.createWriteStream(filePath);
-      let total = 0;
-      let aborted = false;
-      let failed = false;
-      let timedOut = false;
-      await new Promise((resolve) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(uploadTimer);
-          resolve();
-        };
-        const uploadTimer = setTimeout(() => {
-          timedOut = true;
-          req.removeAllListeners('data');
-          try { req.destroy(); } catch { /* уже закрыт */ }
-          try { out.destroy(); } catch { /* уже уничтожен */ }
-          try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
-          finish();
-        }, cfg.relayUploadTimeoutMs);
-        uploadTimer.unref?.();
-
-        req.on('data', (chunk) => {
-          total += chunk.length;
-          if (total > cfg.relayMax) {
-            aborted = true;
-            req.removeAllListeners('data');
-            try { out.destroy(); } catch { /* уже уничтожен */ }
-            try { req.destroy(); } catch { /* уже закрыт */ }
-            try { fs.unlinkSync(filePath); } catch { /* ещё не создан */ }
-            finish();
-            return;
-          }
-          if (!out.write(chunk)) {
-            req.pause();
-            out.once('drain', () => req.resume());
-          }
-        });
-        req.on('end', () => out.end());
-        req.on('aborted', () => { failed = true; try { out.destroy(); } catch { /* уже уничтожен */ } finish(); });
-        req.on('error', () => { failed = true; try { out.destroy(); } catch { /* уже уничтожен */ } finish(); });
-        out.on('error', () => {
-          failed = true;
-          try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
-          try { out.destroy(); } catch { /* уже уничтожен */ }
-          finish();
-        });
-        out.on('close', () => finish());
-      });
-      if (timedOut) {
-        try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
-        return err(res, 408, 'request_timeout', 'Превышено время загрузки файла');
-      }
-      if (aborted || failed || total === 0) {
-        try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
-        if (failed) return err(res, 507, 'write_failed', 'Не удалось записать файл на диск сервера');
-        return err(res, aborted ? 413 : 400, aborted ? 'too_large' : 'bad_request', aborted ? `Файл больше ${Math.round(cfg.relayMax / 1024 / 1024)} МБ` : 'Пустой файл');
-      }
-      if (relayTotalBytes() + total > quotaLimit) {
-        try { fs.unlinkSync(filePath); } catch { /* уже удалён */ }
-        return err(res, 507, 'insufficient_storage', 'Хранилище релея переполнено — повторите позже');
-      }
-      const expiresAt = new Date(cfg.nowMs() + cfg.relayTtlDays * 86_400_000).toISOString();
-      db.prepare(`INSERT INTO relay_files (id, name, size, path, token_hash, created_by, created_at, expires_at)
-                  VALUES (?,?,?,?,?,?,?,?)`)
-        .run(id, name, total, filePath, sha256(dlToken), actor, new Date(cfg.nowMs()).toISOString(), expiresAt);
-      const relayBase = String(cfg.publicUrl ?? '').replace(/\/+$/, '');
-      return ok(res, 201, { id, name, size: total, token: dlToken, expiresAt, url: `${relayBase}/api/v1/relay/${id}?token=${dlToken}` });
-    } finally {
-      relayInFlightBytes = Math.max(0, relayInFlightBytes - declared);
-    }
-  }
-
   function endSession(sessionId, reason) {
     const now = new Date().toISOString();
     const r = db.prepare(
@@ -993,21 +785,13 @@ export function createServer(opts = {}) {
     return s;
   }
 
-  // Доверенные прокси парсятся один раз на сервер; пустой список — не доверять никому
-  const trustedProxies = parseTrustedProxyList(cfg.trustedProxy);
-  const isTrustedProxy = (addr) => trustedProxies.some((entry) => addrTrusted(String(addr), entry));
-
-  function ip(req) {
-    const remote = req.socket.remoteAddress || 'unknown';
-    if (!trustedProxies.length || !isTrustedProxy(remote)) return remote;
-    // сокет держит доверенный прокси: берём из X-Forwarded-For последний
-    // незнакомый hop справа налево (доверенные прокси пропускаем)
-    const hops = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-    for (let i = hops.length - 1; i >= 0; i--) {
-      if (!isTrustedProxy(hops[i])) return hops[i];
-    }
-    return remote;
-  }
+  const ip = createIpResolver(cfg.trustedProxy, 'unknown');
+  const { handleRelayUpload, handleRelayDownload } = createRelayHandler({
+    db, cfg, machinesStore, authUser, adminTotpBlocked, ip, bearer,
+  });
+  const { tryHandleStatic } = createStaticHandler({
+    cfg, brandFiles: BRAND_FILES, operatorAssets: OPERATOR_ASSETS, guestHelpOn,
+  });
 
   function listParams(url) {
     const q = url.searchParams;
@@ -1050,32 +834,7 @@ export function createServer(opts = {}) {
     }
     m = p.match(/^\/relay\/([A-Za-z0-9_-]+)$/);
     if (m && req.method === 'GET') {
-      if (!cfg.limits.relayDownload.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много запросов');
-      const row = db.prepare('SELECT * FROM relay_files WHERE id = ?').get(m[1]);
-      const dlToken = String(url.searchParams.get('token') ?? '');
-      if (!row) return err(res, 404, 'not_found', 'Файл не найден или срок хранения истёк');
-      const given = Buffer.from(sha256(dlToken));
-      const expected = Buffer.from(row.token_hash);
-      if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
-        return err(res, 403, 'bad_token', 'Неверная ссылка');
-      }
-      if (cfg.relayTtlDays > 0 && row.expires_at <= new Date(cfg.nowMs()).toISOString()) {
-        return err(res, 410, 'gone', 'Срок хранения файла истёк');
-      }
-      if (!fs.existsSync(row.path)) return err(res, 410, 'gone', 'Срок хранения файла истёк');
-      res.writeHead(200, {
-        'content-type': 'application/octet-stream',
-        'content-length': row.size,
-        'content-disposition': `attachment; filename="${row.name.replace(/[^\w.-]/g, '_')}"`,
-      });
-      const stream = fs.createReadStream(row.path);
-      res.on('close', () => stream.destroy());
-      // файл мог удалиться sweep'ером между existsSync и open (TOCTOU), или
-      // путь — каталог: 'error' без слушателя ронял весь сервер (аудит 12.10, P2;
-      // парный /downloads-files это делает в streamOut — тут забыли)
-      stream.on('error', () => res.destroy());
-      stream.pipe(res);
-      return;
+      return handleRelayDownload(req, res, m[1], url);
     }
 
     // ---- health ----
@@ -2778,179 +2537,10 @@ export function createServer(opts = {}) {
       });
     }
 
-    // ---- pages / brand / downloads ----
-    if (p === '/' && req.method === 'GET' && !req.url.startsWith('/api')) {
-      res.writeHead(302, { Location: '/downloads' });
-      res.end();
-      return;
-    }
-    if (p === '/downloads' && req.method === 'GET' && !req.url.startsWith('/api')) {
-      const locale = pickLocale(req.headers['accept-language']);
-      const insecure = isInsecurePage(req, cfg.publicUrl);
-      return page(res, t('server.titleDownloads', {}, locale), downloadsHtml(distFiles(), cfg.version, locale, insecure, guestHelpOn()), locale);
-    }
-    if (p === '/downloads' && req.method === 'GET') {
-      return ok(res, 200, { items: distFiles() });
-    }
-    m = p.match(/^\/brand\/([^/]+)$/);
-    if (m && req.method === 'GET') {
-      let name;
-      try { name = decodeURIComponent(m[1]); } catch { name = ''; }
-      if (!Object.hasOwn(BRAND_FILES, name)) return err(res, 404, 'not_found', 'Файл не найден');
-      let data;
-      try { data = fs.readFileSync(new URL(`../assets/${name}`, import.meta.url)); }
-      catch { return err(res, 404, 'not_found', 'Файл не найден'); }
-      res.writeHead(200, {
-        'Content-Type': BRAND_FILES[name],
-        'Cache-Control': 'public, max-age=3600',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end(data);
-      return;
-    }
-    m = p.match(/^\/downloads-files\/([^/]+)$/);
-    if (m && (req.method === 'GET' || req.method === 'HEAD')) {
-      let name;
-      try { name = decodeURIComponent(m[1]); } catch { name = ''; }
-      if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) {
-        return err(res, 400, 'bad_request', 'Некорректное имя файла');
-      }
-      const file = distAllFiles().find((f) => f.name === name);
-      if (!file) return err(res, 404, 'not_found', 'Файл недоступен');
-      const fullPath = path.join(cfg.distDir, name);
-      const etag = `"${file.etag}"`;
-      const contentType = name.endsWith('.json')
-        ? 'application/json; charset=utf-8'
-        : name.endsWith('.yml')
-          ? 'text/yaml; charset=utf-8'
-          : 'application/octet-stream';
-      const base = {
-        'Content-Type': contentType,
-        ...(name.endsWith('.sh') ? { 'Content-Disposition': `attachment; filename="${name}"` } : {}),
-        'Accept-Ranges': 'bytes',
-        'Last-Modified': new Date(file.mtimeMs).toUTCString(),
-        'ETag': etag,
-        'X-Content-Type-Options': 'nosniff',
-      };
-      // качалка уже скачала эту версию — не перекачиваем гигабайты
-      if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ETag: etag });
-        return res.end();
-      }
-      const range = parseRange(req.headers.range, file.size);
-      if (range?.unsatisfiable) {
-        res.writeHead(416, { ...base, 'Content-Range': `bytes */${file.size}` });
-        return res.end();
-      }
-      if (range) {
-        res.writeHead(206, {
-          ...base,
-          'Content-Length': range.end - range.start + 1,
-          'Content-Range': `bytes ${range.start}-${range.end}/${file.size}`,
-        });
-        if (req.method === 'HEAD') return res.end();
-        return streamOut(fs.createReadStream(fullPath, { start: range.start, end: range.end }), res);
-      }
-      res.writeHead(200, { ...base, 'Content-Length': file.size });
-      if (req.method === 'HEAD') return res.end();
-      return streamOut(fs.createReadStream(fullPath), res);
-    }
-    if (p === '/invite' && req.method === 'GET' && !req.url.startsWith('/api')) {
-      const locale = pickLocale(req.headers['accept-language']);
-      const insecure = isInsecurePage(req, cfg.publicUrl);
-      return page(res, t('server.titleInvite', {}, locale), inviteHtml(cfg.version, locale, insecure), locale);
-    }
-
-    // ---- браузерный оператор (spec: истории 14–19) ----
-    m = p.match(/^\/(web|client\/lib|client\/renderer|client\/locales)\/([^/]+)$/);
-    if (m && req.method === 'GET' && !req.url.startsWith('/api')) {
-      const group = OPERATOR_ASSETS[m[1]];
-      let name;
-      try { name = decodeURIComponent(m[2]); } catch { name = ''; }
-      // только собственные ключи allowlist: «constructor», «__proto__» — не файлы (ревью 1.13)
-      const type = group && Object.hasOwn(group.files, name) ? group.files[name] : null;
-      if (typeof type !== 'string') return err(res, 404, 'not_found', 'Файл не найден');
-      let data;
-      try { data = fs.readFileSync(new URL(group.dir + name, import.meta.url)); }
-      catch { return err(res, 404, 'not_found', 'Файл не найден'); }
-      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
-      return res.end(data);
-    }
-    if (p === '/operator' && req.method === 'GET' && !req.url.startsWith('/api')) {
-      const locale = pickLocale(req.headers['accept-language']);
-      // Навигация браузера не шлёт Authorization: cookie выбирает только вариант
-      // страницы и хранит РОЛЬ, не токен (SEC-008) — bearer живёт в памяти страницы,
-      // а каждый /api и WS всё равно за RBAC.
-      const cookie = /(?:^|;\s*)enot_op=([^;]+)/.exec(req.headers.cookie ?? '');
-      let cookieRole = null;
-      if (cookie) { try { cookieRole = decodeURIComponent(cookie[1]); } catch { cookieRole = cookie[1]; } }
-      const opRole = user?.role ?? (['admin', 'operator', 'auditor'].includes(cookieRole) ? cookieRole : null);
-      // B6 этап 1: аудитор получает страницу (режим «только журнал»); данных
-      // страница не несёт, а /history и /audit проверяют роль сами.
-      const status = opRole === 'admin' || opRole === 'operator' || opRole === 'auditor' ? 200 : 401;
-      return operatorPage(res, status, locale, t('web.title', {}, locale), cfg.version, guestHelpOn());
-    }
+    // ---- pages / brand / downloads / operator (routes-relay-static.mjs, CS-6) ----
+    if (tryHandleStatic(req, res, p, user)) return;
 
     return err(res, 404, 'not_found', 'Маршрут не найден');
-  }
-
-  function distAllFiles() {
-    // Только разрешённые имена файлов из каталога сборок — никакие другие файлы проекта не отдаются.
-    // Пользовательские установщики (role: 'installer') показываются на /downloads;
-    // внутренние payloads, манифест и latest.yml (role: 'payload' | 'manifest' | 'feed')
-    // доступны по /api/v1/downloads-files/:name для онлайн-установщиков и updater (ADR 0043).
-    const installers = [
-      /^EnotDesk(?!.*-payload\.).*\.exe$/,
-      /^EnotDesk(?!.*-payload\.).*\.dmg$/,
-      /^EnotDesk(?!.*-payload\.).*\.sh$/,
-    ];
-    const payloads = [
-      /^EnotDesk-win-(?:x64|ia32)-payload\.exe$/,
-      /^EnotDesk-linux-(?:x64|arm64)-payload\.tar\.gz$/,
-    ];
-    const dir = cfg.distDir;
-    let names;
-    try { names = fs.readdirSync(dir); } catch { names = []; }
-    const out = [];
-    for (const n of names) {
-      let role = null;
-      if (installers.some((re) => re.test(n))) role = 'installer';
-      else if (payloads.some((re) => re.test(n))) role = 'payload';
-      else if (n === 'EnotDesk-install-manifest.json') role = 'manifest';
-      else if (n === 'latest.yml') role = 'feed';
-      if (!role) continue;
-      const platform = n.endsWith('.exe')
-        ? 'win32'
-        : n.endsWith('.sh') || n.includes('-linux-')
-          ? 'linux'
-          : n.endsWith('.dmg')
-            ? 'darwin'
-            : 'meta';
-      const arch = platform === 'meta'
-        ? null
-        : /universal|^EnotDesk-Setup\.exe$|^EnotDesk-linux-setup\.sh$/i.test(n)
-          ? 'universal'
-          : /ia32|i686|x32/i.test(n)
-            ? 'ia32'
-            : /arm64|aarch64/i.test(n)
-              ? 'arm64'
-              : 'x64';
-      let size = 0;
-      let mtimeMs = 0;
-      try {
-        const st = fs.statSync(path.join(dir, n));
-        size = st.size;
-        mtimeMs = st.mtimeMs;
-      } catch { /* исчез файл между readdir и stat */ }
-      // слабый ETag — файлы большие, считаем по метаданным, не по содержимому
-      const etag = crypto.createHash('sha256').update(`${n}:${size}:${Math.floor(mtimeMs)}`).digest('hex').slice(0, 16);
-      out.push({ platform, arch, role, name: n, url: `/api/v1/downloads-files/${encodeURIComponent(n)}`, size, mtimeMs, etag });
-    }
-    return out;
-  }
-
-  function distFiles() {
-    return distAllFiles().filter((f) => f.role === 'installer');
   }
 
   // ---- WS /signal ----

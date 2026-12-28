@@ -9,7 +9,8 @@ import { createSettingsStore } from './settings.mjs';
 import { createEmailChannel } from './email.mjs';
 import { createJoinStore, createJoinReporter, SESSION_ID_RE, SYSTEM_LOCALE } from './join.mjs';
 import { secretKeyBytes, decryptSecret } from '../server/totp.mjs';
-import { RateLimiter, parseTrustedProxyList, addrTrusted } from '../server/net-utils.mjs';
+import { RateLimiter, createIpResolver, err, ok, readRaw, readJson } from '../server/net-utils.mjs';
+import { createWidgetApiHandler } from './widget-api.mjs';
 import { t, pickLocale } from '../client/lib/i18n.mjs';
 import { consoleHtml, stubHtml, widgetHtml, joinHtml } from './pages.mjs';
 
@@ -36,73 +37,6 @@ const WS_QUEUE_MAX = 100; // сообщений в очереди на соке�
 const WS_BUFFERED_MAX = 256 * 1024;
 const CLAIM_TIMEOUT_MS = 5000; // авто-claim в EnotDesk
 const HOOK_BODY_MAX = 16 * 1024; // тело webhook-события
-
-// Копия server/app.mjs (readJson/err/ok, а также ip()/parseTrustedProxyList):
-// там модуль-приватные и не экспортируются, а server/ намеренно не трогаем.
-// Логика совпадает 1:1 — при изменении сервера синхронизировать вручную
-// (ревью 10.10: ip() разъехался с сервером — левый hop XFF вместо правохода,
-// что стоило обхода всех per-IP лимитов; правило теперь именует и его).
-function err(res, status, code, message) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ error: { code, message } }));
-}
-
-function ok(res, status, body) {
-  // no-store: API-ответы (сессии) не должны оседать в кешах
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify(body));
-}
-
-// Зеркало readJson из server/app.mjs (T01-ремонт): там модуль-приватные и не
-// экспортируются, а server/ намеренно не трогаем — третья копия паттерна слита
-// в один сырой читатель (readRaw), readJson — parse поверх него. Логика
-// совпадает 1:1 — при изменении сервера синхронизировать вручную.
-// readRaw: строка | null (тело больше maxBytes — 413, соединение рвётся после
-// ответа; подпись webhook-ов проверяется по этим точным байтам).
-function readRaw(req, res, maxBytes) {
-  return new Promise((resolve) => {
-    let size = 0; const chunks = [];
-    let done = false;
-    const finish = (v) => { if (!done) { done = true; resolve(v); } };
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > maxBytes) {
-        // 413 + Connection: close (зеркалит server/app.mjs, синхронизировать
-        // вручную). НЕ destroy сразу: на Windows RST от сокета с непрочитанным
-        // телом приходит раньше, чем клиент дочитает 413. Паттерн: discard
-        // (resume без data-слушателя), после ответа — FIN (socket.end),
-        // страховка от slow-body — destroy через 10 c.
-        req.removeAllListeners('data');
-        req.resume();
-        res.setHeader('Connection', 'close');
-        const kill = setTimeout(() => req.destroy(), 10000);
-        kill.unref();
-        let closed = false;
-        const closeAfterResponse = () => {
-          if (closed) return;
-          closed = true;
-          clearTimeout(kill);
-          const s = req.socket;
-          if (s && !s.destroyed) s.end();
-        };
-        res.on('finish', closeAfterResponse);
-        res.on('close', closeAfterResponse);
-        finish(null);
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => finish(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', () => finish(null));
-  });
-}
-
-// JSON-тело: parsed | undefined (не-JSON → 400 у вызывателя) | null (413)
-async function readJson(req, res, maxBytes) {
-  const raw = await readRaw(req, res, maxBytes);
-  if (raw === null) return null;
-  try { return JSON.parse(raw); } catch { return undefined; }
-}
 
 function cookieSid(req) {
   const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`).exec(req.headers.cookie ?? '');
@@ -157,23 +91,7 @@ export function createHub(opts = {}) {
     maxGuestSockets: opts.maxGuestSockets ?? 500, // глобальный лимит WS /ws/widget (0E-3)
     maxGuestSocketsPerIp: opts.maxGuestSocketsPerIp ?? 20, // per-IP лимит WS /ws/widget (0E-3)
   };
-  // ip() берёт X-Forwarded-For только от доверенных адресов сокета. Логика —
-  // зеркало server/app.mjs (правило readJson/err/ok распространяется и на
-  // ip()/parseTrustedProxyList: ревью 10.10 — первая версия брала ЛЕВЫЙ hop XFF,
-  // и клиент мог спуфом подставлять себе свежий «IP» на каждый запрос, обходя
-  // все per-IP лимиты хаба за Caddy). Правоход с пропуском доверенных: последний
-  // незнакомый hop — единственный, за который отвечает цепочка прокси.
-  const trustedProxyList = parseTrustedProxyList(cfg.trustedProxy);
-  const isTrustedProxy = (addr) => trustedProxyList.some((entry) => addrTrusted(String(addr), entry));
-  function ip(req) {
-    const socketAddr = req.socket.remoteAddress || '';
-    if (!trustedProxyList.length || !isTrustedProxy(socketAddr)) return socketAddr;
-    const hops = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-    for (let i = hops.length - 1; i >= 0; i--) {
-      if (!isTrustedProxy(hops[i])) return hops[i];
-    }
-    return socketAddr;
-  }
+  const ip = createIpResolver(cfg.trustedProxy, '');
   const secureCookie = cfg.publicUrl.startsWith('https:');
 
   // Cookie visitor_id: Path=/ — иначе (Path=/w) она не матчится с /ws/widget
@@ -950,118 +868,11 @@ export function createHub(opts = {}) {
     return VISITOR_RE.test(id) ? id : null;
   }
 
-  async function handleWidgetApi(req, res, url) {
-    if (!widgetCors(req, res)) return err(res, 403, 'cors_denied', 'Origin не разрешён для виджета');
-    const p = url.pathname;
-    const method = req.method;
-    // лимит на запись до чтения тела — дешёвый отказ раньше работы (ревью 10.10);
-    // GET-ветки гостевого API тоже лимитятся (аудит 12.10 P3: чтения были без лимита)
-    if (!limits.widgetApi.take(`ip:${ip(req)}`)) {
-      return err(res, 429, 'rate_limited', 'Слишком много запросов, попробуйте позже');
-    }
-
-    if (p === '/api/hub/widget/settings' && method === 'GET') {
-      const s = settings.getWidget();
-      return ok(res, 200, { settings: { consentRequired: s.consentRequired, policyUrl: s.policyUrl } });
-    }
-
-    if (p === '/api/hub/widget/presence' && method === 'GET') {
-      return ok(res, 200, { presence: widgetPresence() });
-    }
-
-    let body = null;
-    if (method === 'POST') {
-      body = await readJson(req, res, THREADS_BODY_MAX);
-      if (!body || typeof body !== 'object') return err(res, body === null ? 413 : 400, 'bad_request', 'Некорректный запрос');
-    }
-
-    if (p === '/api/hub/widget/create' && method === 'POST') {
-      const visitorId = visitorIdOf(body);
-      if (!visitorId) return err(res, 400, 'bad_request', 'Некорректный visitorId');
-      const name = body.name === undefined || body.name === '' ? '' : sanitizeText(body.name, 120);
-      const email = body.email === undefined || body.email === '' ? '' : sanitizeEmail(body.email);
-      if (body.name !== undefined && body.name !== '' && !name) return err(res, 400, 'bad_request', 'Некорректное имя');
-      if (body.email !== undefined && body.email !== '' && !email) return err(res, 400, 'bad_request', 'Некорректный email');
-      ensureGuestContact({ visitorId, name, email, consented: body.consent === true });
-      return ok(res, 201, { ok: true, visitorId });
-    }
-
-    if (p === '/api/hub/widget/append' && method === 'POST') {
-      const visitorId = visitorIdOf(body);
-      if (!visitorId) return err(res, 400, 'bad_request', 'Некорректный visitorId');
-      const r = guestAppend({
-        visitorId,
-        profile: { name: body.name, email: body.email },
-        consented: body.consent === true,
-        text: body.text,
-      });
-      if (r.error === 'consent_required') return err(res, 403, 'consent_required', 'Нужно согласие на обработку данных');
-      if (r.error) return err(res, 400, 'bad_request', 'Некорректное сообщение');
-      return ok(res, 201, { thread: r.thread, message: r.message });
-    }
-
-    if (p === '/api/hub/widget/list' && method === 'GET') {
-      const visitorId = visitorIdOf({ visitorId: url.searchParams.get('visitorId') ?? '' });
-      if (!visitorId) return err(res, 400, 'bad_request', 'Некорректный visitorId');
-      const contact = threads.getContactByVisitor(visitorId);
-      // 0E-8: виджету доступны только его чат-треды, никогда email/manual.
-      const items = contact ? threads.listContactThreads(contact.id, 20, { channel: 'chat' }) : [];
-      let thread = null;
-      let messages = [];
-      const wantId = (url.searchParams.get('threadId') ?? '').slice(0, 64);
-      const detail = wantId && items.find((th) => th.id === wantId);
-      if (detail) {
-        thread = detail;
-        messages = guestHistory(detail.id);
-      }
-      return ok(res, 200, { threads: items, thread, messages });
-    }
-
-    if (p === '/api/hub/widget/rating' && method === 'POST') {
-      const visitorId = visitorIdOf(body);
-      const threadId = typeof body.threadId === 'string' ? body.threadId.slice(0, 64) : '';
-      const rating = body.rating;
-      if (!visitorId || !threadId) return err(res, 400, 'bad_request', 'Некорректный запрос');
-      if (!Number.isInteger(rating) || rating < 1 || rating > 5) return err(res, 400, 'bad_request', 'Оценка — целое 1..5');
-      const found = threads.getThreadMeta(threadId);
-      if (!found) return err(res, 404, 'not_found', 'Обращение не найдено');
-      if (found.channel !== 'chat' || found.contact?.visitorId !== visitorId) return err(res, 403, 'forbidden', 'Обращение не ваше');
-      if (found.status !== 'resolved') return err(res, 409, 'not_resolved', 'Оценить можно завершённый чат');
-      const updated = threads.setRating(threadId, rating);
-      if (!updated) return err(res, 404, 'not_found', 'Обращение не найдено');
-      return ok(res, 200, { thread: updated });
-    }
-
-    if (p === '/api/hub/widget/offline' && method === 'POST') {
-      // 0E-3: offline-форма уважает consentRequired, как и чат.
-      if (settings.getWidget().consentRequired && body.consent !== true) {
-        return err(res, 400, 'consent_required', 'Нужно согласие на обработку данных');
-      }
-      const email = sanitizeEmail(body.email);
-      const subject = sanitizeText(body.subject, 200);
-      const text = sanitizeText(body.text, 8000);
-      if (!email) return err(res, 400, 'bad_request', 'Нужен корректный email');
-      if (!subject) return err(res, 400, 'bad_request', 'Нужна тема обращения');
-      if (!text) return err(res, 400, 'bad_request', 'Нужно сообщение');
-      const name = body.name === undefined || body.name === '' ? '' : sanitizeText(body.name, 120);
-      if (body.name !== undefined && body.name !== '' && !name) return err(res, 400, 'bad_request', 'Некорректное имя');
-      let visitorId = visitorIdOf(body);
-      if (!visitorId) visitorId = newVisitorId();
-      ensureGuestContact({ visitorId, name, email, consented: body.consent === true });
-      const thread = threads.createThread({
-        channel: 'email',
-        subject,
-        contact: { visitorId, email, name },
-        firstMessage: { author: 'contact', body: text },
-        allowEmailMerge: false,
-      });
-      if (!thread) return err(res, 400, 'bad_request', 'Не удалось создать обращение');
-      broadcastConsole({ type: 'new-message', thread, message: threads.recentGuestMessages(thread.id, 1).at(-1) });
-      return ok(res, 201, { thread, visitorId });
-    }
-
-    return err(res, 404, 'not_found', 'Маршрут не найден');
-  }
+  const handleWidgetApi = createWidgetApiHandler({
+    settings, threads, limits, ip, widgetCors, widgetPresence,
+    visitorIdOf, newVisitorId, ensureGuestContact, guestAppend,
+    guestHistory, broadcastConsole, bodyMax: THREADS_BODY_MAX,
+  });
 
   // ---- one-click: репорт клиента и webhook-приём (T05) ----
 

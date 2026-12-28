@@ -81,3 +81,74 @@ export function addrTrusted(addr, entry) {
   const mask = (0xFFFFFFFF << (32 - len)) >>> 0;
   return (ai & mask) === (bi & mask);
 }
+
+// ---- Общие HTTP-утилиты для server и hub (CS-6, ADR 0047) ----
+
+export function createIpResolver(trustedProxy, fallback = 'unknown') {
+  const list = parseTrustedProxyList(trustedProxy);
+  const isTrusted = (addr) => list.some((entry) => addrTrusted(String(addr), entry));
+  return function ip(req) {
+    const remote = req.socket.remoteAddress || fallback;
+    if (!list.length || !isTrusted(remote)) return remote;
+    // Правоход по X-Forwarded-For с пропуском доверенных прокси: последний
+    // незнакомый hop — единственный, за который отвечает цепочка прокси.
+    const hops = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (!isTrusted(hops[i])) return hops[i];
+    }
+    return remote;
+  };
+}
+
+export function err(res, status, code, message) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ error: { code, message } }));
+}
+
+export function ok(res, status, body) {
+  // no-store: API-ответы (токены, сессии) не должны оседать в кешах
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+// readRaw: строка | null (тело > maxBytes — 413 с discard-режимом и FIN после
+// ответа, без RST на Windows и со страховкой destroy через 10 с от slow-body).
+export function readRaw(req, res, maxBytes) {
+  return new Promise((resolve) => {
+    let size = 0; const chunks = [];
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        req.removeAllListeners('data');
+        req.resume();
+        res.setHeader('Connection', 'close');
+        const kill = setTimeout(() => req.destroy(), 10000);
+        kill.unref();
+        let closed = false;
+        const closeAfterResponse = () => {
+          if (closed) return;
+          closed = true;
+          clearTimeout(kill);
+          const s = req.socket;
+          if (s && !s.destroyed) s.end();
+        };
+        res.on('finish', closeAfterResponse);
+        res.on('close', closeAfterResponse);
+        finish(null);
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => finish(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', () => finish(null));
+  });
+}
+
+// JSON-тело: parsed | undefined (не-JSON → 400 у вызывателя) | null (413)
+export async function readJson(req, res, maxBytes) {
+  const raw = await readRaw(req, res, maxBytes);
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return undefined; }
+}
