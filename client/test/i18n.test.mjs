@@ -25,10 +25,17 @@ test('t: неизвестный ключ или локаль не роняют �
 });
 
 test('initLocale: сохранённый выбор сильнее системы, неизвестная локаль — фолбэк en', () => {
-  assert.equal(initLocale('ru'), 'ru');
-  assert.equal(getLocale(), 'ru');
-  assert.equal(initLocale('fr'), 'en');
-  setLocale('en');
+  const realDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'de-DE' }, configurable: true });
+  try {
+    assert.equal(initLocale('ru'), 'ru');
+    assert.equal(getLocale(), 'ru');
+    assert.equal(initLocale('fr'), 'en');
+  } finally {
+    if (realDescriptor) Object.defineProperty(globalThis, 'navigator', realDescriptor);
+    else delete globalThis.navigator;
+    setLocale('en');
+  }
 });
 
 test('initLocale: без сохранения следует системной локали (stub), неизвестная система — фолбэк en', () => {

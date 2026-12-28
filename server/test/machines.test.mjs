@@ -1238,11 +1238,15 @@ test('machines API: favorite POST/DELETE за RBAC; claim ставит lastClaim
 
 // F3 (ревью 11.12): «недавние сверху» по всей таблице, а не по текущей странице
 test('machines: sort=recent ставит недавно клеймленную машину выше страницы created_at', async (t) => {
-  const { base, admin } = await setup(t);
+  const { base, admin, inst } = await setup(t);
   const ids = [];
-  for (const name of ['А-первая', 'Б-вторая', 'В-третья']) {
+  const baseTs = Date.now();
+  for (const [idx, name] of ['А-первая', 'Б-вторая', 'В-третья'].entries()) {
     const { created } = await onboardAndRegister(base, admin, { name });
     ids.push(created.machine.id);
+    // Явно разносим created_at: на Windows разрешение Date.now() ~15 мс, одинаковые метки сортируются по UUID.
+    inst.db.prepare('UPDATE machines SET created_at = ? WHERE id = ?')
+      .run(new Date(baseTs - (30 - idx * 10) * 1000).toISOString(), created.machine.id);
   }
   // клеймим только последнюю по created_at (В): при limit=2 она не входит
   // в первую страницу списка created_at, который раньше и сортировался
