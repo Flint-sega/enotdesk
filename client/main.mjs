@@ -2,7 +2,7 @@
 // ворота нативного ввода по реальному WS-состоянию, выбор источника захвата.
 // Рендереру доступен только context-isolated мост window.enot (preload.cjs).
 
-import { app, BrowserWindow, ipcMain, session, desktopCapturer, screen, clipboard, systemPreferences, Menu, dialog, Notification, powerSaveBlocker, safeStorage, shell, nativeTheme } from 'electron';
+import { app, BrowserWindow, ipcMain, session, desktopCapturer, screen, clipboard, systemPreferences, Menu, Tray, nativeImage, dialog, Notification, powerSaveBlocker, safeStorage, shell, nativeTheme } from 'electron';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -25,7 +25,8 @@ import { normalizeServerUrl } from './lib/server-url.mjs';
 import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
 import { safeCode, resolveInstallSource, installWorkRoot, runElevatedAgentInstall, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
 import { parseJoinLink, reportJoin, joinServerDecision } from './lib/join.mjs';
-import { parseInviteLink } from './lib/invite-link.mjs';
+import { parseInviteLink, parseGuestDeepLink } from './lib/invite-link.mjs';
+import { buildTrayState } from './lib/tray-state.mjs';
 import { createAgent, createAgentApi, createIceServersFetcher } from './lib/agent.mjs';
 import { createAgentInputSink } from './lib/agent-input.mjs';
 import { createBridgeRelay, BRIDGE_IPC } from './agent-bridge/relay.mjs';
@@ -229,6 +230,10 @@ const BRIDGE_CAPTURE = (process.platform === 'linux' || process.platform === 'da
 
 let win = null;
 let settingsPath = null;
+const VALID_ACCESS_MODES = new Set(['password_or_confirm', 'confirm_always', 'password_only']);
+let appTray = null;
+let trayUiState = { hostState: 'idle', acceptEnabled: true };
+
 let settings = {
   serverUrl: DEFAULT_SERVER_URL,
   allowInsecureHttp: false,
@@ -237,7 +242,8 @@ let settings = {
   hostId: null,
   hostSecret: null,
   callerName: '',
-  allowIdOnly: false,
+  accessMode: 'password_or_confirm',
+  allowIdOnly: true,
   recentConnections: [],
 };
 function effectiveTheme() {
@@ -303,6 +309,7 @@ if (PROTOCOL_REGISTERED) {
 let pendingRawJoin = null;
 let pendingJoin = null;
 let pendingInviteToken = null; // строка-токен из parseInviteLink — ждёт загрузки окна
+let pendingGuestLink = null;   // { server, invite, link } из parseGuestDeepLink (Волна 1)
 let winLoaded = false;
 
 function applyInviteLink(raw) {
@@ -419,8 +426,42 @@ function flushPendingInvite() {
   void openOperatorWindow({ inviteToken: token });
 }
 
+function applyGuestDeepLink(raw) {
+  if (AGENT) return false;
+  const parsed = parseGuestDeepLink(raw);
+  if (!parsed) return false;
+  if (firstRun()) {
+    bootLog.write('guest', 'enotdesk://guest проигнорирован: не завершён первый запуск');
+    return false;
+  }
+  const decision = joinServerDecision({ linkServer: parsed.server, currentServer: settings.serverUrl });
+  const deliver = () => {
+    const link = `${parsed.server}/operator#guest=${parsed.invite}`;
+    pendingGuestLink = { server: parsed.server, invite: parsed.invite, link };
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    flushPendingGuest();
+  };
+  if (decision !== 'same') {
+    void confirmJoinServer(parsed, decision).then((yes) => { if (yes) deliver(); });
+    return true;
+  }
+  deliver();
+  return true;
+}
+
+function flushPendingGuest() {
+  if (!pendingGuestLink || !win || win.isDestroyed() || !winLoaded) return;
+  sendToRenderer('enot:guest-link', pendingGuestLink);
+  pendingGuestLink = null;
+}
+
 function flushPendingJoin() {
   flushPendingInvite(); // invite-ссылка едет в тот же did-finish-load
+  flushPendingGuest();
   if (!pendingJoin || !win || win.isDestroyed() || !winLoaded) return;
   sendToRenderer('enot:onJoinStart', pendingJoin);
   pendingJoin = null;
@@ -430,9 +471,8 @@ function processPendingJoinLink() {
   if (!pendingRawJoin || !app.isReady()) return;
   const raw = pendingRawJoin;
   pendingRawJoin = null;
-  // macOS open-url приносит и join, и invite (enotdesk://invite#…): раньше
-  // invite отбрасывался parseJoinLink'ом (ревью GLM-5.3)
-  if (!applyJoinLink(raw)) applyInviteLink(raw);
+  // macOS open-url приносит join, invite и guest (enotdesk://guest?…)
+  if (!applyJoinLink(raw) && !applyGuestDeepLink(raw)) applyInviteLink(raw);
 }
 
 app.on('second-instance', (_event, argv) => {
@@ -443,9 +483,9 @@ app.on('second-instance', (_event, argv) => {
       win.focus();
     }
   }
-  // Повторный запуск с join/invite-ссылкой (win/linux) доставляется первому инстансу
-  const link = (argv ?? []).find((a) => typeof a === 'string' && (parseJoinLink(a) || parseInviteLink(a)));
-  if (link && !applyJoinLink(link) && !applyInviteLink(link)) {
+  // Повторный запуск с join/guest/invite-ссылкой (win/linux) доставляется первому инстансу
+  const link = (argv ?? []).find((a) => typeof a === 'string' && (parseJoinLink(a) || parseGuestDeepLink(a) || parseInviteLink(a)));
+  if (link && !applyJoinLink(link) && !applyGuestDeepLink(link) && !applyInviteLink(link)) {
     console.log('[enotdesk] получена некорректная ссылка — проигнорирована');
   }
 });
@@ -460,19 +500,24 @@ app.on('open-url', (event, url) => {
 
 // win/linux: ссылка в argv первого запуска (применяется после ready)
 const STARTUP_JOIN_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseJoinLink(a)) ?? null;
+const STARTUP_GUEST_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseGuestDeepLink(a)) ?? null;
 const STARTUP_INVITE_LINK = process.argv.slice(1).find((a) => typeof a === 'string' && parseInviteLink(a)) ?? null;
 
 // Токены и hostSecret живут только здесь (main). Рендереру не возвращаются.
-// 0C-1 + 0B-2: для join-ссылки autoApprovePassword всегда false (явное согласие);
-// hostSecret и previousHostToken защищают закреплённый hostId от чужого supersede.
-const hostCredentials = () => ({
-  hostId: settings.hostId,
-  ...(settings.hostSecret ? { hostSecret: settings.hostSecret } : {}),
-  ...(lastHostToken ? { previousHostToken: lastHostToken } : {}),
-  password: helpPassword,
-  allowIdOnly: false,
-  autoApprovePassword: !nextSessionForJoin,
-});
+// 0C-1 + 0B-2 + Волна 1: для join-ссылки всегда confirm_always (autoApprovePassword: false);
+// для обычного сеанса — выбранный пользователем accessMode (по умолчанию password_or_confirm).
+const hostCredentials = () => {
+  const effectiveMode = nextSessionForJoin ? 'confirm_always' : settings.accessMode;
+  return {
+    hostId: settings.hostId,
+    ...(settings.hostSecret ? { hostSecret: settings.hostSecret } : {}),
+    ...(lastHostToken ? { previousHostToken: lastHostToken } : {}),
+    password: helpPassword,
+    accessMode: effectiveMode,
+    allowIdOnly: effectiveMode !== 'password_only',
+    autoApprovePassword: !nextSessionForJoin && effectiveMode !== 'confirm_always',
+  };
+};
 const makeApi = () => createApi({ baseUrl: settings.serverUrl, hostCredentials });
 let api = makeApi();
 const keepAwake = createKeepAwake();
@@ -547,7 +592,8 @@ function loadSettings() {
       settings.hostSecret = raw.hostSecret;
     }
     settings.callerName = sanitizeCallerName(raw.callerName);
-    settings.allowIdOnly = false;
+    settings.accessMode = VALID_ACCESS_MODES.has(raw.accessMode) ? raw.accessMode : 'password_or_confirm';
+    settings.allowIdOnly = settings.accessMode !== 'password_only';
     if (Array.isArray(raw.recentConnections)) {
       settings.recentConnections = raw.recentConnections
         .filter((r) => r && typeof r === 'object' && typeof r.id === 'string' && r.id.length <= 64 && ['id', 'link', 'machine'].includes(r.kind))
@@ -2115,11 +2161,14 @@ async function connectDirect(payload = {}) {
   if (kind === 'guest-id') {
     const hostId = normalizeHostId(String(payload.hostId ?? ''));
     if (!hostId) return { ok: false, code: 'bad_host_id' };
-    const password = typeof payload.password === 'string' && payload.password ? payload.password : '';
-    if (!password) return { ok: false, code: 'password_required' };
+    const password = typeof payload.password === 'string' ? payload.password : '';
     const callerName = sanitizeCallerName(payload.callerName ?? settings.callerName) || undefined;
     const r = await serverJson('POST', '/guest/claim-id', {
-      body: { hostId, password, ...(callerName ? { callerName } : {}) },
+      body: {
+        hostId,
+        ...(password ? { password } : {}),
+        ...(callerName ? { callerName } : {}),
+      },
     });
     if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId || !r.body?.token) {
       return { ok: false, status: r.status, code: r.code ?? 'bad_request', message: r.message };
@@ -2146,11 +2195,10 @@ async function connectDirect(payload = {}) {
     const hostId = normalizeHostId(String(payload.hostId ?? '')) || String(payload.hostId ?? '').trim();
     if (!hostId || hostId.length > 64) return { ok: false, code: 'bad_host_id' };
     const password = typeof payload.password === 'string' ? payload.password : '';
-    if (!password) return { ok: false, code: 'password_required' };
     const contactId = typeof payload.contactId === 'string' && payload.contactId ? payload.contactId : undefined;
     const r = await serverJson('POST', `/sessions/${encodeURIComponent(hostId)}/claim`, {
       token: desktopAuth.token,
-      body: { password, ...(contactId ? { contactId } : {}) },
+      body: { ...(password ? { password } : {}), ...(contactId ? { contactId } : {}) },
     });
     if (r.status === 401) { setDesktopAuth(null); return { ok: false, status: 401, code: 'unauthorized' }; }
     if (r.status !== 201 || !r.body?.sessionId || !r.body?.claimId) {
@@ -2269,8 +2317,9 @@ function registerIpc() {
       theme: effectiveTheme(),
       hostId: settings.hostId,
       callerName: settings.callerName,
-      allowIdOnly: false,
-      autoApprovePassword: true,
+      accessMode: settings.accessMode,
+      allowIdOnly: settings.accessMode !== 'password_only',
+      autoApprovePassword: settings.accessMode !== 'confirm_always',
       recentConnections: settings.recentConnections ?? [],
       firstRun: firstRun(),
       smoke: SMOKE,
@@ -2423,18 +2472,28 @@ function registerIpc() {
   });
   ipcMain.handle('enot:updateSessionPolicy', async (e, payload = {}) => {
     guard(e);
-    if (payload?.allowIdOnly === true) {
-      return { ok: false, status: 400, code: 'id_only_unsupported', message: 'ID-only access without password is disabled' };
+    let nextMode = settings.accessMode;
+    let modeChanged = false;
+    if (payload?.accessMode !== undefined) {
+      if (typeof payload.accessMode !== 'string' || !VALID_ACCESS_MODES.has(payload.accessMode)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'Invalid access mode' };
+      }
+      nextMode = payload.accessMode;
+      modeChanged = true;
+    } else if (typeof payload?.allowIdOnly === 'boolean') {
+      nextMode = payload.allowIdOnly ? 'password_or_confirm' : 'password_only';
+      modeChanged = true;
     }
     const rotatePassword = payload?.rotatePassword === true;
     const candidatePassword = rotatePassword ? launchPassword() : null;
-    // Сначала подтверждаем ротацию на сервере (ревью P2-5: без тихого расхождения при сбое)
-    if (api?.hostSessionId && api?.hostToken && candidatePassword) {
+    // Сначала подтверждаем смену режима / ротацию на сервере (без тихого расхождения при сбое)
+    if (api?.hostSessionId && api?.hostToken && (candidatePassword || modeChanged)) {
       let r;
       try {
         r = await api.request('session.policy', {
           sessionId: api.hostSessionId,
-          password: candidatePassword,
+          ...(modeChanged ? { accessMode: nextMode } : {}),
+          ...(candidatePassword ? { password: candidatePassword } : {}),
         });
       } catch (err) {
         return { ok: false, code: 'server-unreachable', message: String(err?.message ?? err) };
@@ -2443,12 +2502,26 @@ function registerIpc() {
         return { ok: false, status: r.status, code: r.body?.error?.code ?? 'fail', message: r.body?.error?.message };
       }
     }
+    if (modeChanged) {
+      settings.accessMode = nextMode;
+      settings.allowIdOnly = nextMode !== 'password_only';
+      saveSettings();
+    }
     if (candidatePassword) helpPassword = candidatePassword;
     return {
       ok: true,
-      allowIdOnly: false,
+      accessMode: settings.accessMode,
+      allowIdOnly: settings.accessMode !== 'password_only',
+      autoApprovePassword: settings.accessMode !== 'confirm_always',
       ...(candidatePassword ? { password: candidatePassword } : {}),
     };
+  });
+  ipcMain.handle('enot:hostUiState', (e, payload = {}) => {
+    guard(e);
+    if (typeof payload?.hostState === 'string') trayUiState.hostState = payload.hostState;
+    if (typeof payload?.acceptEnabled === 'boolean') trayUiState.acceptEnabled = payload.acceptEnabled;
+    refreshTray();
+    return { ok: true };
   });
   ipcMain.handle('enot:setCallerName', (e, name) => {
     guard(e);
@@ -2670,6 +2743,7 @@ function registerIpc() {
     settings.locale = locale;
     setLocale(locale); // словарные строки main держатся в одном языке с интерфейсом
     const saved = saveSettings();
+    refreshTray();
     return { ...saved, locale: settings.locale };
   });
 
@@ -2708,16 +2782,12 @@ function registerIpc() {
   // install-скрипт (чистый генератор — client/lib/agent-install.mjs, тесты
   // agent-install.test.mjs), ждёт и разбирает журнал. Только упакованное
   // приложение, только Windows.
-  ipcMain.handle('enot:installAgentService', async (e, payload = {}) => {
-    guard(e);
+  async function installAgentServiceByCode(rawCode) {
     if (process.platform !== 'win32' || !app.isPackaged) return { ok: false, reason: 'unsupported' };
-    const code = safeCode(payload?.code);
+    const code = safeCode(rawCode);
     if (!code) return { ok: false, reason: 'bad-code' };
     const src = resolveInstallSource({ execPath: process.execPath, portableFile: process.env.PORTABLE_EXECUTABLE_FILE ?? '' });
     if (!src) return { ok: false, reason: 'unsupported' };
-    // Отдельный временный каталог: предсказуемые имена в общем %TEMP% —
-    // конфликт двух установок и окно TOCTOU (ревью ADR 0029 P2-1).
-    // ASCII-путь: с кириллицей в имени пользователя cmd не находил свои файлы (ревью 1.13)
     const workRoot = installWorkRoot({ tempDir: app.getPath('temp'), systemRoot: process.env.SystemRoot });
     const work = fs.mkdtempSync(path.join(workRoot, 'enot-install-'));
     const jobPath = path.join(work, 'job.json');
@@ -2738,9 +2808,6 @@ function registerIpc() {
       const stdAppExe = `${programFiles}\\EnotDesk\\EnotDesk.exe`;
       let elevatedExe = src.mode === 'local' ? src.appExe : stdAppExe;
       if (src.mode === 'download') {
-        // P1-6: никогда не повышаем портативный process.execPath из user-writable %TEMP%.
-        // Если установленная копия в Program Files ещё отсутствует, сначала ставим
-        // верифицированный EnotDesk-Setup.exe (/S), затем повышаем уже %ProgramFiles%\EnotDesk\EnotDesk.exe.
         if (!fs.existsSync(stdAppExe)) {
           if (!src.setupUrl) return { ok: false, reason: 'unsupported' };
           const sumsUrl = src.setupUrl.replace(/EnotDesk-Setup\.exe$/, 'checksums-sha256.txt');
@@ -2788,6 +2855,31 @@ function registerIpc() {
     } finally {
       try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* уже нет */ }
     }
+  }
+
+  ipcMain.handle('enot:installAgentService', async (e, payload = {}) => {
+    guard(e);
+    return installAgentServiceByCode(payload?.code);
+  });
+
+  // Волна 1: 1-клик постоянный доступ дома (создание личной машины + безопасная установка службы)
+  ipcMain.handle('enot:setupHomeAgent', async (e) => {
+    guard(e);
+    if (process.platform !== 'win32' || !app.isPackaged) return { ok: false, reason: 'unsupported' };
+    const urls = operatorWindowUrls(settings.serverUrl);
+    if (!urls || !desktopAuth?.token || desktopAuth.origin !== urls.origin || desktopAuth.user?.role !== 'admin') {
+      return { ok: false, reason: 'admin-required' };
+    }
+    const name = String(os.hostname() || 'My PC').trim().slice(0, 60) || 'My PC';
+    const created = await serverJson('POST', '/machines', {
+      token: desktopAuth.token,
+      body: { name, group: '', reasonOptional: true },
+    });
+    if (created.status === 401) { setDesktopAuth(null); return { ok: false, reason: 'admin-required' }; }
+    if (created.status !== 201 || !created.body?.code) {
+      return { ok: false, reason: 'create-failed', log: created.message || `HTTP ${created.status}` };
+    }
+    return installAgentServiceByCode(created.body.code);
   });
 
   ipcMain.handle('enot:request', async (e, operation, payload) => {
@@ -3877,12 +3969,77 @@ app.on('window-all-closed', () => {
     ? Promise.race([startHostRevoke(), new Promise((resolve) => setTimeout(resolve, 1200))])
     : Promise.resolve();
   revokeDone.then(() => {
+    try { appTray?.destroy(); appTray = null; } catch { /* ignore */ }
     app.quit();
     setTimeout(() => {
       try { app.exit(0); } catch { /* уже мёртв */ }
     }, 5000).unref();
   });
 });
+
+function refreshTray() {
+  if (!appTray || appTray.isDestroyed?.()) return;
+  try {
+    const model = buildTrayState({
+      hostState: trayUiState.hostState,
+      hostId: settings.hostId || '',
+      acceptEnabled: trayUiState.acceptEnabled,
+    });
+    appTray.setToolTip(model.tooltip);
+    const tpl = model.items.map((item) => {
+      if (item.type === 'separator') return { type: 'separator' };
+      const base = { label: item.label, enabled: item.enabled !== false };
+      if (item.id === 'show') {
+        return {
+          ...base,
+          click: () => {
+            if (win && !win.isDestroyed()) {
+              if (win.isMinimized()) win.restore();
+              win.show();
+              win.focus();
+            }
+          },
+        };
+      }
+      if (item.id === 'copy-id') {
+        return { ...base, click: () => { if (settings.hostId) clipboard.writeText(settings.hostId); } };
+      }
+      if (item.id === 'toggle-accept') {
+        return { ...base, click: () => sendToRenderer('enot:tray-action', { action: 'toggle-accept' }) };
+      }
+      if (item.id === 'restart') {
+        return { ...base, click: () => sendToRenderer('enot:tray-action', { action: 'restart' }) };
+      }
+      if (item.id === 'quit') {
+        return { ...base, click: () => { app.quit(); } };
+      }
+      return base;
+    });
+    appTray.setContextMenu(Menu.buildFromTemplate(tpl));
+  } catch { /* трей не критичен на headless/минимальных окружениях */ }
+}
+
+function initTray() {
+  if (SMOKE || AGENT || appTray) return;
+  try {
+    const iconPath = path.join(import.meta.dirname, '..', 'assets', 'icon.png');
+    if (!fs.existsSync(iconPath)) return;
+    let img = nativeImage.createFromPath(iconPath);
+    if (img.isEmpty()) return;
+    img = img.resize({ width: process.platform === 'darwin' ? 18 : 24, height: process.platform === 'darwin' ? 18 : 24 });
+    appTray = new Tray(img);
+    appTray.on('click', () => {
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
+    });
+    refreshTray();
+  } catch {
+    appTray = null;
+  }
+}
 
 app.whenReady().then(() => {
   bootMarks.ready = Math.round(performance.now());
@@ -3923,6 +4080,7 @@ app.whenReady().then(() => {
   // Join-ссылка, пришедшая до ready (mac open-url / win-linux argv, R04):
   // применяем после loadSettings — настройки и api уже готовы
   if (STARTUP_JOIN_LINK) pendingRawJoin = STARTUP_JOIN_LINK;
+  else if (STARTUP_GUEST_LINK) pendingRawJoin = STARTUP_GUEST_LINK;
   if (STARTUP_INVITE_LINK) pendingInviteToken = parseInviteLink(STARTUP_INVITE_LINK).token;
   processPendingJoinLink();
   if (AGENT) {
@@ -3932,6 +4090,7 @@ app.whenReady().then(() => {
   }
   registerIpc();
   createWindow();
+  initTray();
   // Hotplug мониторов (ADR 0044): обновляем кэш источников, границы оверлея и список дисплеев у операторов.
   const onDisplaysChanged = () => {
     listedSources = new Map();

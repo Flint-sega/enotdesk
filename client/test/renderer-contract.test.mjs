@@ -555,7 +555,10 @@ test('ADR 0042: разделённые экраны, переключение т
   assert.match(html, /id="btn-firstrun-skip"/, 'кнопка пропуска прав для тех, кто только подключается');
   assert.match(css, /:root\[data-theme="dark"\]/, 'тёмная тема (Концепт A) в CSS');
   assert.match(css, /:root\[data-theme="light"\]/, 'светлая тема (Концепт B) в CSS');
-  assert.match(mainJs, /autoApprovePassword:\s*true/, 'main создаёт хост-сеанс с автоподтверждением по паролю');
+  assert.match(mainJs, /autoApprovePassword:\s*!nextSessionForJoin && effectiveMode !== 'confirm_always'/, 'main создаёт хост-сеанс с политикой accessMode (по умолчанию автоподтверждение по паролю)');
+  assert.match(html, /id="host-access-mode"/, 'селектор 3 режимов входа (Волна 1) на экране «Этот компьютер»');
+  assert.match(html, /id="btn-restart-wait"/, 'кнопка «Начать заново» на экране ожидания');
+  assert.match(html, /id="btn-agent-oneclick"/, 'кнопка 1-клик домашнего агента в настройках');
   assert.match(mainJs, /const autoApproved = connect\?\.autoApproved === true;/, 'openOperatorSessionWindow пробрасывает autoApproved в окно управления');
   assert.match(appSrc, /if \(msg\.autoApproved === true\)/, 'app.js не показывает окно согласия при входе по ID+паролю');
   const introPos = appSrc.indexOf("setI18nText(intro, 'data-i18n-html'");

@@ -82,6 +82,7 @@ export function createMachinesStore(db, { nowMs = Date.now, onlineWindowMs = ONL
       hasPin: row.pin_hash != null,
       // PIN заблокирован после серии неверных попыток (снимает администратор)
       pinLocked: row.pin_hash != null && row.pin_locked_at != null,
+      reasonOptional: row.reason_optional === 1,
       registered: row.agent_token_hash != null,
       revokedAt: row.revoked_at,
       lastSeenAt: row.last_seen_at,
@@ -143,13 +144,13 @@ export function createMachinesStore(db, { nowMs = Date.now, onlineWindowMs = ONL
 
     // Одноразовый onboarding-код: открытый текст возвращается один раз,
     // в БД — только sha256.
-    createOnboarding({ name, groupName = '', createdBy = null }, { ttlMs = ONBOARDING_TTL_MS } = {}) {
+    createOnboarding({ name, groupName = '', createdBy = null, reasonOptional = false }, { ttlMs = ONBOARDING_TTL_MS } = {}) {
       const id = crypto.randomUUID();
       const code = newToken();
       const expiresAt = new Date(nowMs() + ttlMs).toISOString();
-      db.prepare(`INSERT INTO machines (id, name, group_name, onboarding_code_hash, onboarding_expires_at, tags, created_by, created_at)
-                  VALUES (?,?,?,?,?,'[]',?,?)`)
-        .run(id, name, groupName, sha256(code), expiresAt, createdBy, nowIso());
+      db.prepare(`INSERT INTO machines (id, name, group_name, onboarding_code_hash, onboarding_expires_at, tags, created_by, created_at, reason_optional)
+                  VALUES (?,?,?,?,?,'[]',?,?,?)`)
+        .run(id, name, groupName, sha256(code), expiresAt, createdBy, nowIso(), reasonOptional ? 1 : 0);
       return { machine: out(get(id)), code, expiresAt };
     },
 

@@ -479,9 +479,10 @@ test('G1: машинный claim отдаёт password; второй опера�
   await api(base, 'POST', `/sessions/${sessionId}/decision`, { token: reg.token, body: { claimId, allow: true } });
   await host.wait((m) => m.type === 'approved');
 
-  // неверный пароль — честный отказ join (generic, без подсказок)
+  // неверный пароль — честный отказ 403 bad_password
   const badJoin = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: op2.token, body: { password: 'не-тот-пароль' } });
-  assert.equal(badJoin.status, 400);
+  assert.equal(badJoin.status, 403);
+  assert.equal(badJoin.json.error.code, 'bad_password');
 
   // коллега подключается существующим join-путём по паролю из claim-ответа
   const joined = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: op2.token, body: { password } });

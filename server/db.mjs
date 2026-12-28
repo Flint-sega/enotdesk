@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
 // Последняя версия схемы; растёт с каждым версионированным шагом (A01 и далее).
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 // Версионированные шаги схемы (A01): каждая база — старая или новая — проходит
 // недостающие шаги по порядку, версия хранится в таблице schema_version.
@@ -252,6 +252,16 @@ const MIGRATIONS = [
           updated_at TEXT NOT NULL
         );
       `);
+    },
+  },
+  {
+    // v15 (Волна 1, UX-паритет): явная политика входящего доступа хоста
+    // ('password_or_confirm' | 'confirm_always' | 'password_only') и флаг
+    // личной машины без обязательной причины подключения (reason_optional).
+    version: 15,
+    up: (db) => {
+      try { db.exec("ALTER TABLE sessions ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'password_or_confirm'"); } catch { /* колонка уже есть */ }
+      try { db.exec('ALTER TABLE machines ADD COLUMN reason_optional INTEGER NOT NULL DEFAULT 0'); } catch { /* колонка уже есть */ }
     },
   },
 ];

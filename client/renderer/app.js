@@ -7,7 +7,7 @@ import { $, enot, text, show, hide, applyI18n, errorText } from './dom.js';
 import { state, endReasonText } from './state.js';
 import { initLocale, getLocale, t } from '../lib/i18n.mjs';
 import { clientShow, startHelp, initClientView, refreshClientTexts, refreshPermissionsBanner } from './views/client-view.js';
-import { initConnectView, refreshConnectTexts, onServerUrlChanged, showConsoleStatus } from './views/connect-view.js';
+import { initConnectView, refreshConnectTexts, onServerUrlChanged, showConsoleStatus, handleIncomingGuestLink } from './views/connect-view.js';
 import { cleanupSession, startHostRtc, resetHostRtcState, attachOperator, dropOperator, clearPendingOperators, rehomeOperators, routeOperatorSignal, updateSeenStatus } from './session-media.js';
 import { listenChatWidgetOut } from './session-services.js';
 listenChatWidgetOut(); // маршрут ответов из чат-виджета в DC чата
@@ -82,7 +82,9 @@ enot.onSignal(async (msg) => {
       if (intro) setI18nText(intro, 'data-i18n-html', guest ? 'client.consentIntroGuestHtml' : 'client.consentIntroHtml');
       // Записываем имя ПОСЛЕ setI18nText (ревью P1-1): иначе innerHTML перезапишет его на «—»
       text($('consent-operator'), callerDisplay);
-      text($('consent-mode-note'), msg.mode === 'link' ? t('client.consentModeLink') : '');
+      text($('consent-mode-note'), msg.mode === 'link'
+        ? t('client.consentModeLink')
+        : msg.mode === 'id' ? t('client.consentModeId') : '');
       text($('host-notice'), '');
       clientShow('consent');
       break;
@@ -228,6 +230,11 @@ enot.onInvitePrefill?.(() => {
 
 enot.onJoinStart?.(() => {
   selectMainTab('this-pc');
+});
+
+enot.onGuestLink?.((payload) => {
+  selectMainTab('connect');
+  handleIncomingGuestLink(payload);
 });
 
 (async function boot() {

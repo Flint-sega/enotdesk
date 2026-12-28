@@ -177,6 +177,7 @@ const OPERATOR_ASSETS = {
       'media-toggle.mjs': 'text/javascript', 'rtc-stats.mjs': 'text/javascript',
       'csv.mjs': 'text/javascript', // экспорт CSV истории/журнала (web/records.js)
       'connect-input.mjs': 'text/javascript', 'operator-window.mjs': 'text/javascript',
+      'invite-link.mjs': 'text/javascript', 'server-url.mjs': 'text/javascript',
       'annotate.mjs': 'text/javascript',
     },
   },
@@ -1159,9 +1160,10 @@ export function createServer(opts = {}) {
         // оператора с сервера, только если уровень не ниже своего; 1 — паритет
         // с desktop (контакты, история, журнал, CSV, аудитор «только журнал»)
         operatorUi: 1,
-        // помощь по ссылке включена; вход по голому ID без пароля отключён (ADR 0042)
-        ...(guestHelpOn() ? { guestHelp: true, idOnlyHelp: false } : {}),
+        // помощь по ссылке и вход по ID с подтверждением (Волна 1, SCHEMA_VERSION=15)
+        ...(guestHelpOn() ? { guestHelp: true, idOnlyHelp: true } : {}),
         passwordAutoApprove: true,
+        accessModes: ['password_or_confirm', 'confirm_always', 'password_only'],
         ...(cfg.minClientVersion ? { minClientVersion: cfg.minClientVersion } : {}),
         activeSessions: live.size,
         uptimeSec: Math.round(process.uptime()),
@@ -1808,6 +1810,24 @@ export function createServer(opts = {}) {
     }
 
     // ---- sessions ----
+    const ACCESS_MODES = new Set(['password_or_confirm', 'confirm_always', 'password_only']);
+    function resolveAccessPolicy(src) {
+      if (src?.accessMode !== undefined) {
+        if (typeof src.accessMode !== 'string' || !ACCESS_MODES.has(src.accessMode)) return null;
+        const accessMode = src.accessMode;
+        const allowIdOnly = accessMode !== 'password_only';
+        const autoApprovePassword = accessMode === 'confirm_always' ? false : src?.autoApprovePassword !== false;
+        return { accessMode, allowIdOnly, autoApprovePassword };
+      }
+      if (src?.allowIdOnly !== undefined && typeof src.allowIdOnly !== 'boolean') return null;
+      if (src?.allowIdOnly === false) {
+        return { accessMode: 'password_only', allowIdOnly: false, autoApprovePassword: src?.autoApprovePassword === true };
+      }
+      if (src?.autoApprovePassword === true) {
+        return { accessMode: 'password_or_confirm', allowIdOnly: true, autoApprovePassword: true };
+      }
+      return { accessMode: 'confirm_always', allowIdOnly: true, autoApprovePassword: false };
+    }
     if (p === '/sessions' && req.method === 'POST') {
       const clientIp = ip(req);
       if (!cfg.limits.sessions.take(clientIp)) return err(res, 429, 'rate_limited', 'Слишком много запросов, попробуйте позже');
@@ -1824,10 +1844,10 @@ export function createServer(opts = {}) {
       if (clientPassword && (clientPassword.length < 8 || clientPassword.length > 128)) {
         return err(res, 400, 'bad_password', 'Пароль должен быть от 8 до 128 символов');
       }
+      const policy = resolveAccessPolicy(body);
+      if (!policy) return err(res, 400, 'bad_request', 'Некорректный режим доступа');
       const password = clientPassword || sessionPassword(8);
-      // ADR 0042: ровно 2 пути — по ссылке (с подтверждением) и по ID+паролю
-      // (вход сразу при autoApprovePassword: true). Голый ID без пароля отключён.
-      const autoApprovePassword = body?.autoApprovePassword === true;
+      const { accessMode, allowIdOnly, autoApprovePassword } = policy;
       // P1-1: scrypt ДО синхронного блока проверок/записи в БД — исключаем
       // TOCTOU при параллельном всплеске POST /sessions с одного IP или hostId.
       const passwordHash = await hashPasswordAsync(password);
@@ -1873,18 +1893,17 @@ export function createServer(opts = {}) {
           .run(hostId, sha256(hostSecret), now);
       }
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
-      db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id, allow_id_only, auto_approve_password)
-                  VALUES (?,?,?,'waiting',?,?,?,?,0,?)`)
-        .run(id, passwordHash, sha256(hostToken), now, lease, clientIp, hostId, autoApprovePassword ? 1 : 0);
+      db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id, allow_id_only, auto_approve_password, access_mode)
+                  VALUES (?,?,?,'waiting',?,?,?,?,?,?,?)`)
+        .run(id, passwordHash, sha256(hostToken), now, lease, clientIp, hostId, allowIdOnly ? 1 : 0, autoApprovePassword ? 1 : 0, accessMode);
       auditLog(db, null, 'session.create', id, hostId ? { hostId } : {});
       return ok(res, 201, {
-        sessionId: id, password, hostToken, expiresAt: lease, allowIdOnly: false, autoApprovePassword,
+        sessionId: id, password, hostToken, expiresAt: lease, accessMode, allowIdOnly, autoApprovePassword,
         ...(hostId ? { hostId } : {}),
         ...(guestHelpOn() ? { guestHelp: true } : {}),
       });
     }
-    // Ротация пароля без пересоздания сеанса (ADR 0041/0042).
-    // Голый ID-only отключён (ADR 0042): allowIdOnly: true честно отвергается.
+    // Ротация пароля и смена режима доступа без пересоздания сеанса (Волна 1, SCHEMA_VERSION=15).
     m = p.match(/^\/sessions\/(\d{9})\/policy$/);
     if (m && req.method === 'PATCH') {
       const s = hostTokenSession(req);
@@ -1893,11 +1912,16 @@ export function createServer(opts = {}) {
       if (!cfg.limits.sessionPolicy.take(`ip:${ip(req)}`) || !cfg.limits.sessionPolicy.take(`sid:${s.id}`)) {
         return err(res, 429, 'rate_limited', 'Слишком много запросов на смену политики');
       }
+      const hasMode = body?.accessMode !== undefined;
       const hasAllow = body?.allowIdOnly !== undefined;
       const hasPassword = body?.password !== undefined;
-      if (!hasAllow && !hasPassword) return err(res, 400, 'bad_request', 'Не переданы поля для обновления');
-      if (hasAllow && typeof body.allowIdOnly !== 'boolean') return err(res, 400, 'bad_request', 'Некорректное значение allowIdOnly');
-      if (hasAllow && body.allowIdOnly === true) return err(res, 400, 'id_only_unsupported', 'Подключение только по ID без пароля отключено');
+      if (!hasMode && !hasAllow && !hasPassword) return err(res, 400, 'bad_request', 'Не переданы поля для обновления');
+      if (hasMode && (typeof body.accessMode !== 'string' || !ACCESS_MODES.has(body.accessMode))) {
+        return err(res, 400, 'bad_request', 'Некорректный режим доступа');
+      }
+      if (hasAllow && typeof body.allowIdOnly !== 'boolean') {
+        return err(res, 400, 'bad_request', 'Некорректное значение allowIdOnly');
+      }
       let nextPassword = null;
       if (hasPassword) {
         if (typeof body.password !== 'string' || body.password.length < 8 || body.password.length > 128) {
@@ -1905,13 +1929,34 @@ export function createServer(opts = {}) {
         }
         nextPassword = body.password;
       }
-      if (nextPassword) {
-        db.prepare('UPDATE sessions SET allow_id_only = 0, password_hash = ? WHERE id = ?')
-          .run(await hashPasswordAsync(nextPassword), s.id);
-      } else {
-        db.prepare('UPDATE sessions SET allow_id_only = 0 WHERE id = ?').run(s.id);
+      let nextMode = s.access_mode || (s.allow_id_only ? (s.auto_approve_password ? 'password_or_confirm' : 'confirm_always') : 'password_only');
+      let nextAllowIdOnly = s.allow_id_only === 1;
+      let nextAutoApprove = (s.auto_approve_password ?? 0) === 1;
+      if (hasMode) {
+        nextMode = body.accessMode;
+        nextAllowIdOnly = nextMode !== 'password_only';
+        nextAutoApprove = nextMode !== 'confirm_always';
+      } else if (hasAllow) {
+        nextAllowIdOnly = body.allowIdOnly;
+        nextMode = nextAllowIdOnly
+          ? (nextAutoApprove ? 'password_or_confirm' : 'confirm_always')
+          : 'password_only';
       }
-      return ok(res, 200, { ok: true, allowIdOnly: false, passwordChanged: Boolean(nextPassword) });
+      const nextHash = nextPassword ? await hashPasswordAsync(nextPassword) : null;
+      if (nextHash) {
+        db.prepare('UPDATE sessions SET access_mode = ?, allow_id_only = ?, auto_approve_password = ?, password_hash = ? WHERE id = ?')
+          .run(nextMode, nextAllowIdOnly ? 1 : 0, nextAutoApprove ? 1 : 0, nextHash, s.id);
+      } else {
+        db.prepare('UPDATE sessions SET access_mode = ?, allow_id_only = ?, auto_approve_password = ? WHERE id = ?')
+          .run(nextMode, nextAllowIdOnly ? 1 : 0, nextAutoApprove ? 1 : 0, s.id);
+      }
+      return ok(res, 200, {
+        ok: true,
+        accessMode: nextMode,
+        allowIdOnly: nextAllowIdOnly,
+        autoApprovePassword: nextAutoApprove,
+        passwordChanged: Boolean(nextPassword),
+      });
     }
     m = p.match(/^\/sessions\/(\d{9})\/guest-invite$/);
     if (m && req.method === 'POST') {
@@ -1954,9 +1999,11 @@ export function createServer(opts = {}) {
       pendingClaimMeta.set(id, { claimId, callerIp: clientIp, mode: 'link' });
       return ok(res, 201, { sessionId: id, claimId, token, operator: guestOperator(claimId, callerName), state: 'pending-consent' });
     }
-    // Помощь без аккаунта по 9-значному ID + одноразовому паролю (ADR 0042):
-    // голый ID без пароля запрещён (403 password_required); при верном пароле и
-    // autoApprovePassword у хоста сеанс переходит в approved сразу при WS-входе гостя.
+    // Помощь без аккаунта по 9-значному ID (Волна 1, SCHEMA_VERSION=15):
+    // - с паролем: вход сразу (password_or_confirm / password_only с autoApprove) либо с подтверждением (confirm_always);
+    //   неверный пароль при переданном поле password всегда 403 bad_password (без тихого отката к ID-only).
+    // - без пароля: запрос подтверждения (mode='id'), если хост разрешил (password_or_confirm | confirm_always),
+    //   иначе 403 password_required.
     if (p === '/guest/claim-id' && req.method === 'POST') {
       if (!guestHelpOn()) return guestHelpOff(req, res);
       const clientIp = ip(req);
@@ -1968,45 +2015,58 @@ export function createServer(opts = {}) {
       if (!cfg.limits.guestClaimIdTarget.take(`id:${hostId}`) || isRejectCooledDown(clientIp, hostId)) {
         return err(res, 429, 'rate_limited', 'Слишком много попыток к этому компьютеру, повторите позже');
       }
+      if (body?.password !== undefined && body?.password !== null && typeof body.password !== 'string') {
+        return err(res, 400, 'bad_request', 'Некорректный пароль');
+      }
       const callerName = sanitizeCallerName(body?.callerName) || null;
       const password = typeof body?.password === 'string' ? body.password : '';
-      if (!password) {
-        return err(res, 403, 'password_required', 'Для подключения по ID требуется одноразовый пароль');
-      }
+      const hasPassword = password.length > 0;
       const now = new Date().toISOString();
       const s = db.prepare("SELECT * FROM sessions WHERE id = ? AND state = 'waiting' AND machine_id IS NULL").get(hostId)
         ?? db.prepare("SELECT * FROM sessions WHERE host_id = ? AND state = 'waiting' AND machine_id IS NULL ORDER BY created_at DESC LIMIT 1").get(hostId);
       if (s && (isRejectCooledDown(clientIp, s.id) || (s.host_id && isRejectCooledDown(clientIp, s.host_id)))) {
         return err(res, 429, 'rate_limited', 'Запрос был отклонён, повторите позже');
       }
-      if (!s || s.lease_expires_at <= now || guestGrants.has(s.id)) {
-        dummyHash ??= await hashPasswordAsync('dummy-check-value');
-        await verifyPasswordAsync(password, dummyHash);
-        return err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
+      if (hasPassword) {
+        if (!s || s.lease_expires_at <= now || guestGrants.has(s.id)) {
+          dummyHash ??= await hashPasswordAsync('dummy-check-value');
+          await verifyPasswordAsync(password, dummyHash);
+          return err(res, 403, 'bad_password', 'Не удалось подключиться: проверьте идентификатор и пароль');
+        }
+        if (!(await verifyPasswordAsync(password, s.password_hash))) {
+          return err(res, 403, 'bad_password', 'Не удалось подключиться: проверьте идентификатор и пароль');
+        }
+      } else {
+        if (!s || s.lease_expires_at <= now || guestGrants.has(s.id)) {
+          return err(res, 404, 'session_unavailable', 'Компьютер не в сети или уже занят');
+        }
+        const sMode = s.access_mode || (s.allow_id_only ? 'password_or_confirm' : 'password_only');
+        if (sMode === 'password_only' || s.allow_id_only === 0) {
+          return err(res, 403, 'password_required', 'Для подключения к этому компьютеру требуется одноразовый пароль');
+        }
       }
-      if (!(await verifyPasswordAsync(password, s.password_hash))) {
-        return err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
-      }
-      const autoApprove = (s.auto_approve_password ?? 0) === 1;
+      const sMode = s.access_mode || (s.allow_id_only ? (s.auto_approve_password ? 'password_or_confirm' : 'confirm_always') : 'password_only');
+      const mode = hasPassword ? 'password' : 'id';
+      const autoApprove = hasPassword && sMode !== 'confirm_always' && (s.auto_approve_password ?? 0) === 1;
       const claimId = newClaimId();
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
       const changed = db.prepare(
         "UPDATE sessions SET claim_id=?, state='pending-consent', started_at=?, lease_expires_at=? WHERE id=? AND state='waiting' AND machine_id IS NULL AND lease_expires_at > ?",
       ).run(claimId, now, lease, s.id, now);
       if (changed.changes !== 1) {
-        return err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
+        return err(res, 409, 'session_unavailable', 'Компьютер уже занят, повторите попытку');
       }
       const token = `g.${s.id}.${newToken()}`;
       guestGrants.set(s.id, {
         claimId, hash: sha256(token), attachBy: cfg.nowMs() + guestAttachWindowMs,
-        callerName, callerIp: clientIp, mode: 'password', autoApprove,
+        callerName, callerIp: clientIp, mode, autoApprove,
       });
-      pendingClaimMeta.set(s.id, { claimId, callerIp: clientIp, mode: 'password' });
+      pendingClaimMeta.set(s.id, { claimId, callerIp: clientIp, mode });
       return ok(res, 201, {
         sessionId: s.id, claimId, token,
         operator: guestOperator(claimId, callerName),
         state: 'pending-consent',
-        mode: 'password',
+        mode,
         autoApproved: autoApprove,
       });
     }
@@ -2022,43 +2082,57 @@ export function createServer(opts = {}) {
         return err(res, 429, 'rate_limited', 'Слишком много попыток подключения');
       }
       const generic = () => err(res, 400, 'bad_request', 'Не удалось подключиться: проверьте идентификатор и пароль');
-      const passwordRaw = typeof body?.password === 'string' ? body.password : '';
-      // ADR 0042: вход по ID всегда требует одноразовый пароль; проверяем ДО обращения
-      // к БД, чтобы исключить оракул онлайн-статуса по 9-значному ID (ревью P3-5).
-      if (!passwordRaw) {
-        return err(res, 403, 'password_required', 'Для подключения по ID требуется одноразовый пароль');
+      if (body?.password !== undefined && body?.password !== null && typeof body.password !== 'string') {
+        return generic();
       }
+      const passwordRaw = typeof body?.password === 'string' ? body.password : '';
+      const hasPassword = passwordRaw.length > 0;
       // ID оператора — либо sessionId, либо закреплённый hostId ПК (v8): живой
       // сеанс по host_id, свежий первым (superseded-хвосты не выбираем).
       const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(rawId)
         ?? db.prepare("SELECT * FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC LIMIT 1")
           .get(/^\d{9}$/.test(rawId) ? rawId : '\u0000');
-      // A guest session has exactly one approved viewer. Regular account
-      // claims can still compete for an unclaimed session.
-      if (!s || guestGrants.has(s.id)) return generic();
-      if (!(await verifyPasswordAsync(passwordRaw, s.password_hash))) {
-        return generic();
+      if (!s || guestGrants.has(s.id) || s.state === 'ended') {
+        return hasPassword ? generic() : err(res, 404, 'session_unavailable', 'Компьютер не в сети или уже занят');
       }
       const op = { id: user.id, login: user.login, name: user.name };
-      // multi-operator (v0.4.0): сеанс уже занят другим оператором → ПРИСОЕДИНЕНИЕ
-      // с тем же доступом (ID+пароль = авторизация); новый claimId на оператора
+      // Ненарушимый инвариант multi-operator (ADR 0041 / Волна 1): присоединение
+      // второго оператора к уже занятому сеансу ВСЕГДА требует пароль!
       if (s.state !== 'waiting') {
-        if (s.state === 'ended') return generic();
+        if (!hasPassword) {
+          return err(res, 403, 'password_required', 'Для подключения к активному сеансу требуется одноразовый пароль');
+        }
+        if (!(await verifyPasswordAsync(passwordRaw, s.password_hash))) {
+          return err(res, 403, 'bad_password', 'Неверный пароль сеанса');
+        }
         const claimId = newClaimId();
         db.prepare('INSERT OR REPLACE INTO session_operators (session_id, user_id, claim_id, joined_at) VALUES (?,?,?,?)')
           .run(s.id, user.id, claimId, new Date().toISOString());
         auditLog(db, user.id, 'session.join', s.id, {});
         const rt = live.get(s.id);
         if (rt?.hostWs) send(rt.hostWs, { type: 'operator-joined', claimId, operator: op });
-        // G1: machineId — чтобы присоединившийся web-оператор знал, что сеанс
-        // машинный (офферит оператор), как в /sessions/:id/connect
         return ok(res, 201, { sessionId: s.id, claimId, operator: op, state: s.state, joined: true, machineId: s.machine_id ?? null });
+      }
+      if (hasPassword) {
+        if (!(await verifyPasswordAsync(passwordRaw, s.password_hash))) {
+          return err(res, 403, 'bad_password', 'Неверный пароль сеанса');
+        }
+      } else {
+        const sMode = s.access_mode || (s.allow_id_only ? 'password_or_confirm' : 'password_only');
+        if (s.machine_id || sMode === 'password_only' || s.allow_id_only === 0) {
+          return err(res, 403, 'password_required', 'Для подключения к этому компьютеру требуется одноразовый пароль');
+        }
+        if (isRejectCooledDown(clientIp, s.id) || (s.host_id && isRejectCooledDown(clientIp, s.host_id))) {
+          return err(res, 429, 'rate_limited', 'Запрос был отклонён, повторите позже');
+        }
       }
       const claimId = newClaimId();
       const now = new Date().toISOString();
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
       const contactId = typeof body?.contactId === 'string' && body.contactId ? body.contactId : null;
-      const autoApprove = !s.machine_id && (s.auto_approve_password ?? 0) === 1;
+      const sMode = s.access_mode || (s.allow_id_only ? (s.auto_approve_password ? 'password_or_confirm' : 'confirm_always') : 'password_only');
+      const mode = hasPassword ? 'password' : 'id';
+      const autoApprove = hasPassword && !s.machine_id && sMode !== 'confirm_always' && (s.auto_approve_password ?? 0) === 1;
       const nextState = autoApprove ? 'approved' : 'pending-consent';
       const r = db.prepare(`
         UPDATE sessions SET claim_id=?, operator_id=?, contact_id=?, state=?, started_at=?, lease_expires_at=?
@@ -2066,26 +2140,26 @@ export function createServer(opts = {}) {
       if (r.changes !== 1) return generic();
       const rt = live.get(s.id);
       if (autoApprove) {
-        auditLog(db, user.id, 'session.claim', s.id, { mode: 'password', autoApproved: true });
+        auditLog(db, user.id, 'session.claim', s.id, { mode, autoApproved: true });
         auditLog(db, user.id, 'session.approve', s.id, { host: false, via: 'password', claimId });
         webhooks.emit('session.started', {
           sessionId: s.id, operatorId: user.id, machineId: s.machine_id, contactId,
         });
         if (rt?.hostWs?.readyState === 1) {
-          send(rt.hostWs, { type: 'claim', claimId, operator: op, mode: 'password', autoApproved: true });
+          send(rt.hostWs, { type: 'claim', claimId, operator: op, mode, autoApproved: true });
           send(rt.hostWs, { type: 'approved', claimId });
           rt.hostClaimNotified = true;
         }
       } else {
-        pendingClaimMeta.set(s.id, { claimId, callerIp: clientIp, mode: 'password' });
-        auditLog(db, user.id, 'session.claim', s.id, {});
-        if (rt?.hostWs) send(rt.hostWs, { type: 'claim', claimId, operator: op, mode: 'password' });
+        pendingClaimMeta.set(s.id, { claimId, callerIp: clientIp, mode });
+        auditLog(db, user.id, 'session.claim', s.id, { mode });
+        if (rt?.hostWs) send(rt.hostWs, { type: 'claim', claimId, operator: op, mode });
       }
       return ok(res, 201, {
         sessionId: s.id, claimId,
         operator: op,
         state: nextState,
-        mode: 'password',
+        mode,
         ...(autoApprove ? { autoApproved: true } : {}),
       });
     }
@@ -2304,17 +2378,20 @@ export function createServer(opts = {}) {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       if (user.role !== 'admin') return err(res, 403, 'forbidden', 'Недостаточно прав');
       const locale = pickLocale(req.headers['accept-language']);
-      const { name, group } = body || {};
+      const { name, group, reasonOptional } = body || {};
       if (typeof name !== 'string' || name.trim().length < 1 || name.length > MACHINE_LIMITS.name) {
         return err(res, 400, 'bad_request', t('machines.nameLength', {}, locale));
       }
       if (group !== undefined && (typeof group !== 'string' || group.trim().length > MACHINE_LIMITS.group)) {
         return err(res, 400, 'bad_request', t('machines.groupLength', {}, locale));
       }
+      if (reasonOptional !== undefined && typeof reasonOptional !== 'boolean') {
+        return err(res, 400, 'bad_request', 'Некорректное значение reasonOptional');
+      }
       const { machine, code, expiresAt } = machinesStore.createOnboarding({
-        name: name.trim(), groupName: (group ?? '').trim(), createdBy: user.id,
+        name: name.trim(), groupName: (group ?? '').trim(), createdBy: user.id, reasonOptional: reasonOptional === true,
       });
-      auditLog(db, user.id, 'machine.create', machine.id, { name: machine.name, group: machine.groupName });
+      auditLog(db, user.id, 'machine.create', machine.id, { name: machine.name, group: machine.groupName, ...(reasonOptional ? { reasonOptional: true } : {}) });
       // открытый текст кода уходит один раз; в БД останется только хеш
       return ok(res, 201, { machine, code, expiresAt });
     }
@@ -2341,7 +2418,7 @@ export function createServer(opts = {}) {
       const busy = db.prepare("SELECT count(*) c FROM sessions WHERE machine_id = ? AND state != 'ended'").get(machine.id).c;
       if (busy > 0) return err(res, 409, 'machine_busy', t('machines.busy', {}, locale));
       const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
-      if (reason.length < 1 || reason.length > MACHINE_LIMITS.reason) {
+      if (reason.length > MACHINE_LIMITS.reason || (!machine.reason_optional && reason.length < 1)) {
         return deny('reason_required', 'machines.reasonRequired', 400);
       }
       if (machine.pin_hash) {

@@ -9,6 +9,7 @@ import { state, operatorEndReasonText } from '../client/renderer/state.js';
 import { t, setLocale, getLocale } from '../client/lib/i18n.mjs';
 import { INPUT_KEYS, validateOutgoingSignal, GUEST_INVITE_RE } from '../client/lib/protocol.mjs';
 import { parseConnectInput, normalizeHostId, formatHostId } from '../client/lib/connect-input.mjs';
+import { buildGuestDeepLink } from '../client/lib/invite-link.mjs';
 import { parseChatMessage, chatMessage } from '../client/lib/chat.mjs';
 import { parseClipMessage, clipMessage } from '../client/lib/clipboard-sync.mjs';
 import {
@@ -2672,11 +2673,29 @@ function showWaitingScreen(direct = false) {
   showOnly('op-waiting');
 }
 
-function setGuestLandingMode(on) {
+function setGuestLandingMode(on, invite = null) {
   (on ? hide : show)($('staff-login-wrap'));
   (on ? show : hide)($('guest-landing-head'));
   (on ? hide : show)($('guest-form-heading'));
   (on ? show : hide)($('btn-show-staff-login'));
+  const appBox = $('guest-app-actions');
+  const openAppBtn = $('btn-open-guest-app');
+  if (appBox && openAppBtn) {
+    const deep = on && !desk?.isDesktopApp && invite ? buildGuestDeepLink(location.origin, invite) : null;
+    if (deep) {
+      openAppBtn.setAttribute('href', deep);
+      show(appBox);
+    } else {
+      openAppBtn.setAttribute('href', '#');
+      hide(appBox);
+    }
+  }
+  const btn = $('btn-guest');
+  if (btn) {
+    const key = on ? 'web.guest.connectInBrowser' : 'guest.request';
+    btn.setAttribute('data-i18n', key);
+    text(btn, t(key));
+  }
 }
 
 function wire() {
@@ -2795,26 +2814,22 @@ function wire() {
         return;
       }
       const password = $('guest-pass')?.value || '';
-      if (!password) {
-        text($('guest-error'), t('connect.passwordRequired'));
-        $('guest-pass')?.focus();
-        return;
-      }
       setBusy(button, true);
       try {
         result = await api('POST', '/guest/claim-id', {
           hostId,
-          password,
+          ...(password ? { password } : {}),
           ...(callerName ? { callerName } : {}),
         });
         if (result.status !== 201) {
           const code = result.body?.error?.code;
           text($('guest-error'), code === 'guest_help_disabled' ? t('guest.disabled')
             : code === 'password_required' ? t('connect.passwordRequired')
-              : code === 'session_unavailable' ? t('connect.errUnavailable')
-                : code === 'rate_limited' ? t('connect.errRateLimited')
-                  : (result.body?.error?.message ?? t('common.serverError')));
-          if (code === 'password_required') $('guest-pass')?.focus();
+              : code === 'bad_password' ? t('connect.errBadPassword')
+                : code === 'session_unavailable' ? t('connect.errUnavailable')
+                  : code === 'rate_limited' ? t('connect.errRateLimited')
+                    : (result.body?.error?.message ?? t('common.serverError')));
+          if (code === 'password_required' || code === 'bad_password') $('guest-pass')?.focus();
           return;
         }
         $('guest-pass').value = '';
@@ -2906,18 +2921,25 @@ function wire() {
         // контакт из адресной книги (необязателен, как в desktop)
         res = await api('POST', `/sessions/${encodeURIComponent(id)}/claim`, { password, ...(contactId ? { contactId } : {}) });
       } else {
-        // Пустой пароль: только one-click /connect (хаб); для обычных ID-сеансов нужен пароль (ADR 0042)
+        // Пустой пароль: сначала one-click /connect (хаб), при 404 — запрос по ID с подтверждением хоста (Волна 1)
         res = await api('GET', `/sessions/${encodeURIComponent(id)}/connect`);
         if (res.status === 404) {
-          try { popupWin?.close(); } catch { /* уже закрыто */ }
-          text($('conn-error'), t('connect.passwordRequired'));
-          $('conn-password')?.focus();
-          return;
+          res = await api('POST', `/sessions/${encodeURIComponent(id)}/claim`, { ...(contactId ? { contactId } : {}) });
         }
       }
       if (res.status !== 201 && res.status !== 200) {
         try { popupWin?.close(); } catch { /* уже закрыто */ }
         const code = res.body?.error?.code;
+        if (code === 'password_required') {
+          text($('conn-error'), t('connect.passwordRequired'));
+          $('conn-password')?.focus();
+          return;
+        }
+        if (code === 'bad_password') {
+          text($('conn-error'), t('connect.errBadPassword'));
+          $('conn-password')?.focus();
+          return;
+        }
         text($('conn-error'), code === 'password_required'
           ? t('connect.passwordRequired')
           : (res.body?.error?.message ?? t('common.serverError')));
@@ -3513,7 +3535,7 @@ function wire() {
       return;
     }
     const invite = parseGuestInvite(value);
-    setGuestLandingMode(true);
+    setGuestLandingMode(true, invite);
     setGuestMode('link');
     text($('guest-error'), invite ? '' : t('guest.invalid'));
     if (invite) $('guest-link').value = invite;
@@ -3552,9 +3574,9 @@ function wire() {
   else {
     if (hadRole) text($('login-error'), t('web.session.expired'));
     if (guestHelp && linkValue !== null) {
-      setGuestLandingMode(true);
-      setGuestMode('link');
       const invite = parseGuestInvite(linkValue);
+      setGuestLandingMode(true, invite);
+      setGuestMode('link');
       if (invite) $('guest-link').value = invite;
       else text($('guest-error'), t('guest.invalid'));
       $('btn-guest').focus();

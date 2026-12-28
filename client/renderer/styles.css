@@ -571,6 +571,17 @@ input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row.gap { justify-content: flex-end; margin-top: 10px; }
 
+.access-mode-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-top: 2px;
+}
+.access-mode-label { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+.access-mode-select {
+  flex: 1; min-width: 0; padding: 6px 10px; font-size: 12.5px;
+  border-radius: var(--r-sm);
+}
+.waiting-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+
 .spinner {
   width: 28px; height: 28px; margin: 6px auto;
   border: 3px solid var(--accent-soft); border-top-color: var(--accent);

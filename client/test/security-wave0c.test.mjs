@@ -362,7 +362,7 @@ test('0C-6 + P1-5 + P1-6 (UAC install): runElevatedAgentInstall режет по�
   assert.ok(regCalls.length >= 4);
   assert.ok(!regCalls.at(-1)[1].join(' ').includes('EDESK_AGENT_CODE'));
   // main.mjs: нет run.cmd, аргументы в кавычках (PS 5.1 пробелы), нет повышения process.execPath из %TEMP%
-  const uacBlock = MAIN_SRC.slice(MAIN_SRC.indexOf("ipcMain.handle('enot:installAgentService'"), MAIN_SRC.indexOf("ipcMain.handle('enot:request'"));
+  const uacBlock = MAIN_SRC.slice(MAIN_SRC.indexOf('async function installAgentServiceByCode('), MAIN_SRC.indexOf("ipcMain.handle('enot:request'"));
   assert.doesNotMatch(uacBlock, /run\.cmd|install\.cmd/);
   assert.doesNotMatch(uacBlock, /elevatedExe\s*=.*process\.execPath/);
   assert.match(uacBlock, /quoteWinArg/);

@@ -11,6 +11,19 @@ import { cleanupSession } from '../session-media.js';
 
 let passVisible = true;
 let permanentHostId = '';
+let currentAccessMode = 'password_or_confirm';
+
+function updateAccessHint(mode = currentAccessMode) {
+  const hint = $('host-access-hint');
+  if (!hint) return;
+  const key = mode === 'confirm_always'
+    ? 'client.accessHintConfirm'
+    : mode === 'password_only'
+      ? 'client.accessHintPassOnly'
+      : 'client.accessHint';
+  hint.setAttribute('data-i18n', key);
+  text(hint, t(key));
+}
 
 function updateStatusBadge(section) {
   const badge = $('host-status-badge');
@@ -50,6 +63,7 @@ export function clientShow(section) {
   (section === 'connected' ? hide : show)($('desktop-shell'));
   updateStatusBadge(section);
   $('toggle-accept').checked = section === 'waiting' || section === 'registering' || section === 'consent' || section === 'connected' || (section === 'error' && Boolean(state.session));
+  enot.reportHostUiState?.({ hostState: section, acceptEnabled: $('toggle-accept').checked }).catch(() => {});
   if (section === 'consent') $('client-consent')?.querySelector('h2')?.focus();
   if (section === 'idle') {
     text($('client-id'), permanentHostId ? formatHostId(permanentHostId) : '—');
@@ -222,6 +236,58 @@ $('btn-cancel-wait').addEventListener('click', async () => {
   clientShow('idle');
 });
 
+async function restartHostWaiting() {
+  if ($('view-client')?.dataset.state === 'connected') return;
+  acceptEpoch += 1;
+  if (state.session) {
+    await enot.request('session.end', { sessionId: state.session.sessionId, asHost: true }).catch(() => {});
+    cleanupSession();
+  }
+  text($('host-notice'), '');
+  text($('copy-status'), '');
+  await startHelp();
+}
+
+$('btn-restart-wait')?.addEventListener('click', () => { void restartHostWaiting(); });
+
+$('host-access-mode')?.addEventListener('change', async (e) => {
+  const sel = e.currentTarget;
+  const nextMode = sel.value;
+  const prevMode = currentAccessMode;
+  sel.disabled = true;
+  try {
+    const res = await enot.updateSessionPolicy?.({ accessMode: nextMode });
+    if (res?.ok) {
+      currentAccessMode = res.accessMode || nextMode;
+      sel.value = currentAccessMode;
+      updateAccessHint(currentAccessMode);
+      text($('copy-status'), t('client.accessModeSaved'));
+    } else {
+      sel.value = prevMode;
+      text($('host-notice'), res?.message || t('common.serverError'));
+    }
+  } catch {
+    sel.value = prevMode;
+  } finally {
+    sel.disabled = false;
+  }
+});
+
+enot.onTrayAction?.((payload) => {
+  const action = payload?.action;
+  if (action === 'toggle-accept') {
+    const st = $('view-client')?.dataset.state;
+    if (st === 'connected' || st === 'consent') return;
+    const toggle = $('toggle-accept');
+    if (toggle) {
+      toggle.checked = !toggle.checked;
+      toggle.dispatchEvent(new Event('change'));
+    }
+  } else if (action === 'restart') {
+    void restartHostWaiting();
+  }
+});
+
 async function copyText(btn, value, okMsg) {
   setBusy(btn, true);
   const r = await enot.copy(value);
@@ -314,12 +380,18 @@ export function initClientView(initialSettings) {
     permanentHostId = initialSettings.hostId;
     text($('client-id'), formatHostId(permanentHostId));
   }
+  if (initialSettings?.accessMode && $('host-access-mode')) {
+    currentAccessMode = initialSettings.accessMode;
+    $('host-access-mode').value = currentAccessMode;
+  }
+  updateAccessHint(currentAccessMode);
   void refreshPermissionsBanner();
 }
 
 export function refreshClientTexts() {
   const current = $('view-client')?.dataset.state || 'idle';
   updateStatusBadge(current);
+  updateAccessHint(currentAccessMode);
   renderPasswordValue();
   void refreshPermissionsBanner();
 }

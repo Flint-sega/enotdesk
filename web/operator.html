@@ -457,6 +457,10 @@ video.cursor-hidden{cursor:none}
         <input id="guest-name" type="text" autocomplete="off" maxlength="60" data-i18n-placeholder="web.guest.namePlaceholder" placeholder="Например: Иван">
       </div>
       <button id="btn-guest" class="btn wide" type="submit" data-i18n="guest.request">Запросить подключение</button>
+      <div id="guest-app-actions" class="form-stack hidden">
+        <a id="btn-open-guest-app" class="btn ghost wide" href="#" data-i18n="web.guest.openInApp">Открыть в приложении EnotDesk</a>
+        <a id="link-guest-downloads" class="btn ghost wide" href="/downloads" data-i18n="web.guest.downloadApp">Скачать приложение EnotDesk</a>
+      </div>
       <p class="form-error" id="guest-error" aria-live="polite"></p>
       <button id="btn-show-staff-login" class="btn ghost hidden" type="button" data-i18n="web.guest.showStaffLogin">Войти как оператор компании</button>
     </form>

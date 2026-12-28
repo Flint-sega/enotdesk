@@ -22,6 +22,7 @@ function clearMessages() {
 function connectErrorText(res) {
   switch (res?.code) {
     case 'password_required': return t('connect.passwordRequired');
+    case 'bad_password': return t('connect.errBadPassword');
     case 'session_unavailable': return t('connect.errUnavailable');
     case 'rate_limited': return t('connect.errRateLimited');
     case 'guest_help_disabled': return t('connect.errGuestDisabled');
@@ -64,9 +65,10 @@ function updateInputPreview() {
   }
   if (parsed.kind === 'id') {
     chip.classList.add('mode-chip--ok');
-    text(chip, t('connect.modeId'));
+    const hasPass = Boolean($('remote-password')?.value);
+    text(chip, t(hasPass ? 'connect.modeIdPass' : 'connect.modeIdConfirm'));
     show(passWrap);
-    hide(callerWrap);
+    (!hasPass && !auth.authenticated ? show : hide)(callerWrap);
     return parsed;
   }
   chip.classList.add('mode-chip--warn');
@@ -104,6 +106,11 @@ $('remote-input').addEventListener('input', () => {
   updateInputPreview();
 });
 
+$('remote-password').addEventListener('input', () => {
+  clearMessages();
+  updateInputPreview();
+});
+
 $('caller-name').addEventListener('blur', () => {
   enot.setCallerName?.($('caller-name').value).catch(() => {});
 });
@@ -122,16 +129,6 @@ $('remote-connect-form').addEventListener('submit', async (e) => {
   const callerName = $('caller-name').value.trim();
   if (callerName) enot.setCallerName?.(callerName).catch(() => {});
 
-  if (parsed.kind !== 'guest-link') {
-    const password = parsed.kind === 'id-password' ? parsed.password : $('remote-password').value;
-    if (!password) {
-      text($('remote-error'), t('connect.passwordRequired'));
-      show($('remote-password-wrap'));
-      $('remote-password').focus();
-      return;
-    }
-  }
-
   setBusy(btn, true, t('connect.busy'));
   try {
     let res;
@@ -141,14 +138,14 @@ $('remote-connect-form').addEventListener('submit', async (e) => {
       const hostId = parsed.hostId;
       const password = parsed.kind === 'id-password' ? parsed.password : $('remote-password').value;
       if (auth.authenticated && ['admin', 'operator'].includes(auth.user?.role)) {
-        res = await enot.connectDirect({ kind: 'operator-claim', hostId, password });
+        res = await enot.connectDirect({ kind: 'operator-claim', hostId, ...(password ? { password } : {}) });
       } else {
-        res = await enot.connectDirect({ kind: 'guest-id', hostId, password, callerName });
+        res = await enot.connectDirect({ kind: 'guest-id', hostId, ...(password ? { password } : {}), callerName });
       }
     }
     if (!res?.ok) {
       text($('remote-error'), connectErrorText(res));
-      if (res?.code === 'password_required') {
+      if (res?.code === 'password_required' || res?.code === 'bad_password') {
         show($('remote-password-wrap'));
         $('remote-password').focus();
       }
@@ -250,14 +247,44 @@ $('btn-recents-clear').addEventListener('click', async () => {
 // ---- Быстрые машины и контакты (для корпоративного аккаунта) ----
 
 function openInlineMachineClaim(machine) {
+  // Личная машина без обязательной причины и без PIN (Волна 1): вход в 1 клик
+  if (machine.reasonOptional && !machine.hasPin) {
+    void connectMachineNow(machine, '', '');
+    return;
+  }
   activeQuickMachine = machine;
   text($('qm-name'), t('web.machines.claimTarget', { name: machine.name || machine.id }));
   $('qm-reason').value = '';
   $('qm-pin').value = '';
   text($('qm-error'), '');
+  const reasonField = $('qm-reason')?.closest('.field');
+  if (reasonField) (machine.reasonOptional ? hide : show)(reasonField);
   (machine.hasPin ? show : hide)($('qm-pin-wrap'));
   show($('quick-machine-claim'));
-  $('qm-reason').focus();
+  (machine.reasonOptional && machine.hasPin ? $('qm-pin') : $('qm-reason')).focus();
+}
+
+async function connectMachineNow(machine, reason, pin) {
+  text($('remote-error'), '');
+  try {
+    const res = await enot.connectDirect({
+      kind: 'machine-claim',
+      machineId: machine.id,
+      reason,
+      pin,
+      targetName: machine.name || machine.id,
+    });
+    if (!res?.ok) {
+      text($('remote-error'), connectErrorText(res));
+      return false;
+    }
+    text($('remote-status'), t('connect.openedDirect'));
+    await refreshRecents();
+    return true;
+  } catch {
+    text($('remote-error'), t('common.serverError'));
+    return false;
+  }
 }
 
 function closeInlineMachineClaim() {
@@ -512,6 +539,17 @@ export async function showConsoleStatus(st) {
   text($('remote-error'), st.reason === 'server-outdated'
     ? t('opwin.outdated', { server, version: st.version ?? '?' })
     : t('opwin.unreachable', { server }));
+}
+
+export function handleIncomingGuestLink(payload) {
+  const link = payload?.link || payload?.invite || '';
+  if (!link) return;
+  clearMessages();
+  $('remote-input').value = link;
+  $('remote-password').value = '';
+  updateInputPreview();
+  text($('remote-status'), t('connect.guestLinkReady'));
+  $('btn-remote-connect')?.focus();
 }
 
 export function refreshConnectTexts() {

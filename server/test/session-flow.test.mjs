@@ -38,9 +38,10 @@ test('полный сценарий: register → claim → consent → WS relay
   assert.equal(ready.state, 'waiting');
   assert.equal(ready.role, 'host');
 
-  // claim с неверным паролем — общий отказ
+  // claim с неверным паролем — честный 403 bad_password (без тихого отката в ID-only)
   const badClaim = await api(base, 'POST', `/sessions/${sessionId}/claim`, { token: admin.token, body: { password: 'неверный' } });
-  assert.equal(badClaim.status, 400);
+  assert.equal(badClaim.status, 403);
+  assert.equal(badClaim.json.error.code, 'bad_password');
 
   // claim корректный; ожидание сообщения вешаем до HTTP-вызова
   const claimMsgP = host.wait((m) => m.type === 'claim');

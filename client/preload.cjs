@@ -48,6 +48,8 @@ contextBridge.exposeInMainWorld('enot', {
   updateSessionPolicy: (payload) => ipcRenderer.invoke('enot:updateSessionPolicy', payload ?? {}),
   setCallerName: (name) => ipcRenderer.invoke('enot:setCallerName', String(name ?? '')),
   clearRecents: () => ipcRenderer.invoke('enot:clearRecents'),
+  reportHostUiState: (payload) => ipcRenderer.invoke('enot:hostUiState', payload ?? {}),
+  setupHomeAgent: () => ipcRenderer.invoke('enot:setupHomeAgent'),
   // Программа оператора (ADR 0033, этап 2): отдельное окно со страницей сервера
   // <сервер>/operator; ответ {ok, reason?, version?}, статус окна — onOperatorWindow.
   openOperatorWindow: () => ipcRenderer.invoke('enot:openOperatorWindow'),
@@ -133,5 +135,19 @@ contextBridge.exposeInMainWorld('enot', {
     const listener = (_event, token) => callback(token);
     ipcRenderer.on('enot:invite-prefill', listener);
     return () => ipcRenderer.removeListener('enot:invite-prefill', listener);
+  },
+  // Deep-link enotdesk://guest?server=…&invite=… (Волна 1): предзаполнение вкладки «Подключиться»
+  onGuestLink: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('enot:guest-link', listener);
+    return () => ipcRenderer.removeListener('enot:guest-link', listener);
+  },
+  // Действия из системного меню трея (Волна 1): toggle-accept | restart
+  onTrayAction: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('enot:tray-action', listener);
+    return () => ipcRenderer.removeListener('enot:tray-action', listener);
   },
 });

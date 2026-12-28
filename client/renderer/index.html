@@ -128,18 +128,29 @@
             </div>
           </div>
 
-          <p id="host-access-hint" class="access-hint" data-i18n="client.accessHint">ID и пароль — вход сразу · Ссылка — с подтверждением</p>
+          <div class="access-mode-row">
+            <label class="access-mode-label" for="host-access-mode" data-i18n="client.accessModeLabel">Режим входа</label>
+            <select id="host-access-mode" class="access-mode-select" data-i18n-aria-label="client.accessModeLabel" aria-label="Режим входа">
+              <option value="password_or_confirm" data-i18n="client.accessModeDefault">Пароль сразу или подтверждение по ID</option>
+              <option value="confirm_always" data-i18n="client.accessModeConfirm">Всегда спрашивать подтверждение</option>
+              <option value="password_only" data-i18n="client.accessModePassOnly">Только по ID и паролю</option>
+            </select>
+          </div>
+          <p id="host-access-hint" class="access-hint" data-i18n="client.accessHint">ID и пароль — вход сразу · Только ID или ссылка — с подтверждением</p>
 
           <div class="copy-stack">
             <button id="btn-copy-guest" class="cta wide hidden" type="button" data-i18n="guest.copyShort">Скопировать ссылку</button>
             <button id="btn-copy-both" class="btn btn-outline-accent wide" type="button" data-i18n="client.copyBothShort">Скопировать ID и пароль</button>
           </div>
-          <p id="copy-status" class="note status-center" role="status"></p>
-          <p id="join-status" class="note status-center" role="status"></p>
+          <p id="copy-status" class="note status-center" role="status" aria-live="polite"></p>
+          <p id="join-status" class="note status-center" role="status" aria-live="polite"></p>
 
           <div id="client-waiting" class="waiting-strip hidden" aria-live="polite">
             <span id="client-wait-text" class="wait-sub" data-i18n="client.waitNoteShort">Одноразовый пароль действует до завершения сеанса.</span>
-            <button id="btn-cancel-wait" class="btn btn-xs ghost-btn" type="button" data-i18n="client.pauseAction">Пауза</button>
+            <div class="waiting-actions">
+              <button id="btn-restart-wait" class="btn btn-xs ghost-btn" type="button" data-i18n="client.restart">Начать заново</button>
+              <button id="btn-cancel-wait" class="btn btn-xs ghost-btn" type="button" data-i18n="client.pauseAction">Пауза</button>
+            </div>
           </div>
 
           <div id="client-consent" class="consent hidden" aria-live="assertive">
@@ -153,7 +164,7 @@
             </div>
           </div>
 
-          <p id="host-notice" class="note status-center" role="status"></p>
+          <p id="host-notice" class="note status-center" role="status" aria-live="polite"></p>
         </div>
 
         <div id="client-ended" class="subcard hidden" aria-live="polite">
@@ -197,7 +208,7 @@
           </div>
 
           <button id="btn-remote-connect" class="cta wide" type="submit" data-i18n="connect.submit">Подключиться</button>
-          <p id="remote-status" class="note" role="status"></p>
+          <p id="remote-status" class="note" role="status" aria-live="polite"></p>
           <p id="remote-error" class="err-text note" role="alert"></p>
         </form>
 
@@ -375,9 +386,10 @@
           <p class="note" data-i18n="settings.agent.hint">Установить службу агента, чтобы подключаться к этому компьютеру без участия человека. Нужны права администратора и одноразовый код машины от администратора сервера.</p>
           <input id="agent-code" type="password" placeholder="Одноразовый код машины" data-i18n-placeholder="settings.agent.codePlaceholder">
           <div class="row gap">
+            <button id="btn-agent-oneclick" class="cta btn-sm hidden" type="button" data-i18n="settings.agent.oneClick">Включить постоянный доступ на этом ПК</button>
             <button id="btn-agent-install" class="btn" type="button" data-i18n="settings.agent.install">Установить службу</button>
           </div>
-          <p id="agent-install-status" class="note" role="status"></p>
+          <p id="agent-install-status" class="note" role="status" aria-live="polite"></p>
         </div>
         <div class="field diag-box" id="diag-box">
           <div class="diag-head">

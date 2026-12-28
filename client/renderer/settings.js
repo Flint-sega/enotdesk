@@ -102,7 +102,38 @@ const AGENT_FAIL_REASONS = {
   unsupported: 'settings.agent.unsupported',
   'no-log': 'settings.agent.noLog',
   'setup-verify': 'settings.agent.setupVerify',
+  'admin-required': 'settings.agent.adminRequired',
+  'create-failed': 'settings.agent.fail',
 };
+
+function updateOneClickAgentButton(authState) {
+  const btn = $('btn-agent-oneclick');
+  if (!btn) return;
+  const isAdmin = Boolean(authState?.authenticated && authState?.user?.role === 'admin');
+  (isAdmin ? show : hide)(btn);
+}
+
+enot.onAuthChanged?.((next) => updateOneClickAgentButton(next));
+
+$('btn-agent-oneclick')?.addEventListener('click', async () => {
+  const btn = $('btn-agent-oneclick');
+  text($('agent-install-status'), '');
+  setBusy(btn, true, t('settings.agent.installing'));
+  try {
+    const r = await enot.setupHomeAgent?.();
+    if (r?.ok) {
+      text($('agent-install-status'), t('settings.agent.done'));
+    } else {
+      const key = AGENT_FAIL_REASONS[r?.reason] ?? 'settings.agent.fail';
+      const tail = String(r?.log ?? '').trim().split(/\r?\n/).filter(Boolean).pop() ?? String(r?.reason ?? '');
+      text($('agent-install-status'), t(key, { reason: tail.slice(-140) }));
+    }
+  } catch (err) {
+    text($('agent-install-status'), t('settings.agent.fail', { reason: err.message }));
+  } finally {
+    setBusy(btn, false);
+  }
+});
 
 $('btn-agent-install').addEventListener('click', async () => {
   const btn = $('btn-agent-install');
@@ -177,6 +208,8 @@ export async function openSettings() {
   text($('settings-error'), '');
   text($('perm-report'), '');
   text($('diag-status'), '');
+  const authSt = await enot.authState?.().catch(() => null);
+  updateOneClickAgentButton(authSt);
   openOverlay($('settings-overlay'));
   $('settings-url').focus();
 }

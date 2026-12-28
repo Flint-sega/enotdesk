@@ -4,6 +4,7 @@
 
 import { GUEST_INVITE_RE } from './protocol.mjs';
 import { guestInviteTarget } from './operator-window.mjs';
+import { parseGuestDeepLink } from './invite-link.mjs';
 
 export function normalizeHostId(raw) {
   if (typeof raw !== 'string') return '';
@@ -37,7 +38,16 @@ export function parseConnectInput(raw, serverUrl = '') {
   const text = typeof raw === 'string' ? raw.trim() : '';
   if (!text) return { kind: 'empty' };
 
-  // 1. Ссылка-приглашение или сырой токен <9цифр>.<43-симв.>
+  // 1. Ссылка-приглашение (https://.../operator#guest=…, enotdesk://guest?… или сырой токен <9цифр>.<43-симв.>)
+  if (/^enotdesk:\/\//i.test(text)) {
+    const deep = parseGuestDeepLink(text);
+    if (deep) {
+      const target = guestInviteTarget(`${deep.server}/operator#guest=${deep.invite}`, serverUrl);
+      if (target.ok) return { kind: 'guest-link', invite: deep.invite, server: deep.server, target };
+      return { kind: 'invalid', reason: target.reason ?? 'invalid' };
+    }
+    return { kind: 'invalid', reason: 'invalid' };
+  }
   if (GUEST_INVITE_RE.test(text) || /^https?:\/\//i.test(text)) {
     const target = guestInviteTarget(text, serverUrl);
     if (target.ok) return { kind: 'guest-link', invite: target.invite, target };
