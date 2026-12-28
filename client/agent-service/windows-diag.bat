@@ -12,22 +12,19 @@ set "ENOT_DIR=%ProgramData%\EnotDesk"
 
 rem "off" turns diag collection off (marker removed, log stays for support)
 if /i "%~1"=="off" (
-  "%PS_EXE%" -NoProfile -Command "$d=$env:ProgramData+'\EnotDesk'; $f=$d+'\svc-diag.enabled'; foreach ($p in @($d,$f)) { if (Test-Path -LiteralPath $p) { $it=Get-Item -LiteralPath $p -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 2 } } }"
-  if errorlevel 2 (
-    echo [error] %ENOT_DIR% or marker is a reparse point - refusing to touch.
+  "%SYS32%\fltmc.exe" >nul 2>&1
+  if errorlevel 1 (
+    echo [error] Run this script AS ADMINISTRATOR - nothing was changed.
     pause
     exit /b 1
   )
-  if exist "%ENOT_DIR%\svc-diag.enabled" (
-    del "%ENOT_DIR%\svc-diag.enabled"
-    if errorlevel 1 (
-      echo [error] could not remove the marker - run this AS ADMINISTRATOR.
-    ) else (
-      echo [off] diag collection disabled: marker %ENOT_DIR%\svc-diag.enabled removed.
-    )
-  ) else (
-    echo [off] marker not present - diag collection is already off.
+  "%PS_EXE%" -NoProfile -Command "$d=$env:ProgramData+'\EnotDesk'; $f=$d+'\svc-diag.enabled'; foreach ($p in @($d,$f)) { if (Test-Path -LiteralPath $p) { $it=Get-Item -LiteralPath $p -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 2 } } }; if (Test-Path -LiteralPath $f) { [IO.File]::Delete($f) }"
+  if errorlevel 1 (
+    echo [error] %ENOT_DIR% or marker is unsafe or could not be removed.
+    pause
+    exit /b 1
   )
+  echo [off] diag collection disabled: marker %ENOT_DIR%\svc-diag.enabled removed.
   echo        Old log kept at %ENOT_DIR%\svc-diag.log - delete it if not needed.
   pause
   exit /b 0
@@ -45,15 +42,15 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem Verify %ProgramData%\EnotDesk and marker are not junctions/symlinks before writing.
-"%PS_EXE%" -NoProfile -Command "$d=$env:ProgramData+'\EnotDesk'; $f=$d+'\svc-diag.enabled'; if (Test-Path -LiteralPath $d) { $it=Get-Item -LiteralPath $d -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $it.PSIsContainer) { exit 2 } }; if (Test-Path -LiteralPath $f) { $fit=Get-Item -LiteralPath $f -Force; if (($fit.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $fit.PSIsContainer) { exit 3 } }"
-if errorlevel 2 (
-  echo [error] %ENOT_DIR% is a reparse point or invalid - refusing to write.
+rem P1-9: take ownership + lock ACL FIRST (/setowner + /inheritance:r + /L), THEN
+rem verify ReparsePoint and create svc-diag.enabled atomically (CreateNew) — fails closed on errorlevel 1.
+if not exist "%ENOT_DIR%" mkdir "%ENOT_DIR%"
+"%SYS32%\icacls.exe" "%ENOT_DIR%" /L /setowner "*S-1-5-18" /Q >nul 2>&1
+if errorlevel 1 (
+  echo [error] cannot take ownership of %ENOT_DIR% - check permissions.
   pause
   exit /b 1
 )
-
-if not exist "%ENOT_DIR%" mkdir "%ENOT_DIR%"
 "%SYS32%\icacls.exe" "%ENOT_DIR%" /L /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(RX)" /Q >nul 2>&1
 if errorlevel 1 (
   echo [error] cannot secure %ENOT_DIR% - check permissions.
@@ -62,9 +59,9 @@ if errorlevel 1 (
 )
 
 echo [1/4] Enabling diag log marker...
-type nul > "%ENOT_DIR%\svc-diag.enabled"
+"%PS_EXE%" -NoProfile -Command "$ErrorActionPreference='Stop'; $d=$env:ProgramData+'\EnotDesk'; $f=$d+'\svc-diag.enabled'; $it=Get-Item -LiteralPath $d -Force; if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $it.PSIsContainer) { exit 2 }; if (Test-Path -LiteralPath $f) { $fit=Get-Item -LiteralPath $f -Force; if (($fit.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $fit.PSIsContainer) { exit 3 }; [IO.File]::Delete($f) }; $fs=[IO.File]::Open($f,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None); $fs.Close()"
 if errorlevel 1 (
-  echo [error] cannot create the marker - check permissions on %ENOT_DIR%
+  echo [error] %ENOT_DIR% or marker failed safety check - refusing to write.
   pause
   exit /b 1
 )

@@ -63,9 +63,10 @@ export function isPlainFile(p, fsApi = fs) {
 const MAX_DROP_LINKS_DEPTH = 64;
 
 // Рекурсивно удаляет все symlink/junction и файлы с nlink>1 внутри `dir`
-// на произвольной глубине (0C-6), не следуя по ссылкам.
+// на произвольной глубине (0C-6 + P1-8), не следуя по ссылкам; при превышении
+// глубины > MAX_DROP_LINKS_DEPTH падает fail-closed.
 function dropLinks(dir, fsApi, removed, depth = 0) {
-  if (depth > MAX_DROP_LINKS_DEPTH) return;
+  if (depth > MAX_DROP_LINKS_DEPTH) throw new Error('dir-depth-exceeded');
   for (const ent of fsApi.readdirSync(dir, { withFileTypes: true })) {
     const p = path.win32.join(dir, ent.name);
     let st;
@@ -93,6 +94,7 @@ export function secureProgramDataDir({
   if (platform !== 'win32') return { ok: true, skipped: true };
   const base = programData ?? (process.env.PROGRAMDATA || 'C:\\ProgramData');
   const dir = path.win32.join(base, 'EnotDesk');
+  const helperDir = path.win32.join(dir, 'helper');
   const report = { ok: false, dir, moved: null, removed: [], step: '' };
   try {
     report.step = 'lstat';
@@ -104,17 +106,33 @@ export function secureProgramDataDir({
       fsApi.renameSync(dir, report.moved);
       st = null;
     }
+    // P1-8: создаём только корень `dir`, закрываем его владением/ACL и ПЕРЕПРОВЕРЯЕМ
+    // lstat(dir) ПОСЛЕ закрытия ACL — до того как трогать дочерние каталоги или ссылки.
     report.step = 'mkdir';
-    fsApi.mkdirSync(path.win32.join(dir, 'helper'), { recursive: true });
+    fsApi.mkdirSync(dir, { recursive: true });
     const plan = aclPlan(dir);
-    // владелец и ACL корня — до чистки: после них чужая запись в папку закрыта
     for (const args of plan.slice(0, 3)) { report.step = args[1]; run(args); }
+    report.step = 'reverify';
+    const stAfter = fsApi.lstatSync(dir);
+    if (isLink(stAfter) || !stAfter.isDirectory()) {
+      throw new Error('dir-is-link-after-lock');
+    }
+    // Сначала блокируем/переподчиняем существующие поддеревья (/T /C /L), затем чистим ссылки
+    for (const args of plan.slice(3, 5)) {
+      report.step = args[1];
+      try { run(args); } catch (e) { if (!args[0].endsWith('*')) throw e; }
+    }
     report.step = 'links';
     dropLinks(dir, fsApi, report.removed);
-    for (const args of plan.slice(3)) {
+    report.step = 'mkdir-helper';
+    fsApi.mkdirSync(helperDir, { recursive: true });
+    const stHelper = fsApi.lstatSync(helperDir);
+    if (isLink(stHelper) || !stHelper.isDirectory()) {
+      throw new Error('helper-is-link');
+    }
+    for (const args of plan.slice(5)) {
       report.step = args[1];
-      // пустая папка: '*' ни с чем не совпал — не ошибка
-      try { run(args); } catch (e) { if (!args[0].endsWith('*')) throw e; }
+      run(args);
     }
     report.step = 'done';
     report.ok = true;

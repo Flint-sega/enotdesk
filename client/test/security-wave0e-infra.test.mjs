@@ -119,6 +119,7 @@ test('0E-12/0E-13 (Linux): --local с вшитым SHA-256 без манифес
   }), { mode: 0o755 });
   execFileSync('bash', ['-n', localScript]);
   assert.match(fs.readFileSync(localScript, 'utf8'), /tar --no-same-owner --no-same-permissions -xzf/);
+  assert.match(fs.readFileSync(localScript, 'utf8'), /chmod -R a\+rX,go-w "\$NEW_DIR"/, 'P1-10b: системная установка нормализует права под umask 0077');
 
   const okLocal = await runAsync('bash', [localScript, '--user', '--yes', '--local', isolatedPayload], { env });
   assert.equal(okLocal.status, 0, okLocal.stderr);
@@ -296,8 +297,11 @@ test('0E-16: windows-{diag,install,remove}.bat используют %SystemRoot%
   }
 
   assert.match(diag, /ReparsePoint/);
-  assert.match(diag, /icacls\.exe"\s+"%ENOT_DIR%"\s+\/L/);
-  assert.ok(diag.indexOf('ReparsePoint') < diag.indexOf('svc-diag.enabled"'), 'reparse check раньше создания маркера');
+  assert.match(diag, /icacls\.exe"\s+"%ENOT_DIR%"\s+\/L\s+\/setowner\s+"\*S-1-5-18"/);
+  assert.match(diag, /icacls\.exe"\s+"%ENOT_DIR%"\s+\/L\s+\/inheritance:r/);
+  assert.match(diag, /FileMode\]::CreateNew/);
+  assert.doesNotMatch(diag, /if errorlevel 2/i, 'P1-9: fail closed на errorlevel 1, не errorlevel 2');
+  assert.ok(diag.indexOf('/setowner "*S-1-5-18"') < diag.indexOf('FileMode]::CreateNew'), 'ACL и owner до создания маркера');
 });
 
 test('0E-17: coturn (docker и install-server.sh) пишет no-tcp-relay и полный набор denied-peer-ip', { skip: skipPosix }, (t) => {
@@ -310,7 +314,7 @@ test('0E-17: coturn (docker и install-server.sh) пишет no-tcp-relay и п�
     'denied-peer-ip=169.254.0.0-169.254.255.255',
     'denied-peer-ip=172.16.0.0-172.31.255.255',
     'denied-peer-ip=192.168.0.0-192.168.255.255',
-    'denied-peer-ip=::1',
+    'denied-peer-ip=::-::1',
     'denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
     'denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
     'denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255',

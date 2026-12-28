@@ -371,6 +371,8 @@ export function createEmailChannel({
     polling = true;
     let activeClient = null;
     let deadlineTimer = null;
+    let timedOut = false;
+    let currentUid = null;
     const run = async () => {
       const c = config?.();
       if (!c?.imap?.host) return; // канал выключен — тик пустой
@@ -392,17 +394,21 @@ export function createEmailChannel({
           const uids = Array.isArray(allUids) ? allUids.slice(0, EMAIL_LIMITS.perPoll) : [];
           if (uids.length) {
             for await (const message of client.fetch(uids, fetchOpts, { uid: true })) {
+              if (timedOut) break;
               if (message?.uid !== undefined) batch.push(message);
               if (batch.length >= EMAIL_LIMITS.perPoll) break;
             }
           }
         } else {
           for await (const message of client.fetch({ seen: false }, fetchOpts)) {
+            if (timedOut) break;
             if (message?.uid !== undefined) batch.push(message);
             if (batch.length >= EMAIL_LIMITS.perPoll) break;
           }
         }
         for (const message of batch) {
+          if (timedOut) break;
+          currentUid = message.uid;
           try {
             processMessage(messageFromImap(message, await textOfMessage(client, message)));
             poisonCounts.delete(String(message.uid));
@@ -412,15 +418,20 @@ export function createEmailChannel({
               // Не разобралось или тело не получено — письмо остаётся непрочитанным
               // и вернётся в следующем опросе: потерять письмо хуже, чем повторить.
               log?.(`email: письмо отложено до следующего опроса: ${errText(e)}`);
+              currentUid = null;
               continue;
             }
             // 0E-2: карантин «ядовитого» письма после poisonLimit сбоев, чтобы
             // не блокировать очередь писем #51+.
             poisonCounts.delete(String(message.uid));
             log?.(`email: письмо uid=${message.uid} отправлено в карантин после ${attempts} сбоев: ${errText(e)}`);
-            const mid = normalizeMessageId(messageFromImap(message, '')?.messageId);
-            if (mid && seenGet(mid) === null) seenPut(mid, '');
+            try {
+              const mid = normalizeMessageId(messageFromImap(message, '')?.messageId);
+              if (mid && seenGet(mid) === null) seenPut(mid, '');
+            } catch { /* best-effort quarantine mark */ }
           }
+          currentUid = null;
+          if (timedOut) break;
           try { await client.messageFlagsAdd({ uid: message.uid }, ['\\Seen']); } catch (e) { log?.(`email: \\Seen не поставлен: ${errText(e)}`); }
         }
       } finally {
@@ -432,6 +443,8 @@ export function createEmailChannel({
       if (pollTimeoutMs > 0) {
         const deadline = new Promise((_, reject) => {
           deadlineTimer = setTimeout(() => {
+            timedOut = true;
+            if (currentUid !== null) notePoison(currentUid);
             try { activeClient?.close?.(); } catch { /* ignore */ }
             reject(new Error(`poll timeout (${pollTimeoutMs}ms)`));
           }, pollTimeoutMs);
@@ -471,10 +484,10 @@ export function createEmailChannel({
   // тот же тред. Ошибка доставки → честное system-сообщение в тред + false.
   async function sendReply(thread, agent, text) {
     const id = typeof thread === 'string' ? thread : thread?.id;
-    const detail = id ? store.getThread(id) : null;
-    const to = detail?.thread?.contact?.email;
+    const meta = id ? (store.getThreadMeta ? store.getThreadMeta(id) : store.getThread(id)?.thread) : null;
+    const to = meta?.contact?.email;
     const body = sanitizeText(text, THREAD_LIMITS.body);
-    if (!detail || !to || !body) return false;
+    if (!meta || !to || !body) return false;
     const c = config?.();
     if (!c?.smtp?.from) return false; // канал выключен — шлюз не зовётся
     const mailer = await resolveTransporter();
@@ -486,7 +499,7 @@ export function createEmailChannel({
       await mailer.sendMail({
         from: c.smtp.from,
         to,
-        subject: `Re: ${detail.thread.subject}`.slice(0, EMAIL_LIMITS.subject),
+        subject: `Re: ${meta.subject}`.slice(0, EMAIL_LIMITS.subject),
         text: body,
         messageId,
         inReplyTo: inReplyTo || undefined,

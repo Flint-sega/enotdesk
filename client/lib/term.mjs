@@ -48,7 +48,7 @@ export function spawnShellFor(platform, { consoleUser, uid, selfUid = process.ge
       if (selfUid === 0) {
         return {
           file: 'launchctl',
-          args: ['asuser', String(uid), '/usr/bin/sudo', '-u', validUser, '-H', '/bin/zsh'],
+          args: ['asuser', String(uid), '/usr/bin/sudo', '-n', '-u', validUser, '-H', '--', '/bin/zsh'],
           context: validUser,
         };
       }

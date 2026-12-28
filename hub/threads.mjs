@@ -153,7 +153,9 @@ export function createThreadsStore(db, { nowMs = Date.now } = {}) {
       row = db.prepare('SELECT * FROM contacts WHERE visitor_id = ?').get(visitorId) || null;
     }
     if (!row && email && allowEmailMerge) {
-      row = db.prepare('SELECT * FROM contacts WHERE email = ?').get(email) || null;
+      // P1-10a: никогда не склеиваем реальный email/manual контакт со строкой
+      // виджета (visitor_id IS NOT NULL), чтобы гость не мог заранее «застолбить» чужой email.
+      row = db.prepare('SELECT * FROM contacts WHERE email = ? AND visitor_id IS NULL').get(email) || null;
     }
     if (row) {
       db.prepare('UPDATE contacts SET visitor_id = COALESCE(visitor_id, ?), email = COALESCE(email, ?), name = COALESCE(name, ?) WHERE id = ?')

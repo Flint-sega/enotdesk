@@ -244,6 +244,7 @@ export default {
   "history.end.machine-revoked": "машина отозвана или удалена",
   "history.end.superseded": "заменён новым сеансом этого компьютера",
   "history.end.password-changed": "оператор сменил пароль",
+  "history.end.totp-enabled": "оператор включил двухфакторную защиту",
   "history.end.totp-disabled": "оператор отключил двухфакторную защиту",
   "history.end.operator-revoked": "права оператора сняты",
   "audit.title": "Журнал действий",

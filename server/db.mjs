@@ -338,6 +338,11 @@ export function runRetention(db, { retentionDays = 90, nowMs = Date.now() } = {}
   const invites = db.prepare('DELETE FROM invites WHERE expires_at <= ?').run(cut(30)).changes;
   const sessions = policy.historyDays > 0 ? purgeHistory(db, policy.historyDays, nowMs) : 0;
   const audit = policy.auditDays > 0 ? purgeAudit(db, policy.auditDays, nowMs) : 0;
+  // P2-4: убираем брошенные привязки host_identities без активных сеансов старше >=90 дней
+  const identDays = Math.max(retentionDays || 90, 90);
+  db.prepare(
+    "DELETE FROM host_identities WHERE updated_at < ? AND NOT EXISTS (SELECT 1 FROM sessions WHERE host_id = host_identities.host_id AND state != 'ended')"
+  ).run(cut(identDays));
   return { tokens, invites, sessions, audit };
 }
 

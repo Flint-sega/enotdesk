@@ -270,6 +270,8 @@ export function parseElevatedInstallArgs(argv = process.argv) {
   return out;
 }
 
+export const RESULT_FILE_RE = /^install-result-[a-f0-9]{16,32}\.txt$/;
+
 export function runElevatedAgentInstall({
   argv = process.argv,
   env = process.env,
@@ -287,10 +289,31 @@ export function runElevatedAgentInstall({
   const scExe = `${sys32}\\sc.exe`;
   const regExe = `${sys32}\\reg.exe`;
   const icaclsExe = `${sys32}\\icacls.exe`;
-  const writeResult = (line) => {
-    if (!args.result) return;
+
+  // P1-6: запираем %ProgramData%\EnotDesk ДО любых файловых операций и пишем результат
+  // строго в защищённую папку %ProgramData%\EnotDesk\install-results\<resultName>
+  // (доступную на запись только SYSTEM/Администраторам, на чтение Users).
+  // Повышенный процесс никогда не пишет и не удаляет файлы в пользовательском %TEMP%.
+  const acl = secureDir({ programData: env.PROGRAMDATA, platform: 'win32', fsApi });
+  if (!acl?.ok) return 1;
+
+  const programData = String(env.PROGRAMDATA || 'C:\\ProgramData').replace(/\\+$/, '');
+  const resultsDir = path.win32.join(programData, 'EnotDesk', 'install-results');
+  let resultPath = '';
+  if (RESULT_FILE_RE.test(args.result)) {
     try {
-      if (isPlainFile(args.result, fsApi)) fsApi.writeFileSync(args.result, `${line}\r\n`, 'utf8');
+      fsApi.mkdirSync(resultsDir, { recursive: true });
+      execFileSyncImpl(icaclsExe, [
+        resultsDir, '/inheritance:r', '/grant:r',
+        '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)R', '/L', '/Q',
+      ], { windowsHide: true, stdio: 'ignore', timeout: 30_000 });
+      resultPath = path.win32.join(resultsDir, args.result);
+    } catch { /* fallback: не пишем результат */ }
+  }
+  const writeResult = (line) => {
+    if (!resultPath) return;
+    try {
+      if (isPlainFile(resultPath, fsApi)) fsApi.writeFileSync(resultPath, `${line}\r\n`, 'utf8');
     } catch { /* результат недоступен */ }
   };
 
@@ -308,8 +331,6 @@ export function runElevatedAgentInstall({
   } catch {
     writeResult('ENOT_INSTALL_RESULT=FAIL job-read');
     return 1;
-  } finally {
-    try { fsApi.unlinkSync(args.job); } catch { /* уже удалён */ }
   }
   const actualSha = crypto.createHash('sha256').update(raw).digest('hex');
   if (actualSha !== args.jobSha256) {
@@ -331,12 +352,6 @@ export function runElevatedAgentInstall({
     return 1;
   }
 
-  const acl = secureDir({ programData: env.PROGRAMDATA, platform: 'win32', fsApi });
-  if (!acl?.ok) {
-    writeResult('ENOT_INSTALL_RESULT=FAIL acl');
-    return 1;
-  }
-
   const programFiles = String(env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files').replace(/\\+$/, '');
   const stdAppExe = `${programFiles}\\EnotDesk\\EnotDesk.exe`;
   let appExe;
@@ -348,7 +363,7 @@ export function runElevatedAgentInstall({
       writeResult('ENOT_INSTALL_RESULT=FAIL setup-sha');
       return 1;
     }
-    const stageDir = path.win32.join(env.PROGRAMDATA || 'C:\\ProgramData', 'EnotDesk', 'install-stage');
+    const stageDir = path.win32.join(programData, 'EnotDesk', 'install-stage');
     const stagedSetup = path.win32.join(stageDir, 'EnotDesk-Setup.exe');
     try {
       fsApi.mkdirSync(stageDir, { recursive: true });

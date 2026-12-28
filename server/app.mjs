@@ -678,6 +678,7 @@ export function createServer(opts = {}) {
         const uploadTimer = setTimeout(() => {
           timedOut = true;
           req.removeAllListeners('data');
+          try { req.destroy(); } catch { /* уже закрыт */ }
           try { out.destroy(); } catch { /* уже уничтожен */ }
           try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
           finish();
@@ -688,8 +689,9 @@ export function createServer(opts = {}) {
           total += chunk.length;
           if (total > cfg.relayMax) {
             aborted = true;
-            out.destroy();
             req.removeAllListeners('data');
+            try { out.destroy(); } catch { /* уже уничтожен */ }
+            try { req.destroy(); } catch { /* уже закрыт */ }
             try { fs.unlinkSync(filePath); } catch { /* ещё не создан */ }
             finish();
             return;
@@ -700,7 +702,8 @@ export function createServer(opts = {}) {
           }
         });
         req.on('end', () => out.end());
-        req.on('error', () => { failed = true; out.destroy(); });
+        req.on('aborted', () => { failed = true; try { out.destroy(); } catch { /* уже уничтожен */ } finish(); });
+        req.on('error', () => { failed = true; try { out.destroy(); } catch { /* уже уничтожен */ } finish(); });
         out.on('error', () => {
           failed = true;
           try { fs.unlinkSync(filePath); } catch { /* уже не существует */ }
@@ -1335,12 +1338,13 @@ export function createServer(opts = {}) {
       if (!user) return err(res, 401, 'unauthorized', 'Требуется авторизация');
       const locale = pickLocale(req.headers['accept-language']);
       const password = body?.password;
-      if (typeof password !== 'string' || !password) {
+      if (typeof password !== 'string' || !password || password.length > 128) {
         return err(res, 400, 'bad_request', t('totp.passwordRequired', {}, locale));
       }
-      // асинхронный scrypt + лимит: sync-проверка (~30 мс) без лимита позволяла
-      // держателю любого токена забивать event loop (ревью v0.4.6)
-      if (!cfg.limits.totp.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много попыток');
+      // асинхронный scrypt + лимит по IP и пользователю (P2-3)
+      if (!cfg.limits.totp.take(`ip:${ip(req)}`) || !cfg.limits.totp.take(`u:${user.id}`)) {
+        return err(res, 429, 'rate_limited', 'Слишком много попыток');
+      }
       const row = db.prepare('SELECT password, totp_enabled, totp_secret_enc FROM users WHERE id = ?').get(user.id);
       if (!row || !(await verifyPasswordAsync(password, row.password))) {
         return err(res, 403, 'wrong_password', t('err.wrong_password', {}, locale));
@@ -1356,8 +1360,8 @@ export function createServer(opts = {}) {
           return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
         }
         const upd = db.prepare(
-          'UPDATE users SET totp_enabled = 1, totp_last_counter = ? WHERE id = ? AND totp_enabled = 0'
-        ).run(counter, user.id);
+          'UPDATE users SET totp_enabled = 1, totp_last_counter = ? WHERE id = ? AND totp_enabled = 0 AND totp_secret_enc = ?'
+        ).run(counter, user.id, row.totp_secret_enc);
         if (upd.changes !== 1) return err(res, 409, 'totp_already', t('err.totp_already', {}, locale));
         const current = sha256(bearer(req) ?? '');
         db.prepare('DELETE FROM auth_tokens WHERE user_id = ? AND token_hash != ?').run(user.id, current);
@@ -1391,9 +1395,12 @@ export function createServer(opts = {}) {
       if (typeof password !== 'string' || !password || password.length > 128) {
         return err(res, 400, 'bad_request', t('totp.passwordRequired', {}, locale));
       }
-      if (!cfg.limits.totp.take(`ip:${ip(req)}`)) return err(res, 429, 'rate_limited', 'Слишком много попыток');
+      if (!cfg.limits.totp.take(`ip:${ip(req)}`) || !cfg.limits.totp.take(`u:${user.id}`)) {
+        return err(res, 429, 'rate_limited', 'Слишком много попыток');
+      }
       const row = db.prepare('SELECT password, totp_enabled, totp_secret_enc FROM users WHERE id = ?').get(user.id);
       if (!row || !(await verifyPasswordAsync(password, row.password))) {
+        auditLog(db, user.id, 'totp.disable.deny', user.id, { reason: 'wrong_password' });
         return err(res, 403, 'wrong_password', t('err.wrong_password', {}, locale));
       }
       if (!row.totp_enabled) return err(res, 409, 'totp_not_enabled', t('err.totp_not_enabled', {}, locale));
@@ -1401,7 +1408,10 @@ export function createServer(opts = {}) {
       const given = typeof body?.code === 'string'
         ? body.code.trim()
         : (typeof body?.totp === 'string' ? body.totp.trim() : '');
-      if (!given) return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
+      if (!given) {
+        auditLog(db, user.id, 'totp.disable.deny', user.id, { reason: 'bad_code' });
+        return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
+      }
       let secondOk = false;
       const secret = row.totp_secret_enc ? decryptSecret(secretKey, row.totp_secret_enc) : null;
       if (secret) {
@@ -1427,7 +1437,10 @@ export function createServer(opts = {}) {
           }
         }
       }
-      if (!secondOk) return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
+      if (!secondOk) {
+        auditLog(db, user.id, 'totp.disable.deny', user.id, { reason: 'bad_code' });
+        return err(res, 400, 'bad_code', t('err.bad_code', {}, locale));
+      }
       db.prepare('UPDATE users SET totp_secret_enc = NULL, totp_enabled = 0, totp_last_counter = NULL WHERE id = ?').run(user.id);
       db.prepare('DELETE FROM totp_backup_codes WHERE user_id = ?').run(user.id);
       // второй фактор снят: прочие токены умирают (как при смене пароля), текущий остаётся
@@ -1798,11 +1811,6 @@ export function createServer(opts = {}) {
     if (p === '/sessions' && req.method === 'POST') {
       const clientIp = ip(req);
       if (!cfg.limits.sessions.take(clientIp)) return err(res, 429, 'rate_limited', 'Слишком много запросов, попробуйте позже');
-      // потолок «висящих» регистраций с одного адреса: без авторизации иначе копить мусор.
-      // pending-consent считается тоже: иначе очередь «создал → клейм → создал»
-      // обходила потолок и выедала живые слоты сервера (ревью 11.12 SRV-03)
-      const waiting = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state IN ('waiting','pending-consent')").get(clientIp).c;
-      if (waiting >= 3) return err(res, 429, 'rate_limited', 'Слишком много активных запросов, попробуйте позже');
       // Закреплённый ID ПК (0B-2): защищён host_identities (hostSecret) и/или previousHostToken.
       const hostIdRaw = typeof body?.hostId === 'string' ? body.hostId.trim() : '';
       const hostId = /^\d{9}$/.test(hostIdRaw) ? hostIdRaw : null;
@@ -1820,11 +1828,14 @@ export function createServer(opts = {}) {
       // ADR 0042: ровно 2 пути — по ссылке (с подтверждением) и по ID+паролю
       // (вход сразу при autoApprovePassword: true). Голый ID без пароля отключён.
       const autoApprovePassword = body?.autoApprovePassword === true;
+      // P1-1: scrypt ДО синхронного блока проверок/записи в БД — исключаем
+      // TOCTOU при параллельном всплеске POST /sessions с одного IP или hostId.
+      const passwordHash = await hashPasswordAsync(password);
       let stale = [];
       let bindHostSecret = false;
       if (hostId) {
         const ident = db.prepare('SELECT owner_hash FROM host_identities WHERE host_id = ?').get(hostId);
-        stale = db.prepare("SELECT id, host_token_hash FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC").all(hostId);
+        stale = db.prepare("SELECT id, host_token_hash, created_ip, state FROM sessions WHERE host_id = ? AND state != 'ended' ORDER BY created_at DESC").all(hostId);
         if (ident) {
           if (!hostSecret || !hashEq(ident.owner_hash, hostSecret)) {
             return err(res, 403, 'host_id_mismatch', 'Идентификатор закреплён за другим компьютером');
@@ -1840,10 +1851,16 @@ export function createServer(opts = {}) {
           if (hostSecret) bindHostSecret = true;
         }
       }
-      // 0B-4: учитываем и waiting/pending-consent (<=3), и все не-ended (вкл. approved, <=maxActiveSessionsPerIp)
+      // потолок «висящих» регистраций и активных сеансов с одного IP (0B-4 + P1-1):
+      // вычитаем только те stale-сеансы, что принадлежали ЭТОМУ ЖЕ clientIp.
+      const staleWaitingSameIp = stale.filter((r) => r.created_ip === clientIp && (r.state === 'waiting' || r.state === 'pending-consent')).length;
+      const staleActiveSameIp = stale.filter((r) => r.created_ip === clientIp).length;
+      const waiting = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state IN ('waiting','pending-consent')").get(clientIp).c;
+      if (Math.max(0, waiting - staleWaitingSameIp) >= 3) {
+        return err(res, 429, 'rate_limited', 'Слишком много активных запросов, попробуйте позже');
+      }
       const activeFromIp = db.prepare("SELECT count(*) c FROM sessions WHERE created_ip = ? AND state != 'ended'").get(clientIp).c;
-      const netActiveFromIp = Math.max(0, activeFromIp - stale.length);
-      if (netActiveFromIp >= cfg.maxActiveSessionsPerIp) {
+      if (Math.max(0, activeFromIp - staleActiveSameIp) >= cfg.maxActiveSessionsPerIp) {
         return err(res, 429, 'rate_limited', 'Слишком много активных сеансов с вашего адреса, попробуйте позже');
       }
       for (const row of stale) endSession(row.id, 'superseded');
@@ -1858,7 +1875,7 @@ export function createServer(opts = {}) {
       const lease = new Date(Date.now() + cfg.leaseMs).toISOString();
       db.prepare(`INSERT INTO sessions (id, password_hash, host_token_hash, state, created_at, lease_expires_at, created_ip, host_id, allow_id_only, auto_approve_password)
                   VALUES (?,?,?,'waiting',?,?,?,?,0,?)`)
-        .run(id, await hashPasswordAsync(password), sha256(hostToken), now, lease, clientIp, hostId, autoApprovePassword ? 1 : 0);
+        .run(id, passwordHash, sha256(hostToken), now, lease, clientIp, hostId, autoApprovePassword ? 1 : 0);
       auditLog(db, null, 'session.create', id, hostId ? { hostId } : {});
       return ok(res, 201, {
         sessionId: id, password, hostToken, expiresAt: lease, allowIdOnly: false, autoApprovePassword,
@@ -3010,19 +3027,20 @@ export function createServer(opts = {}) {
         let msg;
         try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
         if (!msg || typeof msg !== 'object' || msg.type !== 'auth') return ws.close(4002, 'auth-first');
-        // 0B-1: строгая проверка типов до String()/шаблона — {toString:null} не роняет процесс
+        // 0B-1: строгая проверка типов до String()/шаблона — {toString:null} не роняет процесс;
+        // пустые/отсутствующие token/claimId отдают 4003 invalid-session по контракту WS.
         if (typeof msg.sessionId !== 'string' || !msg.sessionId || msg.sessionId.length > 64) {
           return ws.close(4002, 'bad-message');
         }
-        if (typeof msg.token !== 'string' || !msg.token || msg.token.length > 512) {
+        if (msg.token !== undefined && msg.token !== null && (typeof msg.token !== 'string' || msg.token.length > 512)) {
           return ws.close(4002, 'bad-message');
         }
-        if (msg.role === 'operator' && (typeof msg.claimId !== 'string' || !msg.claimId || msg.claimId.length > 128)) {
+        if (msg.role === 'operator' && msg.claimId !== undefined && msg.claimId !== null && (typeof msg.claimId !== 'string' || msg.claimId.length > 128)) {
           return ws.close(4002, 'bad-message');
         }
         const now = new Date().toISOString();
         const s = db.prepare('SELECT * FROM sessions WHERE id = ?').get(msg.sessionId);
-        if (!s || s.state === 'ended') {
+        if (!s || s.state === 'ended' || !msg.token) {
           return ws.close(4003, 'invalid-session');
         }
         if (msg.role === 'host') {
@@ -3045,9 +3063,7 @@ export function createServer(opts = {}) {
           if (s.lease_expires_at <= now && !inGrace) return ws.close(4003, 'invalid-session');
           role = 'host';
         } else if (msg.role === 'operator') {
-          if (typeof msg.claimId !== 'string' || !msg.claimId || msg.claimId.length > 128) {
-            return ws.close(4002, 'bad-message');
-          }
+          if (!msg.claimId) return ws.close(4003, 'invalid-session');
           const guest = guestSession(msg.token, s);
           if (guest) {
             if (msg.claimId !== s.claim_id) return ws.close(4003, 'invalid-session');

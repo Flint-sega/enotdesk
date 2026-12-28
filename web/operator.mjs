@@ -112,6 +112,10 @@ function forgetSession() {
   text($('op-file-list'), '');
   text($('file-op-status'), '');
   text($('op-chat-log'), '');
+  text($('op-term-out'), '');
+  text($('op-term-status'), '');
+  if ($('conn-id')) $('conn-id').value = '';
+  if ($('conn-password')) $('conn-password').value = '';
   resetTeam();
   account?.reset?.();
   records?.reset?.();
@@ -3333,8 +3337,9 @@ function wire() {
       const sock = ws;
       ws = null;
       stopMedia();
-      state.connect = null;
+      // P2-7: отправляем /end ДО обнуления state.connect, чтобы гостевой токен корректно подобрался в api()
       if (sid && serverApproved) await api('POST', `/sessions/${encodeURIComponent(sid)}/end`).catch(() => {});
+      state.connect = null;
       try { sock?.close(1000, 'logout'); } catch { /* уже закрыт */ }
     }
     if (!token) {

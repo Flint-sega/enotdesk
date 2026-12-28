@@ -10,22 +10,27 @@ import { createKeepAwake } from '../lib/keep-awake.mjs';
 import { createSessionSpawner } from '../lib/session-spawn.mjs';
 import { showToast } from '../lib/notify.mjs';
 import { secureProgramDataDir, aclPlan } from '../lib/programdata-acl.mjs';
-import { createMachineServices } from '../lib/machine-services.mjs';
+import { createMachineServices, writeUniqueWin32Handle } from '../lib/machine-services.mjs';
 import { spawnShellFor } from '../lib/term.mjs';
 import { runElevatedAgentInstall, RESULT_OK } from '../lib/agent-install.mjs';
 import { fileMeta, fileDone } from '../lib/file-transfer.mjs';
 
 const MAIN_SRC = fs.readFileSync(new URL('../main.mjs', import.meta.url), 'utf8');
 const WIN_SVC_SRC = fs.readFileSync(new URL('../lib/win-service.mjs', import.meta.url), 'utf8');
+const CLIENT_VIEW_SRC = fs.readFileSync(new URL('../renderer/views/client-view.js', import.meta.url), 'utf8');
 
 test('0C-1, 0C-2, 0C-3, 0C-8: main.mjs закрывает join bypass, ротирует helpPassword, блокирует ввод/буфер в паузе и не шлёт waiting hostToken в диагностику', () => {
-  // 0C-1: applyJoinLink / startJoin не рвут активный сеанс и отключают autoApprovePassword
+  // 0C-1 + P1-4: applyJoinLink / startJoin не рвут активный сеанс, уважают firstRun() и #toggle-accept
   const applyFn = MAIN_SRC.slice(MAIN_SRC.indexOf('function applyJoinLink(raw)'), MAIN_SRC.indexOf('async function confirmJoinServer'));
-  assert.match(applyFn, /if \(gate\.isOpen\(\)\)/);
+  assert.match(applyFn, /if \(gate\.isOpen\(\) \|\| firstRun\(\)\)/);
   const startJoinFn = MAIN_SRC.slice(MAIN_SRC.indexOf('function startJoin(parsed)'), MAIN_SRC.indexOf('function flushPendingInvite'));
+  assert.match(startJoinFn, /if \(gate\.isOpen\(\) \|\| firstRun\(\)\)/);
   assert.match(startJoinFn, /nextSessionForJoin = true/);
   assert.match(startJoinFn, /rotateHelpPassword\(\)/);
   assert.match(MAIN_SRC, /autoApprovePassword:\s*!nextSessionForJoin/);
+  const joinViewFn = CLIENT_VIEW_SRC.slice(CLIENT_VIEW_SRC.indexOf('async function handleJoinStart('), CLIENT_VIEW_SRC.indexOf("$('btn-cancel-wait')"));
+  assert.match(joinViewFn, /st === 'connected' \|\| st === 'consent'/);
+  assert.match(joinViewFn, /if \(toggle && !toggle\.checked\) return;/);
 
   // 0C-2: ротация helpPassword в finishSignal() и при session.end
   const finishFn = MAIN_SRC.slice(MAIN_SRC.indexOf('function finishSignal()'), MAIN_SRC.indexOf('function startHeartbeat()'));
@@ -158,6 +163,93 @@ test('0C-6 (ProgramData): dropLinks чистит ссылки на глубин�
   assert.equal(res.ok, true);
   assert.deepEqual(res.removed.sort(), ['evil-junction', 'hardlink.txt']);
   assert.equal(map.has(`${DIR}\\sub\\deep\\evil-junction`), false);
+
+  // P1-8: если корень подменён на junction после icacls — fail-closed (dir-is-link-after-lock)
+  let swapped = false;
+  const raceFs = {
+    ...fsApi,
+    lstatSync: (p) => {
+      if (p === DIR && swapped) return stat({ kind: 'link' });
+      return fsApi.lstatSync(p);
+    },
+  };
+  const raceRes = secureProgramDataDir({
+    platform: 'win32',
+    programData: 'C:\\ProgramData',
+    fsApi: raceFs,
+    run: (args) => { if (args[1] === '/inheritance:r') swapped = true; },
+  });
+  assert.equal(raceRes.ok, false);
+  assert.match(raceRes.error, /dir-is-link-after-lock/);
+
+  // P1-8: глубина > 64 падает fail-closed
+  const deepMap = new Map([[DIR, { kind: 'dir' }]]);
+  let cur = DIR;
+  for (let i = 0; i < 70; i += 1) {
+    cur = `${cur}\\d${i}`;
+    deepMap.set(cur, { kind: 'dir' });
+  }
+  const deepFs = {
+    lstatSync: (p) => { const e = deepMap.get(p); if (!e) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return stat(e); },
+    mkdirSync: (p) => { if (!deepMap.has(p)) deepMap.set(p, { kind: 'dir' }); },
+    readdirSync: (d) => [...deepMap.keys()].filter((k) => path.win32.dirname(k) === d).map((k) => ({ name: path.win32.basename(k) })),
+    rmdirSync: () => {},
+    unlinkSync: () => {},
+  };
+  const deepRes = secureProgramDataDir({ platform: 'win32', programData: 'C:\\ProgramData', fsApi: deepFs, run: () => {} });
+  assert.equal(deepRes.ok, false);
+  assert.match(deepRes.error, /dir-depth-exceeded/);
+});
+
+test('P1-7 (machine-services): Win32 handle-based write проверяет GetFinalPathNameByHandleW и удаляет чужой путь по хендлу', () => {
+  const events = [];
+  const makeWinApi = (finalPath) => ({
+    CreateFileW: (p, access, share, sa, disp, flags) => {
+      events.push({ fn: 'CreateFileW', p, disp, flags });
+      return 42n;
+    },
+    GetFinalPathNameByHandleW: (_h, buf) => {
+      const encoded = Buffer.from(finalPath, 'utf16le');
+      new Uint8Array(buf.buffer).set(encoded);
+      return finalPath.length;
+    },
+    WriteFile: (_h, slice, len, outWritten) => {
+      events.push({ fn: 'WriteFile', len });
+      outWritten[0] = len;
+      return 1;
+    },
+    SetFileInformationByHandle: (_h, cls, info) => {
+      events.push({ fn: 'SetFileInformationByHandle', cls, del: info[0] });
+      return 1;
+    },
+    CloseHandle: () => { events.push({ fn: 'CloseHandle' }); return 1; },
+    GetLastError: () => 0,
+  });
+
+  // 1) легитимный путь внутри C:\Users\Public\EnotDesk Files → пишет через WriteFile
+  const ok = writeUniqueWin32Handle(
+    'C:\\Users\\Public\\EnotDesk Files',
+    'C:\\Users\\Public\\EnotDesk Files',
+    'report.txt',
+    Buffer.from('OK'),
+    { winApi: makeWinApi('\\\\?\\C:\\Users\\Public\\EnotDesk Files\\report.txt') },
+  );
+  assert.equal(ok.ok, true);
+  assert.ok(events.some((e) => e.fn === 'WriteFile'));
+  assert.ok(!events.some((e) => e.fn === 'SetFileInformationByHandle'));
+
+  // 2) подменённый junction указывает в C:\Windows\System32 → отказ + SetFileInformationByHandle(4, 1), без WriteFile
+  events.length = 0;
+  const evil = writeUniqueWin32Handle(
+    'C:\\Users\\Public\\EnotDesk Files',
+    'C:\\Users\\Public\\EnotDesk Files',
+    'pwn.dll',
+    Buffer.from('BAD'),
+    { winApi: makeWinApi('\\\\?\\C:\\Windows\\System32\\pwn.dll') },
+  );
+  assert.equal(evil.ok, false);
+  assert.ok(!events.some((e) => e.fn === 'WriteFile'), 'WriteFile не вызван на чужом пути');
+  assert.ok(events.some((e) => e.fn === 'SetFileInformationByHandle' && e.cls === 4 && e.del === 1), 'удаление только по открытому хендлу');
 });
 
 test('0C-6 (machine-services): атомарная запись O_EXCL не перезаписывает существующий файл и режет symlink на реальной ФС', async (t) => {
@@ -194,11 +286,12 @@ test('0C-6 (machine-services): атомарная запись O_EXCL не пе�
   assert.equal(fs.existsSync(path.join(evilTarget, 'pwn.txt')), false);
 });
 
-test('0C-6 (UAC install): runElevatedAgentInstall режет подменённый job.json и настраивает службу без .cmd', (t) => {
+test('0C-6 + P1-5 + P1-6 (UAC install): runElevatedAgentInstall режет подменённый job.json, пишет результат только в ProgramData и не удаляет %TEMP%', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'enot-uac-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const jobFile = path.join(tmp, 'job.json');
-  const resFile = path.join(tmp, 'install.log');
+  const resName = 'install-result-0123456789abcdef01234567.txt';
+  const expectedResPath = `C:\\ProgramData\\EnotDesk\\install-results\\${resName}`;
   const goodJob = JSON.stringify({
     serverUrl: 'https://support.ruenot.site',
     code: 'valid-code-123456',
@@ -207,61 +300,79 @@ test('0C-6 (UAC install): runElevatedAgentInstall режет подменённ�
   });
   const goodHash = crypto.createHash('sha256').update(goodJob).digest('hex');
 
-  // 1) подмена job.json после расчёта хеша → FAIL job-tampered, 0 вызовов exec
-  fs.writeFileSync(jobFile, `${goodJob} `);
-  const execCalls = [];
+  // 1) подмена job.json после расчёта хеша → FAIL job-tampered, результат пишется только в ProgramData, job не удаляется админом
+  const fakeBadFiles = new Map([[jobFile, Buffer.from(`${goodJob} `)]]);
+  let unlinkedByAdmin = 0;
+  const makeFakeFs = (store) => ({
+    lstatSync: (p) => {
+      if (store.has(p)) return { isFile: () => true, isSymbolicLink: () => false, nlink: 1 };
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    readFileSync: (p) => store.get(p),
+    unlinkSync: (p) => { unlinkedByAdmin += 1; store.delete(p); },
+    mkdirSync: () => {},
+    writeFileSync: (p, d) => store.set(p, Buffer.from(d)),
+    existsSync: (p) => store.has(p),
+  });
+  const badExecCalls = [];
   const rcBad = runElevatedAgentInstall({
-    argv: ['exe', '--install-agent-service', '--job', jobFile, '--job-sha256', goodHash, '--result', resFile],
-    execFileSyncImpl: (...a) => execCalls.push(a),
+    argv: ['exe', '--install-agent-service', '--job', jobFile, '--job-sha256', goodHash, '--result', resName],
+    env: { SystemRoot: 'C:\\Windows', ProgramW6432: 'C:\\Program Files', PROGRAMDATA: 'C:\\ProgramData' },
+    fsApi: makeFakeFs(fakeBadFiles),
+    execFileSyncImpl: (...a) => badExecCalls.push(a),
     secureDir: () => ({ ok: true }),
     sleepSync: () => {},
   });
   assert.equal(rcBad, 1);
-  assert.equal(execCalls.length, 0);
-  assert.match(fs.readFileSync(resFile, 'utf8'), /FAIL job-tampered/);
+  assert.equal(unlinkedByAdmin, 0, 'повышенный процесс не удаляет файлы в пользовательском %TEMP%');
+  assert.ok(!badExecCalls.some(([bin]) => bin.endsWith('sc.exe')), 'sc.exe не вызван при подмене job');
+  assert.match(fakeBadFiles.get(expectedResPath).toString('utf8'), /FAIL job-tampered/);
+
+  // 1b) произвольный путь в --result отклоняется (никакой записи вне install-results)
+  const evilStore = new Map([[jobFile, Buffer.from(`${goodJob} `)]]);
+  runElevatedAgentInstall({
+    argv: ['exe', '--install-agent-service', '--job', jobFile, '--job-sha256', goodHash, '--result', 'C:\\Windows\\win.ini'],
+    env: { SystemRoot: 'C:\\Windows', ProgramW6432: 'C:\\Program Files', PROGRAMDATA: 'C:\\ProgramData' },
+    fsApi: makeFakeFs(evilStore),
+    execFileSyncImpl: () => {},
+    secureDir: () => ({ ok: true }),
+    sleepSync: () => {},
+  });
+  assert.equal(evilStore.has('C:\\Windows\\win.ini'), false);
 
   // 2) валидный job → прямые вызовы %SystemRoot%\System32\*, без .cmd, и очистка EDESK_AGENT_CODE в finally
+  const execCalls = [];
   const fakeFiles = new Map([
     [jobFile, Buffer.from(goodJob)],
     ['C:\\Program Files\\EnotDesk\\EnotDesk.exe', Buffer.from('MZ')],
     ['C:\\Windows\\System32\\config\\systemprofile\\AppData\\Roaming\\EnotDesk\\agent\\agent-token.json', Buffer.from('{}')],
   ]);
-  const fakeFs = {
-    lstatSync: (p) => {
-      if (fakeFiles.has(p)) return { isFile: () => true, isSymbolicLink: () => false, nlink: 1 };
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    },
-    readFileSync: (p) => fakeFiles.get(p),
-    unlinkSync: (p) => fakeFiles.delete(p),
-    mkdirSync: () => {},
-    writeFileSync: (p, d) => fakeFiles.set(p, Buffer.from(d)),
-    existsSync: (p) => fakeFiles.has(p),
-  };
   const rcOk = runElevatedAgentInstall({
-    argv: ['exe', '--install-agent-service', '--job', jobFile, '--job-sha256', goodHash, '--result', resFile],
+    argv: ['exe', '--install-agent-service', '--job', jobFile, '--job-sha256', goodHash, '--result', resName],
     env: { SystemRoot: 'C:\\Windows', ProgramW6432: 'C:\\Program Files', PROGRAMDATA: 'C:\\ProgramData' },
-    fsApi: fakeFs,
+    fsApi: makeFakeFs(fakeFiles),
     execFileSyncImpl: (bin, args) => execCalls.push([bin, args]),
     secureDir: () => ({ ok: true }),
     sleepSync: () => {},
   });
   assert.equal(rcOk, 0);
-  assert.equal(fakeFiles.get(resFile).toString('utf8').trim(), RESULT_OK);
+  assert.equal(fakeFiles.get(expectedResPath).toString('utf8').trim(), RESULT_OK);
   assert.ok(execCalls.every(([bin]) => bin.startsWith('C:\\Windows\\System32\\')), 'только абсолютные System32 бинарники');
-  // последний reg add сбрасывает EDESK_AGENT_CODE
   const regCalls = execCalls.filter(([bin]) => bin.endsWith('reg.exe'));
   assert.ok(regCalls.length >= 4);
   assert.ok(!regCalls.at(-1)[1].join(' ').includes('EDESK_AGENT_CODE'));
-  // и в main.mjs больше нет run.cmd в enot:installAgentService
+  // main.mjs: нет run.cmd, аргументы в кавычках (PS 5.1 пробелы), нет повышения process.execPath из %TEMP%
   const uacBlock = MAIN_SRC.slice(MAIN_SRC.indexOf("ipcMain.handle('enot:installAgentService'"), MAIN_SRC.indexOf("ipcMain.handle('enot:request'"));
   assert.doesNotMatch(uacBlock, /run\.cmd|install\.cmd/);
+  assert.doesNotMatch(uacBlock, /elevatedExe\s*=.*process\.execPath/);
+  assert.match(uacBlock, /quoteWinArg/);
   assert.match(uacBlock, /--install-agent-service/);
 });
 
-test('0C-7: macOS spawnShellFor при selfUid === 0 сбрасывает UID через sudo -u <consoleUser> -H', () => {
+test('0C-7 + P2-11: macOS spawnShellFor при selfUid === 0 сбрасывает UID через sudo -n -u <consoleUser> -H --', () => {
   const rootDrop = spawnShellFor('darwin', { consoleUser: 'alice', uid: 501, selfUid: 0 });
   assert.equal(rootDrop.file, 'launchctl');
-  assert.deepEqual(rootDrop.args, ['asuser', '501', '/usr/bin/sudo', '-u', 'alice', '-H', '/bin/zsh']);
+  assert.deepEqual(rootDrop.args, ['asuser', '501', '/usr/bin/sudo', '-n', '-u', 'alice', '-H', '--', '/bin/zsh']);
   assert.equal(rootDrop.context, 'alice');
 
   const nonRoot = spawnShellFor('darwin', { consoleUser: 'alice', uid: 501, selfUid: 501 });

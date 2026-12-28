@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { encryptSecret, decryptSecret, secretKeyBytes } from './totp.mjs';
 
@@ -89,11 +91,15 @@ export function isBlockedIp(addr) {
     const allZero5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
     // :: и ::1
     if (allZero5 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
-    // IPv4-mapped ::ffff:a.b.c.d и устаревший IPv4-compatible ::a.b.c.d
+    // IPv4-mapped ::ffff:a.b.c.d, SIIT ::ffff:0:a.b.c.d и устаревший IPv4-compatible ::a.b.c.d
     if (allZero5 && (g[5] === 0xffff || g[5] === 0)) {
       return isBlockedIpv4Bytes(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
     }
-    // NAT64 64:ff9b::/96
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isBlockedIpv4Bytes(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+    }
+    // NAT64 well-known 64:ff9b::/96 и local-use RFC 8215 64:ff9b:1::/48
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 1) return true;
     if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
       return isBlockedIpv4Bytes(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
     }
@@ -103,7 +109,7 @@ export function isBlockedIp(addr) {
     if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
-  return false;
+  return true; // P2-1: fail closed на не-IP строках
 }
 
 function isBlockedHostnameLiteral(host) {
@@ -114,8 +120,47 @@ function isBlockedHostnameLiteral(host) {
   return false;
 }
 
+// P1-3: закрепляем проверенный IP прямо в сокет (custom lookup), чтобы исключить
+// DNS rebinding TOCTOU между hostAllowedAsync и вторым резолвом внутри fetch().
+function postPinned(parsed, pinned, headers, body, timeoutMs) {
+  return new Promise((resolve) => {
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const isHttps = parsed.protocol === 'https:';
+    let settled = false;
+    const done = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+    const req = mod.request({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Length': Buffer.byteLength(body, 'utf8'),
+      },
+      ...(isHttps ? { servername: parsed.hostname } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+      lookup: (_hostname, options, cb) => {
+        if (options && options.all) {
+          cb(null, [{ address: pinned.address, family: pinned.family }]);
+        } else {
+          cb(null, pinned.address, pinned.family);
+        }
+      },
+    }, (res) => {
+      const ok = res.statusCode >= 200 && res.statusCode < 300;
+      res.resume();
+      res.once('end', () => done(ok));
+      res.once('close', () => done(ok));
+      res.once('error', () => done(false));
+    });
+    req.on('error', () => done(false));
+    req.end(body, 'utf8');
+  });
+}
+
 export function createWebhooks(db, {
-  fetchImpl = (...args) => globalThis.fetch(...args),
+  fetchImpl = null,
   lookupImpl = (host) => dns.promises.lookup(host, { all: true, verbatim: true }),
   allowHosts = process.env.ENOT_WEBHOOK_ALLOW_HOSTS ?? '',
   nowMs = Date.now,
@@ -151,26 +196,39 @@ export function createWebhooks(db, {
     return !isBlockedHostnameLiteral(host);
   }
 
-  async function hostAllowedAsync(urlStr) {
+  async function resolveAllowedTarget(urlStr) {
     let parsed;
-    try { parsed = new URL(urlStr); } catch { return false; }
-    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
-    if (parsed.username || parsed.password) return false;
+    try { parsed = new URL(urlStr); } catch { return { ok: false }; }
+    if (!['http:', 'https:'].includes(parsed.protocol)) return { ok: false };
+    if (parsed.username || parsed.password) return { ok: false };
     const host = normalizeHost(parsed.hostname);
-    if (!host) return false;
-    if (allowedSet.has(host)) return true;
-    if (isBlockedHostnameLiteral(host)) return false;
+    if (!host) return { ok: false };
+    const explicitlyAllowed = allowedSet.has(host);
+    if (!explicitlyAllowed && isBlockedHostnameLiteral(host)) return { ok: false };
+    const literalKind = net.isIP(host);
+    if (literalKind) {
+      if (!explicitlyAllowed && isBlockedIp(host)) return { ok: false };
+      return { ok: true, parsed, pinned: { address: host, family: literalKind } };
+    }
     try {
       const addrs = await lookupImpl(host);
-      if (!Array.isArray(addrs) || addrs.length === 0) return false;
+      if (!Array.isArray(addrs) || addrs.length === 0) return { ok: false };
+      let first = null;
       for (const item of addrs) {
         const ipAddr = typeof item === 'string' ? item : item?.address;
-        if (!ipAddr || isBlockedIp(ipAddr)) return false;
+        const fam = net.isIP(ipAddr || '');
+        if (!ipAddr || !fam) return { ok: false };
+        if (!explicitlyAllowed && isBlockedIp(ipAddr)) return { ok: false };
+        if (!first) first = { address: ipAddr, family: fam };
       }
-      return true;
+      return first ? { ok: true, parsed, pinned: first } : { ok: false };
     } catch {
-      return false;
+      return { ok: false };
     }
+  }
+
+  async function hostAllowedAsync(urlStr) {
+    return (await resolveAllowedTarget(urlStr)).ok;
   }
 
   // unref: зависшие ретраи не держат процесс при завершении сервера
@@ -181,16 +239,21 @@ export function createWebhooks(db, {
 
   async function attempt(url, secret, body) {
     try {
-      if (!(await hostAllowedAsync(url))) return false;
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Enot-Signature': sign(body, secret) },
-        body,
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      await res?.body?.cancel?.().catch(() => {});
-      return !!res?.ok; // не-2xx — тоже сбой доставки
+      const target = await resolveAllowedTarget(url);
+      if (!target.ok) return false;
+      const headers = { 'Content-Type': 'application/json', 'X-Enot-Signature': sign(body, secret) };
+      if (typeof fetchImpl === 'function') {
+        const res = await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body,
+          redirect: 'error',
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        await res?.body?.cancel?.().catch(() => {});
+        return !!res?.ok; // не-2xx — тоже сбой доставки
+      }
+      return await postPinned(target.parsed, target.pinned, headers, body, timeoutMs);
     } catch { return false; } // сетевой сбой / редирект / таймаут — ретрай, наружу не бросается
   }
 

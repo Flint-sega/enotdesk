@@ -444,6 +444,24 @@ test('0E-8: widget cannot take over email/manual contact or list non-chat thread
     headers: { origin: 'https://evil.example', 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(spoofCors.status, 403);
+
+  // P1-10a: reverse contact squatting — widget guest pre-squats victim2@corp.test,
+  // later real manual/email ticket MUST NOT merge onto the attacker's widget contact
+  const squat = await fetch(`${h.base}/api/hub/widget/create`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+    body: JSON.stringify({ visitorId: STRONG_V2, email: 'victim2@corp.test', name: 'Spoofed Name' }),
+  });
+  assert.equal(squat.status, 201);
+  const realTicket = await fetch(`${h.base}/api/hub/threads`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ subject: 'Real ticket', text: 'Real body', contact: { email: 'victim2@corp.test', name: 'Real Victim' } }),
+  });
+  assert.equal(realTicket.status, 201);
+  const realJson = await realTicket.json();
+  assert.equal(realJson.thread.contact.visitorId, null, 'real ticket uses isolated contact with visitor_id IS NULL');
+  assert.equal(realJson.thread.contact.name, 'Real Victim', 'contact name not poisoned by widget squatter');
 });
 
 // ---- 0E-9 & 0E-10: /ws/console session revocation & strict Origin separation ----

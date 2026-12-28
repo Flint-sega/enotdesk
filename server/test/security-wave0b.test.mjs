@@ -355,3 +355,54 @@ test('0B-16 & 0B-17: rate-limit на PATCH /sessions/:id/policy и PATCH /auth/p
   const audit = await api(base, 'GET', '/audit', { token: admin.token });
   assert.ok(audit.json.items.some((a) => a.action === 'auth.password.deny'), 'отказ смены пароля записан в аудит');
 });
+
+test('P1-1: конкурентный burst POST /sessions не обходит лимит 3 waiting на IP', async (t) => {
+  const dbPath = tmpDb(t);
+  const { base } = await startServer(t, { dbPath });
+  const results = await Promise.all(
+    Array.from({ length: 10 }, () => api(base, 'POST', '/sessions')),
+  );
+  const created = results.filter((r) => r.status === 201);
+  const rejected = results.filter((r) => r.status === 429);
+  assert.ok(created.length <= 3, `ожидали не более 3 созданных сеансов, получили ${created.length}`);
+  assert.equal(created.length + rejected.length, 10, 'все остальные запросы отклонены с 429');
+});
+
+test('P1-3 & P2-1: webhook DNS-pinning (single lookup) и fail-closed isBlockedIp', async (t) => {
+  assert.equal(isBlockedIp('not-an-ip'), true, 'не-IP строка блокируется (fail-closed)');
+  assert.equal(isBlockedIp('64:ff9b:1::1'), true, 'RFC 8215 local-use NAT64 блокируется');
+  assert.equal(isBlockedIp('::ffff:0:127.0.0.1'), true, 'SIIT ::ffff:0:127.0.0.1 блокируется');
+  assert.equal(isBlockedIp('1.1.1.1'), false, 'публичный IPv4 разрешён');
+
+  let receivedHost = '';
+  let receivedSig = '';
+  const srv = http.createServer((req, res) => {
+    receivedHost = String(req.headers.host || '');
+    receivedSig = String(req.headers['x-enot-signature'] || '');
+    req.resume();
+    req.on('end', () => { res.writeHead(200); res.end('ok'); });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  let lookupCalls = 0;
+  const wh = createWebhooks(db, {
+    secretKey: 'k'.repeat(32),
+    allowHosts: ['pin.example'],
+    retryDelays: [],
+    lookupImpl: async () => {
+      lookupCalls++;
+      // если бы http.request повторно резолвил DNS, второй вызов вернул бы IMDS
+      return lookupCalls === 1 ? [{ address: '127.0.0.1' }] : [{ address: '169.254.169.254' }];
+    },
+  });
+  const port = srv.address().port;
+  assert.equal(wh.configure(`http://pin.example:${port}/hook`, 'secret-pin').ok, true);
+  const ok = await wh.emit('session.started', { sid: '123456789' });
+  assert.equal(ok, true, 'доставка через postPinned прошла успешно');
+  assert.equal(lookupCalls, 1, 'DNS резолвится ровно один раз (pinned socket lookup)');
+  assert.equal(receivedHost, `pin.example:${port}`, 'заголовок Host сохранён');
+  assert.match(receivedSig, /^[0-9a-f]{64}$/, 'подпись HMAC-SHA256 передана');
+});

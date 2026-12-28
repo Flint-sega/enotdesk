@@ -49,9 +49,10 @@ fi
 DEST="$DEPLOY_USER@$HOST"
 
 TMP="$(mktemp -d)"
+KEEP_REMOTE_DIR=0
 cleanup() {
   rm -rf "$TMP"
-  if [ -n "${REMOTE_DIR:-}" ]; then
+  if [ "$KEEP_REMOTE_DIR" = "0" ] && [ -n "${REMOTE_DIR:-}" ]; then
     "${SSH[@]}" "$DEST" "rm -rf '$REMOTE_DIR'" >/dev/null 2>&1 || true
   fi
 }
@@ -147,6 +148,8 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 
 if [ "$finished" != "1" ]; then
+  # P2-8: установщик ещё может работать под nohup — не удаляем REMOTE_DIR под ним
+  KEEP_REMOTE_DIR=1
   echo "--- последние 30 строк лога на сервере ($REMOTE_LOG) ---" >&2
   "${SSH[@]}" "$DEST" "tail -n 30 '$REMOTE_LOG' 2>/dev/null" >&2 || true
   die "установка не завершилась за 10 минут — проверьте лог на сервере"

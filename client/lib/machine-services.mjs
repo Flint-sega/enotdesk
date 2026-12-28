@@ -6,12 +6,121 @@
 import path from 'node:path';
 import os from 'node:os';
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import { parseChatMessage } from './chat.mjs';
 import { isPlainFile } from './programdata-acl.mjs';
 import {
   parseFileControl, createFileReceiver, fileAccept, fileReject,
   sanitizeFileName, FILE_MAX,
 } from './file-transfer.mjs';
+
+const require = createRequire(import.meta.url);
+let cachedWinHandleApi;
+
+// P1-7: хендл-ориентированная запись на Windows через CreateFileW +
+// GetFinalPathNameByHandleW + SetFileInformationByHandle (FileDispositionInfo).
+// Никаких path-based realpathSync/unlinkSync после открытия файла: подмена
+// %PUBLIC%\EnotDesk Files на NTFS-junction не даёт LocalSystem писать или
+// удалять чужие файлы.
+function loadWinHandleApi(koffiMod) {
+  if (!koffiMod && cachedWinHandleApi !== undefined) return cachedWinHandleApi;
+  try {
+    const koffi = koffiMod ?? require('koffi');
+    const k32 = koffi.load('kernel32.dll');
+    const api = {
+      CreateFileW: k32.func('void * __stdcall CreateFileW(const str16 lpFileName, uint32 dwDesiredAccess, uint32 dwShareMode, void *lpSecurityAttributes, uint32 dwCreationDisposition, uint32 dwFlagsAndAttributes, void *hTemplateFile)'),
+      GetFinalPathNameByHandleW: k32.func('uint32 __stdcall GetFinalPathNameByHandleW(void *hFile, uint16 *lpszFilePath, uint32 cchFilePath, uint32 dwFlags)'),
+      WriteFile: k32.func('int __stdcall WriteFile(void *hFile, const uint8 *lpBuffer, uint32 nNumberOfBytesToWrite, uint32 *lpNumberOfBytesWritten, void *lpOverlapped)'),
+      SetFileInformationByHandle: k32.func('int __stdcall SetFileInformationByHandle(void *hFile, int FileInformationClass, const uint8 *lpFileInformation, uint32 dwBufferSize)'),
+      CloseHandle: k32.func('int __stdcall CloseHandle(void *hObject)'),
+      GetLastError: k32.func('uint32 __stdcall GetLastError()'),
+    };
+    if (!koffiMod) cachedWinHandleApi = api;
+    return api;
+  } catch {
+    if (!koffiMod) cachedWinHandleApi = null;
+    return null;
+  }
+}
+
+export function stripWinDevicePrefix(p) {
+  const s = String(p ?? '');
+  if (s.startsWith('\\\\?\\UNC\\')) return `\\\\${s.slice(8)}`;
+  if (s.startsWith('\\\\?\\')) return s.slice(4);
+  return s;
+}
+
+export function isInvalidWinHandle(h) {
+  if (h === null || h === undefined || h === 0 || h === -1 || h === -1n) return true;
+  if (typeof h === 'bigint' && (h === 0n || h === 0xffffffffn || h === 0xffffffffffffffffn)) return true;
+  if (typeof h === 'number' && (h === 0 || h === -1 || h === 0xffffffff)) return true;
+  return false;
+}
+
+export function writeUniqueWin32Handle(dir, realDir, name, buf, { winApi, koffi } = {}) {
+  const api = winApi ?? loadWinHandleApi(koffi);
+  if (!api) return { ok: false, reason: 'win32-handle-api-unavailable' };
+  const ext = path.win32.extname(name);
+  const base = path.win32.basename(name, ext);
+  const expectedDirLower = stripWinDevicePrefix(path.win32.resolve(realDir)).replace(/\\+$/, '').toLowerCase();
+  const GENERIC_WRITE = 0x40000000;
+  const DELETE = 0x00010000;
+  const CREATE_NEW = 1;
+  const FILE_ATTRIBUTE_NORMAL = 0x80;
+  const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+  const FILE_DISPOSITION_INFO = 4;
+  const ERROR_FILE_EXISTS = 80;
+  const ERROR_ALREADY_EXISTS = 183;
+
+  for (let i = 0; i < 1000; i += 1) {
+    const fileName = i === 0 ? name : `${base}-${i}${ext}`;
+    const candidate = path.win32.join(dir, fileName);
+    const h = api.CreateFileW(
+      candidate,
+      GENERIC_WRITE | DELETE,
+      0,
+      null,
+      CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      null,
+    );
+    if (isInvalidWinHandle(h)) {
+      const code = api.GetLastError();
+      if (code === ERROR_FILE_EXISTS || code === ERROR_ALREADY_EXISTS) continue;
+      return { ok: false, reason: `CreateFileW failed (${code})` };
+    }
+    let keep = false;
+    try {
+      const pathBuf = new Uint16Array(32768);
+      const len = api.GetFinalPathNameByHandleW(h, pathBuf, pathBuf.length, 0);
+      if (!len || len >= pathBuf.length) {
+        return { ok: false, reason: 'GetFinalPathNameByHandleW failed' };
+      }
+      const finalPath = stripWinDevicePrefix(Buffer.from(pathBuf.buffer, 0, len * 2).toString('utf16le'));
+      const finalParentLower = path.win32.dirname(finalPath).replace(/\\+$/, '').toLowerCase();
+      if (finalParentLower !== expectedDirLower) {
+        return { ok: false, reason: 'файл оказался за пределами целевого каталога' };
+      }
+      let written = 0;
+      const outWritten = new Uint32Array(1);
+      while (written < buf.length) {
+        const slice = buf.subarray(written);
+        const okWrite = api.WriteFile(h, slice, slice.length, outWritten, null);
+        if (!okWrite || outWritten[0] === 0) return { ok: false, reason: 'WriteFile failed' };
+        written += outWritten[0];
+      }
+      keep = true;
+      return { ok: true, path: candidate };
+    } finally {
+      if (!keep) {
+        // Удаляем СТРОГО по открытому дескриптору (никакого path-based unlinkSync!)
+        try { api.SetFileInformationByHandle(h, FILE_DISPOSITION_INFO, new Uint8Array([1]), 1); } catch { /* ignore */ }
+      }
+      try { api.CloseHandle(h); } catch { /* ignore */ }
+    }
+  }
+  return { ok: false, reason: 'слишком много коллизий имени файла' };
+}
 
 export const CHAT_TOAST_MAX = 500;
 // Троттл тостов чата (ревью v0.5: на Windows WTSSendMessageW — модальный диалог,
@@ -33,6 +142,7 @@ export function createMachineServices({
   home = os.homedir(),
   notify = () => {},
   log = console,
+  winWriteUnique = null,
 } = {}) {
   const dir = machineFilesDir({ platform, env, home });
 
@@ -124,7 +234,10 @@ export function createMachineServices({
           return;
         }
       }
-      const target = writeUniqueSafe(fsImpl, dir, realDir, name, buf);
+      const useWinHandle = platform === 'win32' && (typeof winWriteUnique === 'function' || (process.platform === 'win32' && fsImpl === fs));
+      const target = useWinHandle
+        ? (typeof winWriteUnique === 'function' ? winWriteUnique(dir, realDir, name, buf) : writeUniqueWin32Handle(dir, realDir, name, buf))
+        : writeUniqueSafe(fsImpl, dir, realDir, name, buf);
       if (!target.ok) {
         log.warn?.(`Служба: ${target.reason} — запись отклонена`);
         notify('⚠ Не удалось сохранить файл');

@@ -583,6 +583,8 @@ export function createHub(opts = {}) {
     if (!set) return;
     for (const ws of [...set]) {
       try { ws.close(code, reason); } catch { /* уже закрыт */ }
+      const t = setTimeout(() => { try { ws.terminate(); } catch { /* уже мёртв */ } }, 1000);
+      t.unref?.();
     }
   }
 
@@ -832,36 +834,42 @@ export function createHub(opts = {}) {
       broadcastPresence();
     });
     ws.on('message', async (raw) => {
-      let msg;
-      try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
-      if (!msg || typeof msg !== 'object') return ws.close(4002, 'bad-message');
-      const meta = consoleMeta.get(ws);
-      if (!meta) return;
-      if (msg.type === 'reply') {
-        if (!meta.limiter.take(ip(req))) return ws.close(1008, 'flood');
-        // 0E-9: принудительная ревалидация перед отправкой ответа (maxAgeMs=0) —
-        // отозванный/разжалованный оператор не может слать reply через старый WS.
-        const check = await auth.authUser(meta.sid, { maxAgeMs: 0 });
-        if (!check.ok || (check.user.role !== 'operator' && check.user.role !== 'admin')) {
-          return ws.close(4003, 'session-revoked');
+      try {
+        let msg;
+        try { msg = JSON.parse(raw.toString('utf8')); } catch { return ws.close(4002, 'bad-message'); }
+        if (!msg || typeof msg !== 'object') return ws.close(4002, 'bad-message');
+        const meta = consoleMeta.get(ws);
+        if (!meta || dbClosed) return;
+        if (msg.type === 'reply') {
+          if (!meta.limiter.take(ip(req))) return ws.close(1008, 'flood');
+          // 0E-9: принудительная ревалидация перед отправкой ответа (maxAgeMs=0) —
+          // отозванный/разжалованный оператор не может слать reply через старый WS.
+          const check = await auth.authUser(meta.sid, { maxAgeMs: 0 });
+          if (dbClosed || !consoleMeta.has(ws)) return;
+          if (!check.ok || (check.user.role !== 'operator' && check.user.role !== 'admin')) {
+            return ws.close(4003, 'session-revoked');
+          }
+          meta.user = check.user;
+          const threadId = typeof msg.threadId === 'string' ? msg.threadId.slice(0, 64) : '';
+          const body = sanitizeText(msg.text, 8000);
+          if (!threadId || !body || !threads.getThreadMeta(threadId)) return wsSend(ws, { type: 'error', code: 'bad_message' });
+          const message = threads.appendMessage(threadId, { author: 'agent', body, agentId: meta.user.id });
+          if (!message) return wsSend(ws, { type: 'error', code: 'bad_message' });
+          pushToThreadGuests(threadId, { type: 'msg', threadId, message });
+          broadcastConsole({ type: 'agent-message', threadId, message });
+          return wsSend(ws, { type: 'ok' });
         }
-        meta.user = check.user;
-        const threadId = typeof msg.threadId === 'string' ? msg.threadId.slice(0, 64) : '';
-        const body = sanitizeText(msg.text, 8000);
-        if (!threadId || !body || !threads.getThreadMeta(threadId)) return wsSend(ws, { type: 'error', code: 'bad_message' });
-        const message = threads.appendMessage(threadId, { author: 'agent', body, agentId: meta.user.id });
-        if (!message) return wsSend(ws, { type: 'error', code: 'bad_message' });
-        pushToThreadGuests(threadId, { type: 'msg', threadId, message });
-        broadcastConsole({ type: 'agent-message', threadId, message });
-        return wsSend(ws, { type: 'ok' });
+        if (msg.type === 'typing') {
+          if (!meta.limiter.take(ip(req))) return;
+          if (!auth.session(meta.sid)) return ws.close(4003, 'session-revoked');
+          const threadId = typeof msg.threadId === 'string' ? msg.threadId.slice(0, 64) : '';
+          if (threadId && threads.getThreadMeta(threadId)) pushToThreadGuests(threadId, { type: 'agent-typing' });
+          return;
+        }
+        return ws.close(4002, 'bad-message');
+      } catch {
+        try { ws.close(1011, 'internal'); } catch { /* уже закрыт */ }
       }
-      if (msg.type === 'typing') {
-        if (!auth.session(meta.sid)) return ws.close(4003, 'session-revoked');
-        const threadId = typeof msg.threadId === 'string' ? msg.threadId.slice(0, 64) : '';
-        if (threadId && threads.getThreadMeta(threadId)) pushToThreadGuests(threadId, { type: 'agent-typing' });
-        return;
-      }
-      return ws.close(4002, 'bad-message');
     });
   }
 
@@ -1422,7 +1430,7 @@ export function createHub(opts = {}) {
         try { ws.close(4003, 'session-expired'); } catch { /* уже закрыт */ }
         continue;
       }
-      void auth.authUser(meta.sid, { maxAgeMs: 30_000 }).then((r) => {
+      void auth.authUser(meta.sid, { maxAgeMs: Math.max(1000, cfg.wsPingMs - 2000) }).then((r) => {
         if (!consoleMeta.has(ws)) return;
         if ((!r.ok && r.status === 401) || (r.ok && r.user.role !== 'operator' && r.user.role !== 'admin')) {
           try { ws.close(4003, 'session-revoked'); } catch { /* уже закрыт */ }

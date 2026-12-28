@@ -328,9 +328,9 @@ function applyJoinLink(raw) {
   }
   const parsed = parseJoinLink(raw);
   if (!parsed) return false; // не join-ссылка (может быть invite) — молча, решает вызывающий
-  // 0C-1: никогда не прерываем уже активный утверждённый сеанс по внешней ссылке
-  if (gate.isOpen()) {
-    bootLog.write('join', 'join-ссылка проигнорирована: уже идёт активный сеанс');
+  // 0C-1 + P1-4: никогда не прерываем активный сеанс и не обходим экран первого запуска
+  if (gate.isOpen() || firstRun()) {
+    bootLog.write('join', 'join-ссылка проигнорирована: активный сеанс или первый запуск');
     return false;
   }
   // Чужой сервер — только после явного «да» человека в системном диалоге main-процесса
@@ -369,11 +369,11 @@ async function confirmJoinServer(parsed, decision) {
 }
 
 function startJoin(parsed) {
-  // 0C-1: не разрываем уже активный утверждённый сеанс; для join-сеанса
-  // принудительно ротируем пароль и отключаем autoApprovePassword, чтобы
-  // хост всегда явно подтверждал подключение в карточке согласия.
-  if (gate.isOpen()) {
-    bootLog.write('join', 'startJoin отклонён: идёт активный сеанс');
+  // 0C-1 + P1-4: не разрываем уже активный утверждённый сеанс и не меняем состояние
+  // до завершения первого запуска; для join-сеанса принудительно ротируем пароль и
+  // отключаем autoApprovePassword, чтобы хост всегда явно подтверждал подключение.
+  if (gate.isOpen() || firstRun()) {
+    bootLog.write('join', 'startJoin отклонён: активный сеанс или первый запуск');
     return;
   }
   if (api.hostSessionId && api.hostToken) {
@@ -2721,53 +2721,64 @@ function registerIpc() {
     const workRoot = installWorkRoot({ tempDir: app.getPath('temp'), systemRoot: process.env.SystemRoot });
     const work = fs.mkdtempSync(path.join(workRoot, 'enot-install-'));
     const jobPath = path.join(work, 'job.json');
-    const logPath = path.join(work, 'install.log');
+    const resultName = `install-result-${crypto.randomBytes(12).toString('hex')}.txt`;
+    const resultDir = path.win32.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'EnotDesk', 'install-results');
+    const logPath = path.win32.join(resultDir, resultName);
+    const psEsc = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const quoteWinArg = (s) => `"${String(s).replace(/"/g, '\\"')}"`;
+    const psExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const runPs = (cmd) => new Promise((resolve) => {
+      let codeOut = null;
+      const child = nodeSpawn(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true, timeout: 900_000 });
+      child.on('close', (c) => { codeOut = c; resolve(codeOut); });
+      child.on('error', () => resolve(null));
+    });
     try {
-      let setupExe = '';
-      let setupSha256 = '';
+      const programFiles = String(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files').replace(/\\+$/, '');
+      const stdAppExe = `${programFiles}\\EnotDesk\\EnotDesk.exe`;
+      let elevatedExe = src.mode === 'local' ? src.appExe : stdAppExe;
       if (src.mode === 'download') {
-        if (!src.setupUrl) return { ok: false, reason: 'unsupported' };
-        const sumsUrl = src.setupUrl.replace(/EnotDesk-Setup\.exe$/, 'checksums-sha256.txt');
-        const sums = await (await fetch(sumsUrl, { redirect: 'follow' })).text();
-        const expect = /([a-f0-9]{64})\s+\*?(?:\.\/)?EnotDesk-Setup\.exe/i.exec(sums)?.[1]?.toLowerCase();
-        if (!expect) return { ok: false, reason: 'setup-verify' };
-        const res = await fetch(src.setupUrl, { redirect: 'follow' });
-        if (!res.ok) throw new Error(`setup HTTP ${res.status}`);
-        const len = Number(res.headers.get('content-length') ?? 0);
-        if (len > 600_000_000) throw new Error('setup too big');
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length < 50_000) throw new Error('setup too small');
-        const actual = crypto.createHash('sha256').update(buf).digest('hex');
-        if (actual !== expect) return { ok: false, reason: 'setup-verify' };
-        setupExe = path.join(work, 'EnotDesk-Setup.exe');
-        setupSha256 = actual;
-        fs.writeFileSync(setupExe, buf);
+        // P1-6: никогда не повышаем портативный process.execPath из user-writable %TEMP%.
+        // Если установленная копия в Program Files ещё отсутствует, сначала ставим
+        // верифицированный EnotDesk-Setup.exe (/S), затем повышаем уже %ProgramFiles%\EnotDesk\EnotDesk.exe.
+        if (!fs.existsSync(stdAppExe)) {
+          if (!src.setupUrl) return { ok: false, reason: 'unsupported' };
+          const sumsUrl = src.setupUrl.replace(/EnotDesk-Setup\.exe$/, 'checksums-sha256.txt');
+          const sums = await (await fetch(sumsUrl, { redirect: 'follow' })).text();
+          const expect = /([a-f0-9]{64})\s+\*?(?:\.\/)?EnotDesk-Setup\.exe/i.exec(sums)?.[1]?.toLowerCase();
+          if (!expect) return { ok: false, reason: 'setup-verify' };
+          const res = await fetch(src.setupUrl, { redirect: 'follow' });
+          if (!res.ok) throw new Error(`setup HTTP ${res.status}`);
+          const len = Number(res.headers.get('content-length') ?? 0);
+          if (len > 600_000_000) throw new Error('setup too big');
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length < 50_000) throw new Error('setup too small');
+          const actual = crypto.createHash('sha256').update(buf).digest('hex');
+          if (actual !== expect) return { ok: false, reason: 'setup-verify' };
+          const setupExe = path.join(work, 'EnotDesk-Setup.exe');
+          fs.writeFileSync(setupExe, buf);
+          await runPs(`Start-Process -FilePath ${psEsc(setupExe)} -ArgumentList ${psEsc('/S')} -Verb RunAs -Wait`);
+          if (!fs.existsSync(stdAppExe)) return { ok: false, reason: 'install-failed', log: 'ENOT_INSTALL_RESULT=FAIL setup' };
+        }
+        elevatedExe = stdAppExe;
       }
-      // 0C-6: никаких .cmd из user-writable %TEMP% под UAC — повышаем сам бинарник
-      // EnotDesk.exe с SHA-256 привязкой файла задания (code не попадает в argv).
+      // 0C-6 + P1-5 + P1-6: никаких .cmd из user-writable %TEMP% под UAC; повышаем
+      // только установленный бинарник из Program Files, каждый аргумент экранирован
+      // двойными кавычками (PowerShell 5.1 корректно передаёт пути с пробелами), а
+      // результат пишется повышенным процессом только в защищённый %ProgramData%\EnotDesk\install-results.
       const jobBytes = Buffer.from(JSON.stringify({
         serverUrl: settings.serverUrl,
         code,
         agentName: os.hostname(),
-        appExe: src.appExe ?? '',
-        setupExe,
-        setupSha256,
+        appExe: elevatedExe,
       }), 'utf8');
       const jobSha256 = crypto.createHash('sha256').update(jobBytes).digest('hex');
       fs.writeFileSync(jobPath, jobBytes, { mode: 0o600 });
-      const psEsc = (s) => `'${String(s).replace(/'/g, "''")}'`;
-      const psExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      const elevatedExe = src.mode === 'local' ? src.appExe : process.execPath;
-      const argList = [
-        '--install-agent-service', '--job', jobPath, '--job-sha256', jobSha256, '--result', logPath,
-      ].map(psEsc).join(',');
-      const ps = `Start-Process -FilePath ${psEsc(elevatedExe)} -ArgumentList @(${argList}) -Verb RunAs -Wait`;
-      let psExit = null;
-      await new Promise((resolve) => {
-        const child = nodeSpawn(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 900_000 });
-        child.on('close', (c) => { psExit = c; resolve(); });
-        child.on('error', () => resolve());
-      });
+      const argString = [
+        '--install-agent-service', '--job', jobPath, '--job-sha256', jobSha256, '--result', resultName,
+      ].map(quoteWinArg).join(' ');
+      const ps = `Start-Process -FilePath ${psEsc(elevatedExe)} -ArgumentList ${psEsc(argString)} -Verb RunAs -Wait`;
+      const psExit = await runPs(ps);
       const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(-4000) : '';
       if (!log) return { ok: false, reason: 'no-log', log: `powershell exit ${psExit ?? '?'}` };
       if (log.trimEnd().endsWith(INSTALL_RESULT_OK)) return { ok: true };

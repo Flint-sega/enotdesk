@@ -190,9 +190,13 @@ enot.onJoinStart(({ server, token }) => {
 
 async function handleJoinStart(server, token) {
   if (startHelpPromise) await startHelpPromise;
-  // 0C-1: не прерываем уже активный подключённый сеанс и уважаем экран первого запуска
-  if ($('view-client')?.dataset.state === 'connected') return;
+  // 0C-1 + P1-4: не прерываем активный сеанс/экран согласия, уважаем первый запуск
+  // и не включаем приём подключений обратно, если человек явно снял #toggle-accept.
+  const st = $('view-client')?.dataset.state;
+  if (st === 'connected' || st === 'consent') return;
   if (!$('firstrun-overlay')?.classList.contains('hidden')) return;
+  const toggle = $('toggle-accept');
+  if (toggle && !toggle.checked) return;
   if (state.session) {
     await enot.request('session.end', { sessionId: state.session.sessionId, asHost: true }).catch(() => {});
     cleanupSession();

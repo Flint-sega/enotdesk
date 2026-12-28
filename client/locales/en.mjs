@@ -244,6 +244,7 @@ export default {
   "history.end.machine-revoked": "the machine was revoked or deleted",
   "history.end.superseded": "replaced by a new session from this computer",
   "history.end.password-changed": "the operator changed the password",
+  "history.end.totp-enabled": "the operator turned on two-factor authentication",
   "history.end.totp-disabled": "the operator turned off two-factor authentication",
   "history.end.operator-revoked": "the operator's rights were revoked",
   "audit.title": "Audit log",
