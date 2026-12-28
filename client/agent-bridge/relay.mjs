@@ -39,7 +39,7 @@ export const BRIDGE_IPC = Object.freeze({
 // Allowlist меток каналов (v0.5 W-U6 + v0.6 ADR 0027): term — терминал,
 // chat/file — сервисы machine-сеанса, input — ввод/privacy оператора → хелпер.
 // Всё прочее мост не открывает и в main не передаёт. Зеркалится в bridge.mjs.
-export const BRIDGE_DC_LABELS = Object.freeze(['term', 'chat', 'file', 'input']);
+export const BRIDGE_DC_LABELS = Object.freeze(['term', 'chat', 'file', 'input', 'fm']);
 
 export const OP_PRIMARY = 'primary'; // отсутствие op в payload (легаси-шимы/тесты)
 

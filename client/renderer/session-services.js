@@ -2,7 +2,7 @@
 // чат, буфер обмена, передача файлов операторам. Вся сетевая логика — через
 // window.enot и state. Операторская сторона — программа оператора с сервера.
 
-import { $, enot, text } from './dom.js';
+import { $, enot, text, show, hide } from './dom.js';
 import { state } from './state.js';
 import { t } from '../lib/i18n.mjs';
 import { parseChatMessage, chatMessage } from '../lib/chat.mjs';
@@ -135,7 +135,47 @@ $('client-chat-input').addEventListener('keydown', (e) => {
 // Имя оператора для списка участников (ADR 0035): из operator-joined.
 export const operatorName = (id) => state.operators.get(id)?.name ?? '';
 
-const ALLOWED_HOST_CHANNELS = new Set(['input', 'chat', 'clip', 'file', 'term']);
+const ALLOWED_HOST_CHANNELS = new Set(['input', 'chat', 'clip', 'file', 'fm', 'term']);
+let hostFmAllowed = false;
+
+function broadcastFmConsentState(allowed, reason = '') {
+  const payload = JSON.stringify({ type: 'fm-consent-state', allowed: Boolean(allowed), ...(reason ? { reason } : {}) });
+  for (const dc of hostOperatorChannels('fm')) {
+    try { dc.send(payload); } catch { /* closing */ }
+  }
+}
+
+enot.onFmOut?.((msg) => {
+  if (!msg || typeof msg.opKey !== 'string') return;
+  const ch = state.operators.get(msg.opKey)?.dcs?.fm;
+  if (!ch || ch.readyState !== 'open') return;
+  try { ch.send(msg.data); } catch { /* closing */ }
+});
+
+enot.onFmConsentReq?.(() => {
+  if (!state.session) return;
+  show($('client-fm-consent'));
+});
+
+$('btn-fm-allow')?.addEventListener('click', () => {
+  hide($('client-fm-consent'));
+  enot.fmConsent?.(true)
+    .then((r) => {
+      hostFmAllowed = Boolean(r?.allowed);
+      broadcastFmConsentState(hostFmAllowed, hostFmAllowed ? '' : (r?.reason || 'denied'));
+    })
+    .catch(() => {
+      hostFmAllowed = false;
+      broadcastFmConsentState(false, 'denied');
+    });
+});
+
+$('btn-fm-deny')?.addEventListener('click', () => {
+  hide($('client-fm-consent'));
+  hostFmAllowed = false;
+  enot.fmConsent?.(false).catch(() => {});
+  broadcastFmConsentState(false, 'denied');
+});
 
 // Host-сторона: приём каналов оператора. opKey (claimId) различает операторов —
 // каналы keyed `${label}:${opKey}`; ввод ЛЮБОГО оператора идёт в одну очередь
@@ -223,6 +263,16 @@ export function wireHostChannel(ch, opKey = 'primary') {
   } else if (ch.label === 'file') {
     ch.binaryType = 'arraybuffer';
     ch.onmessage = (m) => hostFileMessage(ch, m.data, opKey);
+  } else if (ch.label === 'fm') {
+    ch.binaryType = 'arraybuffer';
+    const sendState = () => {
+      try { ch.send(JSON.stringify({ type: 'fm-consent-state', allowed: hostFmAllowed })); } catch { /* closing */ }
+    };
+    if (ch.readyState === 'open') sendState();
+    else ch.onopen = sendState;
+    ch.onmessage = (m) => {
+      enot.fmSend?.(opKey, m.data).catch(() => {});
+    };
   } else if (ch.label === 'term') {
     // Терминал — только machine-сеанс (R09): человек-хост честно отказывает.
     rejectTermChannel(ch);
@@ -290,6 +340,8 @@ export function resetFileReceivers(opKey) {
   if (opKey === undefined) {
     rendererAnnotateLimiter.reset();
     fileRxs.clear();
+    hostFmAllowed = false;
+    hide($('client-fm-consent'));
     if (box) box.textContent = '';
   } else {
     rendererAnnotateLimiter.drop(opKey);

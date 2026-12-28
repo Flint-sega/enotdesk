@@ -20,7 +20,8 @@ const recordsJs = readSrc('records.js'); // B6 этап 1: адресная кн
 const accountJs = readSrc('account.js'); // B6 этап 3: смена пароля и 2FA (перенос из desktop)
 const resumeJs = readSrc('machine-resume.mjs'); // RV-02-3: решение о повторном оффере machine-сеанса
 const remoteToolsJs = readSrc('remote-tools.mjs'); // инструменты окна управления ПК
-const allJs = `${operatorJs}\n${inputJs}\n${teamJs}\n${recordsJs}\n${accountJs}\n${resumeJs}\n${remoteToolsJs}`;
+const fmUiJs = readSrc('file-manager-ui.mjs'); // двухпанельный Файловый менеджер (Волна 3)
+const allJs = `${operatorJs}\n${inputJs}\n${teamJs}\n${recordsJs}\n${accountJs}\n${resumeJs}\n${remoteToolsJs}\n${fmUiJs}`;
 
 import ru from '../locales/ru.mjs';
 import en from '../locales/en.mjs';

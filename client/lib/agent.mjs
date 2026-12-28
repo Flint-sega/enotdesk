@@ -402,6 +402,7 @@ export function createAgent({ api, signal, native, policy, termHost, rtc, notify
       // gdm-захват Linux (ADR 0031) продолжался бы в осиротевшем окне.
       try { rtcObj?.destroy?.(); } catch { /* мост уже умер */ }
       rtcObj = null;
+      try { services?.cleanup?.(); } catch { /* ignore */ }
     };
     const wireBridgeChannel = (ch, op) => {
       if (!ch) return;

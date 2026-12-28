@@ -165,6 +165,7 @@ const OPERATOR_ASSETS = {
       'machine-resume.mjs': 'text/javascript',
       // remote-tools.mjs — инструменты окна управления ПК (сочетания, печать текста, статистика, запись)
       'remote-tools.mjs': 'text/javascript',
+      'file-manager-ui.mjs': 'text/javascript',
       // site.css — раскладка витрины и /downloads (server/landing.mjs)
       'theme.css': 'text/css', 'site.css': 'text/css', 'grain.svg': 'image/svg+xml',
     },
@@ -179,6 +180,7 @@ const OPERATOR_ASSETS = {
       'connect-input.mjs': 'text/javascript', 'operator-window.mjs': 'text/javascript',
       'invite-link.mjs': 'text/javascript', 'server-url.mjs': 'text/javascript',
       'audio-policy.mjs': 'text/javascript', 'video-profile.mjs': 'text/javascript',
+      'file-manager.mjs': 'text/javascript',
       'annotate.mjs': 'text/javascript',
     },
   },

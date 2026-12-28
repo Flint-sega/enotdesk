@@ -279,6 +279,13 @@
           <input id="client-file-input" type="file" class="hidden">
         </div>
         <label class="check-line" for="clip-client-toggle"><input type="checkbox" id="clip-client-toggle" checked> <span data-i18n="client.syncClip">Синхронизировать буфер обмена</span></label>
+        <div id="client-fm-consent" class="subcard hidden" role="alert">
+          <p class="note" data-i18n="fm.hostConsentPrompt">Оператор просит доступ к файлам этого компьютера.</p>
+          <div class="row gap">
+            <button id="btn-fm-allow" class="cta btn-sm" type="button" data-i18n="client.allow">Разрешить</button>
+            <button id="btn-fm-deny" class="btn btn-sm danger-ghost" type="button" data-i18n="client.deny">Отклонить</button>
+          </div>
+        </div>
         <div id="client-file-prompt" class="note"></div>
         <button id="btn-stop" class="btn danger wide" type="button" data-i18n="client.endSession">Завершить сеанс</button>
       </div>

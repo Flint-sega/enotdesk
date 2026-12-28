@@ -41,7 +41,7 @@ if (!api) {
   const LOW_WATER = 256 * 1024; // опустело ниже — разрешаем снова
   // Зеркало allowlist релея (BRIDGE_DC_LABELS): чат и файлы machine-сеанса (W-U6)
   // проходят в main; всё прочее закрывается здесь же, в рендерере.
-  const LABELS = new Set(['term', 'chat', 'file', 'input']);
+  const LABELS = new Set(['term', 'chat', 'file', 'input', 'fm']);
 
   const opOf = (v) => (typeof v === 'string' && v ? v : 'primary');
 

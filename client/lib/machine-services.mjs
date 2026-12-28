@@ -143,6 +143,7 @@ export function createMachineServices({
   notify = () => {},
   log = console,
   winWriteUnique = null,
+  fmHost = null,
 } = {}) {
   const dir = machineFilesDir({ platform, env, home });
 
@@ -250,14 +251,32 @@ export function createMachineServices({
     }
   }
 
+  function wireFm(ch) {
+    if (!fmHost) return false;
+    const sendJson = (obj) => {
+      try { if (ch.readyState === 'open') ch.send(JSON.stringify(obj)); } catch { /* closing */ }
+    };
+    const sendBinary = (u8) => {
+      try { if (ch.readyState === 'open') ch.send(u8); } catch { /* closing */ }
+    };
+    ch.onmessage = (m) => {
+      void fmHost.handleIncoming(m?.data, sendJson, sendBinary, { opKey: 'machine' });
+    };
+    const sendReady = () => sendJson({ type: 'fm-consent-state', allowed: fmHost.allowed });
+    if (ch.readyState === 'open') sendReady();
+    else ch.onopen = sendReady;
+    return true;
+  }
+
   function handleChannel(label, ch) {
     if (!ch) return false;
     if (label === 'chat') return wireChat(ch);
     if (label === 'file') return wireFile(ch);
+    if (label === 'fm') return wireFm(ch);
     return false;
   }
 
-  return { handleChannel, filesDir: dir };
+  return { handleChannel, cleanup: () => fmHost?.cleanup?.(), filesDir: dir };
 }
 
 // Листовой каталог: либо не существует (mkdirSync создаст сам), либо настоящий

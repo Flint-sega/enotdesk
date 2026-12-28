@@ -30,6 +30,7 @@ import {
   comboToKeyEvents, textToKeyEvents, extractDetailedStats,
   scaleModeClasses, makeCaptureFilename, SOFT_KEY_GROUPS,
 } from './remote-tools.mjs';
+import { createFileManagerUi } from './file-manager-ui.mjs';
 
 // Свой файл клиенту уходит только после его «Принять» (решение владельца 25.10):
 // meta — сразу, куски — по file-accept; агент машины принимает сам и отвечает сразу.
@@ -196,6 +197,7 @@ let lastMachineMonitorsKey = '';
 let remoteStream = null;
 let remoteAudioWanted = false;
 let remoteAudioState = 'off';
+let fmUi = null;
 const latchedModifiers = new Set();
 // оффер/ответ в полёте: replay 'approved' при переподключении не должен собрать второй pc
 let offerStarting = false;
@@ -497,6 +499,7 @@ function stopMedia() {
   lastMachineMonitorsKey = '';
   clearMonitorSwitchBusy();
   resetFileQueue();
+  fmUi?.reset();
   resetAnnotateState();
   stopRecordingIfActive();
   releaseAllSoftModifiers();
@@ -790,6 +793,9 @@ async function doOperatorAnswer(offerSdp) {
     } else if (ch.label === 'file') {
       ch.binaryType = 'arraybuffer';
       ch.onmessage = (m) => fileMessage(ch, m.data);
+    } else if (ch.label === 'fm') {
+      ch.binaryType = 'arraybuffer';
+      ch.onmessage = (m) => fmUi?.handleMessage(m.data);
     }
   };
   remoteStream = null;
@@ -824,6 +830,9 @@ async function machineOffer() {
     const fileCh = pc.createDataChannel('file');
     fileCh.binaryType = 'arraybuffer';
     fileCh.onmessage = (m) => fileMessage(fileCh, m.data);
+    const fmCh = pc.createDataChannel('fm');
+    fmCh.binaryType = 'arraybuffer';
+    fmCh.onmessage = (m) => fmUi?.handleMessage(m.data);
     // v0.6 (ADR 0027): видео machine-сеанса — recvonly-трансивер в исходном
     // offer; агент отвечает sendonly и кладёт кадры хелпера replaceTrack'ом
     // (без ренеготиации). Канал input — ввод/privacy оператора → хелпер.
@@ -847,7 +856,7 @@ async function machineOffer() {
     show($('btn-drawer-term'));
     show($('quality-preset')); // пресет качества доступен и в machine-, и в attended-сеансе
     show($('btn-audio-toggle'));
-    state.dcs = { term: termCh, chat: chatCh, file: fileCh, input: inputCh };
+    state.dcs = { term: termCh, chat: chatCh, file: fileCh, fm: fmCh, input: inputCh };
     remoteStream = null;
     pc.ontrack = (e) => {
       // ADR 0027: агент отвечает replaceTrack'ом на transceiver без трека —
@@ -1067,6 +1076,7 @@ function togglePopover(btnId, popId) {
 const DRAWER_TABS = {
   chat: { btn: 'btn-drawer-chat', pane: 'drawer-pane-chat', titleKey: 'web.chat.title' },
   files: { btn: 'btn-drawer-files', pane: 'drawer-pane-files', titleKey: 'web.files.title' },
+  fm: { btn: 'btn-drawer-fm', pane: 'drawer-pane-fm', titleKey: 'fm.title', wide: true },
   clip: { btn: 'btn-drawer-clip', pane: 'drawer-pane-clip', titleKey: 'web.clip.title' },
   term: { btn: 'btn-drawer-term', pane: 'drawer-pane-term', titleKey: 'term.title' },
   participants: { btn: 'btn-drawer-participants', pane: 'drawer-pane-participants', titleKey: 'op.participants.title' },
@@ -1086,6 +1096,7 @@ function updateChatBadge() {
 
 function closeDrawer() {
   activeDrawerTab = null;
+  $('session-drawer')?.classList.remove('wide');
   hide($('session-drawer'));
   for (const cfg of Object.values(DRAWER_TABS)) $(cfg.btn)?.classList.remove('active');
 }
@@ -1101,6 +1112,7 @@ function openDrawer(tab) {
     $(item.btn)?.classList.toggle('active', active);
   }
   text($('drawer-title'), t(cfg.titleKey));
+  $('session-drawer')?.classList.toggle('wide', cfg.wide === true);
   show($('session-drawer'));
   if (tab === 'chat') {
     unreadChatCount = 0;
@@ -3430,8 +3442,17 @@ function wire() {
   $('btn-screenshot')?.addEventListener('click', () => takeScreenshot());
   $('btn-record')?.addEventListener('click', () => toggleRecording());
 
+  fmUi = createFileManagerUi({
+    $, text, show, hide, t, getLocale,
+    getChannel: () => state.dcs?.fm ?? null,
+    onToast: showActionToast,
+  });
   $('btn-drawer-chat')?.addEventListener('click', () => openDrawer('chat'));
   $('btn-drawer-files')?.addEventListener('click', () => openDrawer('files'));
+  $('btn-drawer-fm')?.addEventListener('click', () => {
+    openDrawer('fm');
+    if (activeDrawerTab === 'fm') fmUi?.onOpen();
+  });
   $('btn-drawer-clip')?.addEventListener('click', () => openDrawer('clip'));
   $('btn-drawer-term')?.addEventListener('click', () => openDrawer('term'));
   $('btn-drawer-participants')?.addEventListener('click', () => openDrawer('participants'));

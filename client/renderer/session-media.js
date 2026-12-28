@@ -584,10 +584,10 @@ async function attachOperatorNow(claimId, name) {
   state.operators.set(claimId, op);
   enot.inputAttach(claimId).catch(() => {}); // арбитраж (W-C4): одинокий получит ввод сам
   startAdaptiveIfNeeded(); // первый подписчик — цикл per-viewer ступеней
-  // Каналы создаёт офферер (ADR 0014): per-operator набор input/chat/clip/file
-  for (const label of ['input', 'chat', 'clip', 'file']) {
+  // Каналы создаёт офферер (ADR 0014 + Волна 3): per-operator набор input/chat/clip/file/fm
+  for (const label of ['input', 'chat', 'clip', 'file', 'fm']) {
     const ch = pc.createDataChannel(label);
-    if (label === 'file') ch.binaryType = 'arraybuffer';
+    if (label === 'file' || label === 'fm') ch.binaryType = 'arraybuffer';
     wireHostChannel(ch, claimId);
   }
   const offer = await pc.createOffer();

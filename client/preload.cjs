@@ -26,6 +26,20 @@ contextBridge.exposeInMainWorld('enot', {
   setAudioCapture: (enabled) => ipcRenderer.invoke('enot:setAudioCapture', Boolean(enabled)),
   hudUpdate: (payload) => ipcRenderer.invoke('enot:hudUpdate', payload ?? {}),
   hudClose: () => ipcRenderer.invoke('enot:hudClose'),
+  fmSend: (opKey, data) => ipcRenderer.invoke('enot:fm-in', { opKey, data }),
+  fmConsent: (allow) => ipcRenderer.invoke('enot:fm-consent', Boolean(allow)),
+  onFmOut: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('enot:fm-out', listener);
+    return () => ipcRenderer.removeListener('enot:fm-out', listener);
+  },
+  onFmConsentReq: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('enot:fm-consent-req', listener);
+    return () => ipcRenderer.removeListener('enot:fm-consent-req', listener);
+  },
   onHudAction: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, action) => callback(action);

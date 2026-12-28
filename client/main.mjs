@@ -23,6 +23,7 @@ import { macSettingsUrl, resolvePrimaryScreen, resolveDisplayMediaRequest, displ
 import { supportsSystemAudio } from './lib/audio-policy.mjs';
 import { parseVideoProfileCommand } from './lib/video-profile.mjs';
 import { sanitizeFileName } from './lib/file-transfer.mjs';
+import { createFileManagerHost } from './lib/file-manager-host.mjs';
 import { normalizeServerUrl } from './lib/server-url.mjs';
 import { resolveServerUrl, isFirstRun as isFirstStartup, DEFAULT_SERVER_URL } from './lib/first-run.mjs';
 import { safeCode, resolveInstallSource, installWorkRoot, runElevatedAgentInstall, RESULT_OK as INSTALL_RESULT_OK } from './lib/agent-install.mjs';
@@ -533,6 +534,15 @@ let reconnectGraceMs = null;    // graceMs от сервера (ready-сообщ
 let powerBlockerId = null;      // предотвращение засыпания на время активного host-сеанса
 const gate = createInputGate();
 let signalRole = null;
+// Волна 3: песочница Файлового менеджера attended-хоста (по умолчанию fmAllowed === false).
+const hostFm = createFileManagerHost({
+  mode: 'attended',
+  platform: process.platform,
+  trashItem: (p) => shell.trashItem(p),
+  isGateOpen: () => gate.isOpen() && signalRole === 'host',
+  onConsentRequest: (info) => sendToRenderer('enot:fm-consent-req', info),
+  log: console,
+});
 // Таймаут бездействия (v0.4.0): нет инъекции ввода N минут в утверждённом
 // сеансе хоста → предупреждение и завершение. ENOT_IDLE_MINUTES, 0 — выкл.
 const IDLE_MINUTES = Math.max(0, Number(process.env.ENOT_IDLE_MINUTES ?? 30));
@@ -965,6 +975,7 @@ function finishSignal() {
   stopClipWatcher();
   destroyAnnotateOverlay();
   destroySessionHud();
+  hostFm.setAllowed(false);
   annotateLimiter.reset();
   hostStreamPaused = false;
   captureWithAudio = false;
@@ -2422,6 +2433,23 @@ function registerIpc() {
     guard(e);
     destroySessionHud();
     return { ok: true };
+  });
+  ipcMain.handle('enot:fm-in', (e, payload = {}) => {
+    guard(e);
+    const opKey = typeof payload?.opKey === 'string' && payload.opKey ? payload.opKey.slice(0, 80) : 'primary';
+    const sendJson = (obj) => sendToRenderer('enot:fm-out', { opKey, data: JSON.stringify(obj) });
+    const sendBinary = (u8) => sendToRenderer('enot:fm-out', { opKey, data: u8 });
+    void hostFm.handleIncoming(payload?.data, sendJson, sendBinary, { opKey });
+    return { ok: true };
+  });
+  ipcMain.handle('enot:fm-consent', (e, allow) => {
+    guard(e);
+    if (!gate.isOpen() || signalRole !== 'host') {
+      hostFm.setAllowed(false);
+      return { ok: false, allowed: false, reason: 'no-active-session' };
+    }
+    const allowed = hostFm.setAllowed(Boolean(allow));
+    return { ok: true, allowed };
   });
   const HUD_ACTIONS = new Set(['toggle-pause', 'toggle-audio', 'open-chat', 'end-session']);
   ipcMain.on('enot:hud-action', (e, action) => {
@@ -4075,12 +4103,19 @@ function startAgentMode() {
     noticeText: (kind, { operator = '', reason = '' } = {}) => (kind === 'start'
       ? t(reason ? 'agent.notice.startReason' : 'agent.notice.start', { operator: operator || t('agent.notice.someone'), reason })
       : t('agent.notice.end')),
-    // W-U6 (v0.5): чат (тост консольному пользователю) и файлы (запись в общую
-    // папку) из machine-сеанса. Диагностика — в svc-diag, как у агента.
+    // W-U6 (v0.5) + Волна 3: чат (тост), файлы и безопасный Файловый менеджер (fm).
     services: createMachineServices({
       platform: process.platform,
       notify: (text) => showToast(process.platform, text),
       log: { warn: (...a) => { console.warn(...a); svcDiag.write('agent', a.map(String).join(' ')); } },
+      fmHost: createFileManagerHost({
+        mode: 'agent',
+        platform: process.platform,
+        isSystemService: process.platform === 'win32' && !String(process.env.USERPROFILE || '').toLowerCase().includes('\\users\\'),
+        trashItem: (p) => shell.trashItem(p),
+        isGateOpen: () => true,
+        log: { warn: (...a) => { console.warn(...a); svcDiag.write('agent', a.map(String).join(' ')); } },
+      }),
     }),
     // v0.6 (ADR 0027): видео+ввод в консольном сеансе через хелпер.
     video,

@@ -199,7 +199,27 @@ video.cursor-hidden{cursor:none}
 .soft-keys-close{margin-left:auto}
 /* выдвижной правый дровер сервисов сеанса */
 .session-drawer{width:360px;max-width:92vw;flex:none;display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line-strong);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);min-height:0;overflow:hidden}
+.session-drawer.wide{width:700px;max-width:96vw}
 .session-drawer.hidden{display:none}
+.fm-panes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.fm-pane{display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg-inset)}
+.fm-pane h3{margin:0;font:700 13px/1.2 var(--font-display);color:var(--text-2)}
+.fm-toolbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.fm-toolbar input,.fm-toolbar select{min-height:30px;padding:4px 8px;font-size:12.5px}
+.fm-roots,.fm-breadcrumbs{display:flex;flex-wrap:wrap;gap:4px}
+.fm-root-pill,.fm-crumb,.fm-mini-btn{appearance:none;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text-2);font:500 12px/1.2 var(--font-mono);padding:4px 8px;cursor:pointer}
+.fm-root-pill.active,.fm-root-pill:hover,.fm-crumb:hover,.fm-mini-btn:hover{border-color:var(--accent-line);color:var(--accent);background:var(--accent-dim)}
+.fm-mini-btn.danger{color:var(--danger);border-color:rgba(255,107,107,.35)}
+.fm-list{display:flex;flex-direction:column;gap:4px;max-height:340px;overflow-y:auto;padding-right:2px}
+.fm-row{display:flex;align-items:center;gap:6px;padding:5px 6px;border:1px solid var(--line);border-radius:7px;background:var(--panel);font-size:12.5px}
+.fm-row.selected{border-color:var(--accent-line);background:var(--accent-dim)}
+.fm-name{appearance:none;border:0;background:none;color:var(--text);font:500 12.5px/1.3 var(--font-body);text-align:left;cursor:pointer;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fm-name-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}
+.fm-meta{font:500 11px/1.2 var(--font-mono);color:var(--text-3);white-space:nowrap}
+.fm-row-actions{display:inline-flex;gap:4px;flex:none}
+.fm-drop{padding:10px;border:1px dashed var(--line-strong);border-radius:8px;text-align:center;font-size:12.5px;color:var(--text-3)}
+.fm-drop.dragover{border-color:var(--accent);background:var(--accent-dim);color:var(--text)}
+@media (max-width:760px){.fm-panes{grid-template-columns:1fr}}
 .drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
 .drawer-title{font:700 14px/1.2 var(--font-display);color:var(--text);margin:0}
 .drawer-body{flex:1;min-height:0;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px}
@@ -989,6 +1009,10 @@ video.cursor-hidden{cursor:none}
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           <span data-i18n="web.files.title">Файлы</span>
         </button>
+        <button id="btn-drawer-fm" class="tb-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="18" rx="1"/></svg>
+          <span data-i18n="fm.title">Проводник</span>
+        </button>
         <button id="btn-drawer-clip" class="tb-btn" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
           <span data-i18n="web.clip.title">Буфер</span>
@@ -1074,6 +1098,50 @@ video.cursor-hidden{cursor:none}
             <p class="note" data-i18n="web.files.drop"></p>
             <p id="file-op-status" aria-live="polite"></p>
             <div id="op-file-list"></div>
+          </div>
+
+          <div id="drawer-pane-fm" class="drawer-pane hidden">
+            <div id="fm-consent-card" class="card">
+              <h2 data-i18n="fm.consentTitle">Доступ к файлам ПК</h2>
+              <p class="note" data-i18n="fm.consentHint">Для просмотра папок и передачи файлов требуется согласие владельца компьютера.</p>
+              <button id="btn-fm-request-access" class="btn" type="button" data-i18n="fm.requestAccess">Запросить доступ к файлам</button>
+              <p id="fm-consent-status" class="note" aria-live="polite"></p>
+            </div>
+            <div id="fm-panes" class="fm-panes hidden">
+              <div class="fm-pane">
+                <h3 data-i18n="fm.localTitle">Этот компьютер (локально)</h3>
+                <div class="fm-toolbar">
+                  <button id="btn-fm-pick-local" class="btn ghost sm" type="button" data-i18n="fm.pickFiles">Файлы…</button>
+                  <button id="btn-fm-pick-dir" class="btn ghost sm" type="button" data-i18n="fm.pickFolder">Папка…</button>
+                  <button id="btn-fm-upload-all" class="btn sm" type="button" data-i18n="fm.uploadAll">Отправить все</button>
+                  <input id="fm-local-input" type="file" class="hidden" multiple>
+                  <input id="fm-local-dir-input" type="file" class="hidden" webkitdirectory multiple>
+                </div>
+                <div id="fm-local-drop" class="fm-drop" data-i18n="fm.localDropHint">Перетащите файлы сюда для загрузки на удалённый ПК (до 512 МБ)</div>
+                <div id="fm-local-list" class="fm-list"></div>
+              </div>
+              <div class="fm-pane">
+                <h3 data-i18n="fm.remoteTitle">Удалённый компьютер</h3>
+                <div id="fm-roots" class="fm-roots"></div>
+                <div id="fm-breadcrumbs" class="fm-breadcrumbs"></div>
+                <div class="fm-toolbar">
+                  <button id="btn-fm-up" class="btn ghost sm" type="button" data-i18n="fm.up">↑ Вверх</button>
+                  <button id="btn-fm-refresh" class="btn ghost sm" type="button" data-i18n="fm.refresh">Обновить</button>
+                  <button id="btn-fm-mkdir" class="btn ghost sm" type="button" data-i18n="fm.mkdir">Новая папка</button>
+                  <button id="btn-fm-download-sel" class="btn ghost sm" type="button" data-i18n="fm.downloadSel">Скачать выбранные</button>
+                </div>
+                <div class="fm-toolbar">
+                  <input id="fm-search" type="search" data-i18n-placeholder="fm.searchPlaceholder" placeholder="Фильтр по имени…">
+                  <select id="fm-sort" data-i18n-aria-label="fm.sortLabel" aria-label="Сортировка">
+                    <option value="name" data-i18n="fm.sortName">По имени</option>
+                    <option value="size" data-i18n="fm.sortSize">По размеру</option>
+                    <option value="mtime" data-i18n="fm.sortDate">По дате</option>
+                  </select>
+                </div>
+                <div id="fm-remote-list" class="fm-list"></div>
+              </div>
+            </div>
+            <p id="fm-status" class="note" aria-live="polite"></p>
           </div>
 
           <div id="drawer-pane-clip" class="drawer-pane hidden">
