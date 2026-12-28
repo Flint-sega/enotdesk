@@ -11,16 +11,20 @@
 // surface in status.lastErr / the exit event), stdout carries only ASCII JSON
 // diagnostic events, the one-time token gates the pipe.
 
+mod capture;
+mod frame;
 mod keys;
 mod proto;
 mod win;
 
+use capture::{capture_session, switch_to_gdi, Capturer};
+use frame::ascii;
 use proto::Json;
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use std::fs::File;
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,31 +33,6 @@ const PIPE_NAME: &str = r"\\.\pipe\enotdesk-video";
 
 // Protocol guards: commands are tiny JSON documents; anything bigger is junk.
 const MAX_CMD_PAYLOAD: usize = 4096;
-
-// Capture tuning.
-const FRAME_TARGET_W: u32 = 1280; // downscale target width (no upscale below it)
-const ACQUIRE_TIMEOUT_MS: u32 = 100; // AcquireNextFrame poll window
-
-// Recovery ladders (RustDesk mechanics, ADR 0027). GDI switch triggers
-// (spec revision 2): (а) dup-fail and (б-v2) black-frames, both one-time per
-// process. A zero-frame idle desktop is NORMAL (a static screen produces no
-// DDA frames at all, ADR 0027) and NEVER switches -- the target disease of
-// (б-v2) is BLACK DDA (Basic Display Adapter VMs deliver real, solid-black
-// frames and wake restores nothing). DDA that worked with visible content
-// keeps its existing DXGI ladders verbatim (dup-fail -> Fatal at 50, timeout
-// wake watchdog), so a lock screen / UAC / dark panel on a healthy machine
-// never downgrades to GDI stale-framebuffer video.
-const ACCESS_LOST_WINDOW: Duration = Duration::from_secs(10);
-const ACCESS_LOST_MAX: usize = 3; // more recreations than this in the window -> honest exit
-const SEED_AFTER: Duration = Duration::from_millis(1500); // стартовый кадр GDI, если DXGI молчит
-const TIMEOUT_WAKE_AFTER: Duration = Duration::from_secs(5); // consecutive timeouts -> wake display
-const WAKE_THROTTLE: Duration = Duration::from_secs(5); // wake attempts at least this far apart
-const DUP_FAIL_GIVE_UP: u32 = 50; // ~10 s of 200 ms retries -> honest exit (the ever-framed path)
-const DUP_FAIL_GDI_SWITCH: u32 = 5; // never-framed only: consecutive make_dup failures
-const DUP_FAIL_SWITCH_MIN: Duration = Duration::from_secs(5); // never-framed only: streak must span this long since the first failure
-const BLACK_STREAK_SWITCH: u32 = 10; // б-v2: consecutive delivered DDA frames that are all black -> switch
-const BLACK_GRACE_AFTER_DUP: Duration = Duration::from_secs(2); // D2: fresh-dup grace before black frames count (recreation noise)
-const OTHER_ERR_GIVE_UP: u32 = 50; // ~5 s of 100 ms backoffs -> honest exit
 
 // D10.1: an operator input command within INPUT_ACTIVE_WINDOW marks the
 // session as actively driven; auto-nudges fire at most once per
@@ -64,7 +43,6 @@ const AUTONUDGE_CADENCE: Duration = Duration::from_secs(4);
 const DESKTOP_RECHECK_PERIOD: Duration = Duration::from_secs(1);
 
 // Periods.
-const STATUS_PERIOD: Duration = Duration::from_secs(2);
 const TICK_PERIOD: Duration = Duration::from_secs(10);
 
 // Input probe (D4, spec rev 3): stdout log throttle for {"ev":"probe"}
@@ -97,56 +75,36 @@ const EXIT_AUTH: i32 = 3;
 // Shared state between the capture loop (writer) and the pipe reader thread
 // ---------------------------------------------------------------------------
 
-struct Shared {
-    jpeg_q: Mutex<f32>, // 40..90 (stored as the raw quality, divided by 100 at encode)
-    max_fps: Mutex<u32>, // 1..=60
-    display_off: AtomicBool,
-    fps: AtomicU64, // frames per second, updated at each status tick
-    last_err: Mutex<String>,
-    broken: AtomicBool,    // pipe connection is gone
-    auth_fail: AtomicBool, // hello token mismatch -> hard exit
+pub(crate) struct Shared {
+    pub(crate) jpeg_q: Mutex<f32>, // 40..90 (stored as the raw quality, divided by 100 at encode)
+    pub(crate) max_fps: Mutex<u32>, // 1..=60
+    pub(crate) display_off: AtomicBool,
+    pub(crate) fps: AtomicU64, // frames per second, updated at each status tick
+    pub(crate) last_err: Mutex<String>,
+    pub(crate) broken: AtomicBool,    // pipe connection is gone
+    pub(crate) auth_fail: AtomicBool, // hello token mismatch -> hard exit
     // Set by the reader thread once the hello token is verified. Frames and
     // STATUS documents leave the helper only while it is true (audit P1-1:
     // before that, zero bytes go down the pipe).
-    authenticated: AtomicBool,
-    stop: AtomicBool,
-    state: Mutex<String>,  // "waiting" | "live" (stdout tick)
-    mode: Mutex<&'static str>, // "dxgi" | "gdi" (status doc + stdout tick)
-    // Any frame ever delivered to the pipe in this process (both capture
-    // modes, black frames included -- delivery, not content). Gates the
-    // dup-fail GDI switch trigger (а) only: once true, DDA demonstrably
-    // produced frames and its old 50-failure ladder applies; the black-frames
-    // trigger (б-v2) deliberately does NOT depend on it (delivered black
-    // frames are exactly the disease it detects).
-    ever_framed: AtomicBool,
-    // Input probe (D4/D6, spec rev 3). probe_last is the outcome of the last
-    // probe ("-" = never run, "ok" = verified move, "frozen" = position did
-    // not follow the nudge); it persists across status windows. probe_window
-    // counts verified probes in the CURRENT status window; the capture
-    // thread resets it at each STATUS write alongside frames_window.
-    probe_last: Mutex<&'static str>,
-    probe_window: AtomicU64,
-    // Window snapshots for the stdout ticker (a separate thread that cannot
-    // see capture_session locals): published at each STATUS write together
-    // with shared.fps. pr = frames encoded in the window (both capture
-    // modes), empty = DXGI empty acquisitions (stays 0 in GDI mode),
-    // vp = verified probes in the window.
-    pr_pub: AtomicU64,
-    empty_pub: AtomicU64,
-    vp_pub: AtomicU64,
-    // D10.1: watermark of the last operator input command (mouse/key/wheel) —
-    // the auto-nudge thread fires only while this is fresh. uac/locked are
-    // snapshots published by the status cycle, so the nudge thread performs no
-    // Win32 calls of its own (plan D4 discipline).
-    input_at: Mutex<Option<Instant>>,
-    uac: AtomicBool,
-    locked: AtomicBool,
-    input_blocked: AtomicBool,
-    monitor_index: AtomicU32,
-    wanted_monitor: AtomicU32,
-    monitor_count: AtomicU32,
-    monitor_dirty: AtomicBool,
-    monitor_rect: Mutex<(i32, i32, i32, i32)>,
+    pub(crate) authenticated: AtomicBool,
+    pub(crate) stop: AtomicBool,
+    pub(crate) state: Mutex<String>,  // "waiting" | "live" (stdout tick)
+    pub(crate) mode: Mutex<&'static str>, // "dxgi" | "gdi" (status doc + stdout tick)
+    pub(crate) ever_framed: AtomicBool,
+    pub(crate) probe_last: Mutex<&'static str>,
+    pub(crate) probe_window: AtomicU64,
+    pub(crate) pr_pub: AtomicU64,
+    pub(crate) empty_pub: AtomicU64,
+    pub(crate) vp_pub: AtomicU64,
+    pub(crate) input_at: Mutex<Option<Instant>>,
+    pub(crate) uac: AtomicBool,
+    pub(crate) locked: AtomicBool,
+    pub(crate) input_blocked: AtomicBool,
+    pub(crate) monitor_index: AtomicU32,
+    pub(crate) wanted_monitor: AtomicU32,
+    pub(crate) monitor_count: AtomicU32,
+    pub(crate) monitor_dirty: AtomicBool,
+    pub(crate) monitor_rect: Mutex<(i32, i32, i32, i32)>,
 }
 
 impl Shared {
@@ -186,30 +144,23 @@ fn set_state(shared: &Shared, s: &str) {
     *shared.state.lock().unwrap_or_else(|p| p.into_inner()) = s.to_string();
 }
 
-fn set_mode(shared: &Shared, m: &'static str) {
+pub(crate) fn set_mode(shared: &Shared, m: &'static str) {
     *shared.mode.lock().unwrap_or_else(|p| p.into_inner()) = m;
 }
 
-fn mode(shared: &Shared) -> &'static str {
+pub(crate) fn mode(shared: &Shared) -> &'static str {
     *shared.mode.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn set_last_err(shared: &Shared, msg: &str) {
+pub(crate) fn set_last_err(shared: &Shared, msg: &str) {
     *shared.last_err.lock().unwrap_or_else(|p| p.into_inner()) = msg.to_string();
 }
 
-fn display_off(shared: &Shared) -> bool {
+pub(crate) fn display_off(shared: &Shared) -> bool {
     shared.display_off.load(Ordering::Relaxed)
 }
 
-/// Keep stdout ASCII-only: every dynamic string goes through this.
-fn ascii(s: &str) -> String {
-    s.chars()
-        .map(|c| if (c as u32) < 0x80 { c } else { '?' })
-        .collect()
-}
-
-fn log_line(line: &str) {
+pub(crate) fn log_line(line: &str) {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
@@ -557,7 +508,7 @@ fn run() -> Result<i32, String> {
     }
 }
 
-enum SessionEnd {
+pub(crate) enum SessionEnd {
     Broken,
     Auth,
     Fatal(String),
@@ -1208,697 +1159,8 @@ fn execute_job(
 }
 
 // ---------------------------------------------------------------------------
-// Capture mode (spec §2): DXGI first; at most ONE switch to GDI per process
-// lifetime, then DXGI is never retried again. The enum owns whatever the
-// active mode needs; a switch replaces the whole value, so no DXGI handles
-// outlive the mode they belonged to.
+// Capture mode (extracted to capture.rs & frame.rs in CS-7)
 // ---------------------------------------------------------------------------
-
-enum Capturer {
-    Dxgi {
-        cap: win::Capture,
-        dup: Option<win::Dup>,
-    },
-    Gdi {
-        gdi: win::Gdi,
-        wic: win::Wic,
-    },
-}
-
-/// Build the GDI capturer and flip Shared mode. `reuse_wic` borrows the WIC
-/// factory of the still-alive DXGI Capture (switches а/б); None builds a
-/// standalone factory (startup path, where no Capture exists -- switch в).
-/// Nothing is logged and no mode is published until the GDI capturer is
-/// actually up: a failed GDI init leaves the reporting to the caller.
-fn switch_to_gdi(
-    shared: &Shared,
-    reason: &str,
-    trigger_err: &str,
-    reuse_wic: Option<&win::Wic>,
-) -> Result<Capturer, String> {
-    let gdi = win::Gdi::new()?;
-    let wic = match reuse_wic {
-        Some(w) => w.clone(),
-        None => win::Wic::new()?,
-    };
-    set_mode(shared, "gdi");
-    // GDI always captures the primary monitor; clear stale DXGI multi-monitor state.
-    shared.monitor_count.store(1, Ordering::Relaxed);
-    shared.monitor_index.store(0, Ordering::Relaxed);
-    shared.monitor_dirty.store(false, Ordering::SeqCst);
-    *shared.monitor_rect.lock().unwrap_or_else(|p| p.into_inner()) = (0, 0, 0, 0);
-    log_line(&format!(
-        "{{\"ev\":\"capture\",\"mode\":\"gdi\",\"reason\":\"{reason}\",\"err\":\"{}\"}}",
-        proto::jstr(&ascii(trigger_err))
-    ));
-    Ok(Capturer::Gdi { gdi, wic })
-}
-
-// ---------------------------------------------------------------------------
-// Capture loop (runs while a client is connected)
-// ---------------------------------------------------------------------------
-
-fn capture_session(
-    capturer: &mut Capturer,
-    access_lost_times: &mut Vec<Instant>,
-    shared: &Shared,
-    io: &File,
-    privacy_sleep: &AtomicBool,
-    pipe_lock: &Mutex<()>,
-) -> SessionEnd {
-    let mut last_status = Instant::now();
-    let mut last_encode: Option<Instant> = None;
-    let mut window_start = Instant::now();
-    let mut frames_window: u64 = 0;
-    // D1/D6 (spec rev 3): DXGI acquisitions that presented no pixels. Not a
-    // frame (never encoded, never in frames_window/pr); reset at each STATUS
-    // write alongside frames_window. Stays 0 in GDI mode (no "empty
-    // acquisition" concept in BitBlt).
-    let mut empty_window: u64 = 0;
-    let mut timeout_since: Option<Instant> = None;
-    let mut last_wake: Option<Instant> = None;
-    let mut dup_fail_streak: u32 = 0;
-    // Start of the current make_dup failure streak; reset on any success. The
-    // GDI switch requires the streak to span DUP_FAIL_SWITCH_MIN so a machine
-    // that unlocks within seconds keeps DXGI.
-    let mut first_dup_fail: Option<Instant> = None;
-    // Trigger (б-v2): consecutive delivered DDA frames whose sampled pixels
-    // are all black (spec revision 2). Reset on any visible frame, on
-    // privacy-sleep frames, and per connection (a local of this function,
-    // which runs once per pipe connection).
-    let mut black_streak: u32 = 0;
-    let mut other_err_streak: u32 = 0;
-    // ADR 0036: перед каждым созданием дубликата поток захвата прицепляется к
-    // ТЕКУЩЕМУ рабочему столу ввода — после блокировки/UAC дубликат
-    // пересоздаётся уже на Winlogon (процессу от SYSTEM это разрешено; у
-    // процесса пользователя OpenInputDesktop там честно отказывает — прежнее
-    // поведение). ENOT_VIDEO_FOLLOW=off — аварийный выключатель. Лог — только
-    // при смене исхода (ok/failed), без шума на каждом пересоздании.
-    let follow_desktop = std::env::var("ENOT_VIDEO_FOLLOW").map_or(true, |v| v != "off");
-    let mut capture_desk_ok: Option<bool> = None;
-    // Стартовый кадр (21.10, Win11 + virtio-gpu DOD в лабе): на статичном экране
-    // DXGI не отдаёт ни одного кадра, и оператор видит чёрное, пока на машине
-    // что-то не изменится. Если после создания дубликата за SEED_AFTER кадров
-    // нет — один снимок GDI (BitBlt) уходит как стартовый, дальше снова DXGI.
-    // Один раз на каждый новый дубликат; ENOT_VIDEO_SEED=off — выключатель.
-    let seed_enabled = std::env::var("ENOT_VIDEO_SEED").map_or(true, |v| v != "off");
-    // Отсчёт — от начала сеанса ИЛИ от создания дубликата: дубликат DXGI
-    // переживает переподключение пайпа, и при отсчёте только от make_dup()
-    // новый сеанс на уже живом дубликате стартового кадра не получал
-    // (живьём на Win11-ВМ 22.10: ни одного события seed в журнале).
-    let mut dup_since: Option<Instant> = Some(Instant::now());
-    let mut seeded = false;
-
-    loop {
-        if shared.auth_fail.load(Ordering::SeqCst) {
-            return SessionEnd::Auth;
-        }
-        if shared.broken.load(Ordering::SeqCst) || shared.stop.load(Ordering::SeqCst) {
-            return SessionEnd::Broken;
-        }
-
-        // Status document every 2 s: fps, lastErr, uac, locked, displayOff.
-        // Audit P1-1: no STATUS byte leaves the pipe before a verified hello;
-        // while unauthenticated only the window clock keeps rolling, so the
-        // first STATUS follows the handshake within one period.
-        if last_status.elapsed() >= STATUS_PERIOD {
-            last_status = Instant::now();
-            if shared.authenticated.load(Ordering::SeqCst) {
-                // 6=in status_json (Toolhelp/OpenInputDesktop), 7=in STATUS write;
-                // both are blocking calls on this thread, invisible to the STATUS
-                // channel itself — the ticker names them (v0.6.0 приёмка: wedge).
-                win::mark_dup_op(6);
-                // D4-дисциплина: uac/locked считаются ОДИН РАЗ здесь, на capture-
-                // потоке, и публикуются в Shared — авто-нудж читает кэш, своих
-                // Win32-вызовов у него нет.
-                let uac = win::consent_running();
-                let locked = win::input_desktop_locked();
-                shared.uac.store(uac, Ordering::Relaxed);
-                shared.locked.store(locked, Ordering::Relaxed);
-                let secs = window_start.elapsed().as_secs_f64();
-                let fps = if secs > 0.0 {
-                    (frames_window as f64 / secs).round() as u64
-                } else {
-                    0
-                };
-                shared.fps.store(fps, Ordering::Relaxed);
-                // D6 (spec rev 3): snapshot the window counters for the stdout
-                // ticker BEFORE they reset -- the ticker thread cannot see these
-                // locals. probe_window is shared state read at the same moment.
-                shared.pr_pub.store(frames_window, Ordering::Relaxed);
-                shared.empty_pub.store(empty_window, Ordering::Relaxed);
-                let vp = shared.probe_window.load(Ordering::Relaxed);
-                shared.vp_pub.store(vp, Ordering::Relaxed);
-                let body = status_json(shared, fps, frames_window, empty_window, vp, uac, locked);
-                win::mark_dup_op(7);
-                if let Err(e) = send_msg(io, pipe_lock, proto::T_STATUS, body.as_bytes()) {
-                    // The ticker carries this text: a dying pipe must name its
-                    // error, not just flip to waiting (v0.6.0 приёмка).
-                    set_last_err(shared, &format!("send status: {e}"));
-                    shared.broken.store(true, Ordering::SeqCst);
-                    return SessionEnd::Broken;
-                }
-                win::mark_dup_op(0);
-                frames_window = 0;
-                empty_window = 0;
-                shared.probe_window.store(0, Ordering::Relaxed);
-                window_start = Instant::now();
-            }
-        }
-
-        // Capture step, per mode. A pending GDI switch is parked in
-        // switch_req and handled after the match, where the capturer borrow
-        // has ended (the switch replaces the whole enum value).
-        let mut switch_req: Option<(&'static str, String)> = None;
-
-        match capturer {
-            Capturer::Dxgi { cap, dup } => {
-                if shared.monitor_dirty.swap(false, Ordering::SeqCst) {
-                    let target = shared.wanted_monitor.load(Ordering::SeqCst);
-                    match win::Capture::new_for_monitor(target) {
-                        Ok(next_cap) => {
-                            shared.monitor_count.store(next_cap.monitor_count, Ordering::Relaxed);
-                            shared.monitor_index.store(next_cap.monitor_index, Ordering::Relaxed);
-                            *shared.monitor_rect.lock().unwrap_or_else(|p| p.into_inner()) = next_cap.monitor_rect;
-                            *dup = None;
-                            *cap = next_cap;
-                            seeded = false;
-                            dup_since = Some(Instant::now());
-                        }
-                        Err(e) => set_last_err(shared, &format!("monitor switch {target}: {e}")),
-                    }
-                }
-                // Duplication handle: (re)create lazily. The GDI switch
-                // (trigger а) is only for a process where DDA never delivered
-                // a frame; DDA that worked before keeps the old ladder -- 50
-                // consecutive failures -> Fatal, lock-screen/UAC failures
-                // never silently downgrade the capture path.
-                if dup.is_none() {
-                    if follow_desktop {
-                        let r = win::attach_input_desktop();
-                        let ok = r.is_ok();
-                        if capture_desk_ok != Some(ok) {
-                            capture_desk_ok = Some(ok);
-                            let name = ascii(&win::thread_desktop_name()).replace(['"', '\\'], "'");
-                            match r {
-                                Ok(()) => log_line(&format!("{{\"ev\":\"capture-desktop\",\"attach\":\"ok\",\"desktop\":\"{name}\"}}")),
-                                Err(e) => log_line(&format!("{{\"ev\":\"capture-desktop\",\"attach\":\"failed\",\"desktop\":\"{name}\",\"err\":\"{}\"}}", ascii(&e).replace(['"', '\\'], "'"))),
-                            }
-                        }
-                    }
-                    match cap.make_dup() {
-                        Ok(d) => {
-                            dup_fail_streak = 0;
-                            first_dup_fail = None;
-                            *dup = Some(d);
-                            dup_since = Some(Instant::now());
-                            seeded = false;
-                        }
-                        Err(e) => {
-                            if first_dup_fail.is_none() {
-                                first_dup_fail = Some(Instant::now());
-                            }
-                            dup_fail_streak += 1;
-                            set_last_err(shared, &format!("duplication: {e}"));
-                            if dup_fail_streak >= DUP_FAIL_GDI_SWITCH
-                                && !shared.ever_framed.load(Ordering::Relaxed)
-                                && first_dup_fail
-                                    .map_or(false, |t| t.elapsed() >= DUP_FAIL_SWITCH_MIN)
-                            {
-                                switch_req = Some(("dup-fail", format!("duplication: {e}")));
-                            } else if dup_fail_streak >= DUP_FAIL_GIVE_UP {
-                                return SessionEnd::Fatal(format!(
-                                    "duplication create failed repeatedly: {e}"
-                                ));
-                            } else {
-                                std::thread::sleep(Duration::from_millis(200));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if switch_req.is_none() {
-                    let grab = match dup.as_mut() {
-                        Some(d) => d.grab(ACQUIRE_TIMEOUT_MS),
-                        None => continue, // switch is pending below; next pass runs GDI
-                    };
-
-                    match grab {
-                        win::Grab::Frame => {
-                            timeout_since = None;
-                            seeded = true; // настоящий кадр DXGI — стартовый больше не нужен
-                            shared.display_off.store(false, Ordering::Relaxed);
-                            other_err_streak = 0;
-
-                            // Frame pacing: skip encode/send while inside the max_fps
-                            // interval. The desktop texture is already consumed (released
-                            // inside grab), so a skipped frame is just a dropped one.
-                            let max_fps = *shared.max_fps.lock().unwrap_or_else(|p| p.into_inner());
-                            let interval = Duration::from_secs_f64(1.0 / (max_fps.max(1)) as f64);
-                            let due = last_encode.map_or(true, |t| t.elapsed() >= interval);
-                            // Audit P1-1: until the hello is verified the frame is
-                            // dropped before downscale -- this also keeps the
-                            // black-frame probe from counting an unauthenticated
-                            // window (no spurious GDI switch while a client is
-                            // silently sitting on the pipe).
-                            if due && shared.authenticated.load(Ordering::SeqCst) {
-                                let (sw, sh, buf) = match dup.as_ref() {
-                                    Some(d) => {
-                                        let (w, h) = d.size();
-                                        (w, h, d.buf())
-                                    }
-                                    None => continue,
-                                };
-                                let (px, pw, ph) = downscale(buf, sw, sh, FRAME_TARGET_W);
-
-                                // Trigger (б-v2), DXGI arm only (spec revision 2): in
-                                // GDI mode the switch has already happened and BitBlt
-                                // returns the real framebuffer. Runs only on frames
-                                // about to be encoded/sent, so an idle-static desktop
-                                // (no frames at all) never reaches it. The streak can
-                                // only grow while privacy_sleep is false (a dark-panel
-                                // frame kills it instead); the switch handler below
-                                // re-checks privacy before switching.
-                                if privacy_sleep.load(Ordering::Relaxed) {
-                                    black_streak = 0;
-                                } else if frame_is_black(&px, pw, ph) {
-                                    // D2: grace свежей дубликации — чёрные кадры
-                                    // считаются только когда текущий dup живёт
-                                    // дольше BLACK_GRACE_AFTER_DUP (момент
-                                    // создания несёт сам Dup, поэтому grace
-                                    // переживает переподключение пайпа); шум
-                                    // пересоздания не жжёт one-shot.
-                                    if dup
-                                        .as_ref()
-                                        .map_or(true, |d| d.since().elapsed() >= BLACK_GRACE_AFTER_DUP)
-                                    {
-                                        black_streak += 1;
-                                        if black_streak >= BLACK_STREAK_SWITCH
-                                            && !privacy_sleep.load(Ordering::Relaxed)
-                                        {
-                                            switch_req = Some((
-                                                "black-frames",
-                                                format!("{black_streak} black DDA frames in a row"),
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    black_streak = 0;
-                                }
-
-                                if !encode_and_send(
-                                    &cap.wic,
-                                    &px,
-                                    pw,
-                                    ph,
-                                    shared,
-                                    io,
-                                    pipe_lock,
-                                    &mut frames_window,
-                                    &mut last_encode,
-                                ) {
-                                    return SessionEnd::Broken;
-                                }
-                            }
-                        }
-                        win::Grab::Empty => {
-                            // D1 (spec rev 3): a successful acquisition with
-                            // no presentation (pointer-only metadata, no new
-                            // pixels). Deliberately NOT: encoded, counted in
-                            // frames_window/pr, display_off (either
-                            // direction), black_streak (an empty acquisition
-                            // is not a black frame). What it DOES prove is
-                            // that the duplication is alive -- reset the wake
-                            // ladder exactly like a real frame; otherwise
-                            // mouse-over-static-content on a healthy machine
-                            // (pointer updates arrive as Empty, plan Q7)
-                            // would flip displayOff and poke monitor_power
-                            // every 5 s. On a genuinely dark display there
-                            // are no acquisitions at all (WAIT_TIMEOUT), so
-                            // the ladder there is untouched.
-                            timeout_since = None;
-                            empty_window += 1;
-                        }
-                        win::Grab::Timeout => {
-                            if seed_enabled
-                                && !seeded
-                                && dup_since.map_or(false, |t| t.elapsed() >= SEED_AFTER)
-                                && shared.authenticated.load(Ordering::SeqCst)
-                                && !privacy_sleep.load(Ordering::Relaxed)
-                            {
-                                seeded = true;
-                                match win::Gdi::new().map(|mut g| (g.grab(1), g)) {
-                                    Ok((win::Grab::Frame, g)) => {
-                                        let (w, h) = g.size();
-                                        let (px, pw, ph) = downscale(g.buf(), w, h, FRAME_TARGET_W);
-                                        log_line("{\"ev\":\"seed\",\"result\":\"gdi-frame\"}");
-                                        if !encode_and_send(
-                                            &cap.wic,
-                                            &px,
-                                            pw,
-                                            ph,
-                                            shared,
-                                            io,
-                                            pipe_lock,
-                                            &mut frames_window,
-                                            &mut last_encode,
-                                        ) {
-                                            return SessionEnd::Broken;
-                                        }
-                                    }
-                                    Ok(_) => log_line("{\"ev\":\"seed\",\"result\":\"no-frame\"}"),
-                                    Err(e) => log_line(&format!(
-                                        "{{\"ev\":\"seed\",\"result\":\"failed\",\"err\":\"{}\"}}",
-                                        ascii(&e).replace(['"', '\\'], "'")
-                                    )),
-                                }
-                            }
-                            // Consecutive timeouts mean a still screen OR a powered-off
-                            // display (ADR 0027: DPMS-off yields zero frames). After 5 s
-                            // of silence we poke the display, but at most once per 5 s.
-                            // Zero-frame idle is NORMAL and never switches (revision 2):
-                            // the wake watchdog is the whole story here.
-                            let since = match timeout_since {
-                                Some(t) => t,
-                                None => {
-                                    let n = Instant::now();
-                                    timeout_since = Some(n);
-                                    n
-                                }
-                            };
-                            if since.elapsed() >= TIMEOUT_WAKE_AFTER
-                                && last_wake.map_or(true, |t| t.elapsed() >= WAKE_THROTTLE)
-                            {
-                                last_wake = Some(Instant::now());
-                                timeout_since = Some(Instant::now()); // restart the 5 s window
-                                // v0.6 fix (review): operator-requested privacy sleep must
-                                // NOT be undone by the stuck-display watchdog — zero frames
-                                // is exactly what privacy looks like. Wake only when the
-                                // silence was not our own "sleep" command.
-                                if !privacy_sleep.load(Ordering::Relaxed) {
-                                    win::monitor_power(true);
-                                    set_last_err(shared, "capture: long timeout, display wake attempted");
-                                }
-                                shared.display_off.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        win::Grab::AccessLost => {
-                            // Secure-desktop switches (UAC, lock screen) invalidate the
-                            // duplication. Recreate, but if this floods, exit honestly.
-                            timeout_since = None;
-                            let now = Instant::now();
-                            access_lost_times.retain(|t| now.duration_since(*t) <= ACCESS_LOST_WINDOW);
-                            access_lost_times.push(now);
-                            if access_lost_times.len() > ACCESS_LOST_MAX {
-                                return SessionEnd::Fatal(
-                                    "access-lost restart flood: more than 3 recreations in 10 s".into(),
-                                );
-                            }
-                            *dup = None; // recreated on the next loop pass
-                        }
-                        win::Grab::ModeChanged => {
-                            // Display mode change: recreate duplication + staging for the
-                            // new size; the out-of-date frame is dropped.
-                            timeout_since = None;
-                            *dup = None;
-                        }
-                        win::Grab::Err(e) => {
-                            timeout_since = None;
-                            other_err_streak += 1;
-                            set_last_err(shared, &format!("capture: {e}"));
-                            if other_err_streak >= OTHER_ERR_GIVE_UP {
-                                return SessionEnd::Fatal(format!("capture errors persist: {e}"));
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                }
-            }
-            Capturer::Gdi { gdi, wic } => {
-                // Privacy blackout (spec §4): the operator asked for a dark
-                // panel, and a BitBlt of a DPMS-off display can return the
-                // last framebuffer content -- grab, and therefore send,
-                // nothing while privacy_sleep is on.
-                if privacy_sleep.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                // Gdi::grab paces itself to the max_fps interval, so no
-                // encode due-check here: the loop period is already >= the
-                // interval, every frame is due.
-                let max_fps = *shared.max_fps.lock().unwrap_or_else(|p| p.into_inner());
-                let interval_ms = (1000u32 / max_fps.max(1)).max(1);
-                match gdi.grab(interval_ms) {
-                    win::Grab::Frame => {
-                        shared.display_off.store(false, Ordering::Relaxed);
-                        other_err_streak = 0;
-                        // Audit P1-1: nothing is encoded until the hello is
-                        // verified; the grabbed frame is simply dropped.
-                        if shared.authenticated.load(Ordering::SeqCst) {
-                            let (sw, sh, buf) = {
-                                let (w, h) = gdi.size();
-                                (w, h, gdi.buf())
-                            };
-                            let (px, pw, ph) = downscale(buf, sw, sh, FRAME_TARGET_W);
-                            // No black detection here (revision 2): the switch has
-                            // already happened and BitBlt returns the real
-                            // framebuffer, black or not.
-                            if !encode_and_send(
-                                wic,
-                                &px,
-                                pw,
-                                ph,
-                                shared,
-                                io,
-                                pipe_lock,
-                                &mut frames_window,
-                                &mut last_encode,
-                            ) {
-                                return SessionEnd::Broken;
-                            }
-                        }
-                    }
-                    win::Grab::ModeChanged => {
-                        // The DIB was already rebuilt inside Gdi; the first
-                        // frame for the new size arrives on the next pass.
-                        shared.display_off.store(false, Ordering::Relaxed);
-                    }
-                    // Not produced in GDI mode: there is no AcquireNextFrame
-                    // timeout, no duplication to lose, and BitBlt has no
-                    // "empty acquisition" concept (it always returns real
-                    // framebuffer bytes). No-op by design.
-                    win::Grab::Timeout | win::Grab::AccessLost | win::Grab::Empty => {}
-                    win::Grab::Err(e) => {
-                        other_err_streak += 1;
-                        set_last_err(shared, &format!("capture: {e}"));
-                        if other_err_streak >= OTHER_ERR_GIVE_UP {
-                            return SessionEnd::Fatal(format!("capture errors persist: {e}"));
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-        }
-
-        // One-time switch to GDI (trigger а: make_dup refused >= 5 times over
-        // >= 5 s in a never-framed process; trigger б-v2: >= BLACK_STREAK_SWITCH
-        // delivered DDA frames in a row are all black). Trigger (а) is gated on
-        // ever_framed == false ("DDA never produced a frame in this process");
-        // (б-v2) is not -- delivered black frames are exactly its target
-        // disease. Zero-frame idle desktops never get here. Never while the
-        // operator holds the panel dark (spec §4: a BitBlt of a dark panel can
-        // return stale content) -- postpone instead; the streaks keep growing
-        // and the switch happens on a later pass after wake.
-        if let Some((reason, err)) = switch_req {
-            if privacy_sleep.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            let wic = match capturer {
-                Capturer::Dxgi { cap, .. } => cap.wic.clone(),
-                Capturer::Gdi { .. } => continue, // already GDI: nothing to switch
-            };
-            match switch_to_gdi(shared, reason, &err, Some(&wic)) {
-                Ok(g) => *capturer = g,
-                Err(ge) => {
-                    // GDI itself cannot initialize: honest capture-fatal exit
-                    // (exit 2 now covers "both DXGI and GDI failed").
-                    return SessionEnd::Fatal(format!(
-                        "gdi fallback failed: {ge} (trigger: {err})"
-                    ));
-                }
-            }
-        }
-    }
-}
-
-/// Encode one already-downscaled frame and push it down the pipe. The caller
-/// owns the downscale step (the DXGI arm runs the black-capture probe on its
-/// output between the two). Returns false when the pipe is gone (session must
-/// end); a JPEG failure is reported via lastErr and the next grab retries, as
-/// before.
-#[allow(clippy::too_many_arguments)]
-fn encode_and_send(
-    wic: &win::Wic,
-    px: &[u8],
-    pw: u32,
-    ph: u32,
-    shared: &Shared,
-    io: &File,
-    pipe_lock: &Mutex<()>,
-    frames_window: &mut u64,
-    last_encode: &mut Option<Instant>,
-) -> bool {
-    // Audit P1-1, authoritative gate: no frame is encoded or delivered before
-    // the hello is verified. True keeps the session alive; the frame is
-    // dropped. The capture-loop call sites skip the work earlier -- this one
-    // covers every caller.
-    if !shared.authenticated.load(Ordering::SeqCst) {
-        return true;
-    }
-    let q = *shared.jpeg_q.lock().unwrap_or_else(|p| p.into_inner()) / 100.0;
-    match wic.encode(pw, ph, px, q) {
-        Ok(jpeg) => {
-            if let Err(e) = send_msg(io, pipe_lock, proto::T_FRAME, &jpeg) {
-                // The ticker carries this text: a dying pipe must name its
-                // error, not just flip to waiting (v0.6.0 приёмка).
-                set_last_err(shared, &format!("send frame: {e}"));
-                shared.broken.store(true, Ordering::SeqCst);
-                return false;
-            }
-            *frames_window += 1;
-            *last_encode = Some(Instant::now());
-            // First successful delivery in the process: from here on the GDI
-            // switch triggers are out (DDA demonstrably worked); applies to
-            // both capture modes.
-            shared.ever_framed.store(true, Ordering::Relaxed);
-            true
-        }
-        Err(e) => {
-            set_last_err(shared, &format!("jpeg: {e}"));
-            true
-        }
-    }
-}
-
-fn status_json(shared: &Shared, fps: u64, pr: u64, empty: u64, vp: u64, uac: bool, locked: bool) -> String {
-    let last_err = shared
-        .last_err
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    // D6 (spec rev 3), additive: pr = frames encoded in the window (real
-    // presents after the D1 empty filter, both capture modes), empty = DXGI
-    // empty acquisitions in the window, vp = verified probes in the window,
-    // probe = last probe outcome (persists across windows, "-" = none yet).
-    let probe_last = *shared.probe_last.lock().unwrap_or_else(|p| p.into_inner());
-    format!(
-        "{{\"mode\":\"{}\",\"fps\":{},\"pr\":{},\"empty\":{},\"vp\":{},\"probe\":\"{}\",\"lastErr\":\"{}\",\"uac\":{},\"locked\":{},\"displayOff\":{},\"inputBlocked\":{},\"monitors\":{},\"monitor\":{}}}",
-        mode(shared),
-        fps,
-        pr,
-        empty,
-        vp,
-        probe_last,
-        proto::jstr(&ascii(&last_err)),
-        uac,
-        locked,
-        display_off(shared),
-        shared.input_blocked.load(Ordering::Relaxed),
-        shared.monitor_count.load(Ordering::Relaxed),
-        shared.monitor_index.load(Ordering::Relaxed),
-    )
-}
-
-fn send_msg(io: &File, pipe_lock: &Mutex<()>, ty: u8, payload: &[u8]) -> std::io::Result<()> {
-    let msg = proto::encode_msg(ty, payload);
-    // The handle is synchronous (no FILE_FLAG_OVERLAPPED): never write while
-    // the reader holds a read in flight — Windows serializes I/O on the
-    // handle and the write would wait for the reader's next message
-    // (v0.6.0 приёмка: dup=7 deadlock, statuses never reached the client).
-    let _guard = pipe_lock.lock().unwrap_or_else(|p| p.into_inner());
-    let mut io = io;
-    io.write_all(&msg)
-}
-
-// ---------------------------------------------------------------------------
-// Downscale: box (area average) resample, integer source rectangles, no crates
-// ---------------------------------------------------------------------------
-
-fn downscale(src: &[u8], w: u32, h: u32, target_w: u32) -> (Vec<u8>, u32, u32) {
-    if w == 0 || h == 0 {
-        return (Vec::new(), 0, 0);
-    }
-    let row = w as usize * 4;
-    if w <= target_w {
-        // No upscaling (honest pass-through); rows are compacted to a w*4
-        // stride (grab already copies compact rows, this also protects the
-        // WIC stride assumption).
-        let mut out = Vec::with_capacity(row * h as usize);
-        for r in 0..h as usize {
-            let a = r * row;
-            out.extend_from_slice(&src[a..a + row]);
-        }
-        return (out, w, h);
-    }
-    let tw = target_w;
-    let th = (((h as u64) * (tw as u64) / w as u64).max(1)) as u32;
-    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-    for dy in 0..th {
-        let sy0 = ((dy as u64) * (h as u64) / th as u64) as u32;
-        let sy1 = ((((dy as u64) + 1) * (h as u64) / th as u64) as u32).max(sy0 + 1);
-        for dx in 0..tw {
-            let sx0 = ((dx as u64) * (w as u64) / tw as u64) as u32;
-            let sx1 = ((((dx as u64) + 1) * (w as u64) / tw as u64) as u32).max(sx0 + 1);
-            let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
-            let mut count = 0u64;
-            for sy in sy0..sy1 {
-                let base = sy as usize * row;
-                for sx in sx0..sx1 {
-                    let p = base + sx as usize * 4;
-                    sb += src[p] as u64; // BGRA layout
-                    sg += src[p + 1] as u64;
-                    sr += src[p + 2] as u64;
-                    count += 1;
-                }
-            }
-            let o = ((dy as usize) * (tw as usize) + dx as usize) * 4;
-            out[o] = (sb / count) as u8;
-            out[o + 1] = (sg / count) as u8;
-            out[o + 2] = (sr / count) as u8;
-            out[o + 3] = 255; // screen capture: alpha always opaque
-        }
-    }
-    (out, tw, th)
-}
-
-// ---------------------------------------------------------------------------
-// Black-capture probe (spec revision 2, trigger б-v2): a DDA that composites
-// no content (Basic Display Adapter VMs) delivers real frames that are solid
-// black; wake never restores them. Runs only on frames about to be
-// encoded/sent, so idle-static desktops (no frames at all) never pay for it.
-// ---------------------------------------------------------------------------
-
-/// True when every 16th pixel of the compact BGRA frame has max(R,G,B) <= 8.
-/// Linear stride-16 raster walk: ~64k 3-byte samples at 1280x800, allocation-
-/// free. Indexing is in-bounds by construction: the upfront length check
-/// guarantees `need <= px.len()` and the loop steps strictly inside `need`.
-fn frame_is_black(px: &[u8], w: u32, h: u32) -> bool {
-    let need = w as usize * h as usize * 4;
-    if w == 0 || h == 0 || px.len() < need {
-        return true; // nothing to see counts as black (never trips the probe)
-    }
-    for p in (0..need).step_by(16 * 4) {
-        // BGRA layout: [p]=B, [p+1]=G, [p+2]=R.
-        let b = px[p] as u32;
-        let g = px[p + 1] as u32;
-        let r = px[p + 2] as u32;
-        if r.max(g).max(b) > 8 {
-            return false;
-        }
-    }
-    true
-}
 
 // ---------------------------------------------------------------------------
 // Background threads: stdout tick + stdin lifecycle
