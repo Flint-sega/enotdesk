@@ -12,32 +12,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ensureKoffiPackages } from './prepare-arch-deps.mjs';
 import { hashFile, writeInstallMetadata } from './make-install-manifest.mjs';
+import { DEFAULT_FALLBACK, toFourPartVersion, normalizePrimaryBaseUrl, normalizeSha256Arg } from './unified-common.mjs';
+
+export { toFourPartVersion, normalizePrimaryBaseUrl, normalizeSha256Arg };
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const DEFAULT_FALLBACK = 'https://github.com/Flint-sega/enotdesk/releases/latest/download';
 export const ELECTRON_IA32_VERSION = '43.10.1';
-
-export function toFourPartVersion(version) {
-  const m = String(version ?? '').match(/^(\d+)\.(\d+)\.(\d+)/);
-  return m ? `${m[1]}.${m[2]}.${m[3]}.0` : '1.0.0.0';
-}
-
-export function normalizePrimaryBaseUrl(bakedServerUrl) {
-  const raw = String(bakedServerUrl ?? '').trim();
-  if (!raw) return '';
-  if (/["'`$\\\s\p{Cc}]/u.test(raw)) {
-    throw new Error(`build-win-unified: недопустимые символы в ENOT_BAKED_SERVER_URL: ${raw}`);
-  }
-  let parsed;
-  try { parsed = new URL(raw); } catch {
-    throw new Error(`build-win-unified: некорректный ENOT_BAKED_SERVER_URL: ${raw}`);
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`build-win-unified: неподдерживаемая схема URL: ${parsed.protocol}`);
-  }
-  const clean = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
-  return clean.endsWith('/api/v1/downloads-files') ? clean : `${clean}/api/v1/downloads-files`;
-}
 
 function findMakensis() {
   if (process.env.MAKENSIS_BIN) return process.env.MAKENSIS_BIN;
@@ -102,15 +82,6 @@ function packPayload({ arch, electronVersion, bakedServerUrl, feedUrl, electronC
     stdio: 'inherit',
     env,
   });
-}
-
-export function normalizeSha256Arg(value, label = 'sha256') {
-  const s = String(value ?? '').trim().toLowerCase();
-  if (!s) return '';
-  if (!/^[0-9a-f]{64}$/.test(s)) {
-    throw new Error(`build-win-unified: некорректный ${label} (ожидается 64 hex-символа): ${value}`);
-  }
-  return s;
 }
 
 export function compileUnifiedSetup({
