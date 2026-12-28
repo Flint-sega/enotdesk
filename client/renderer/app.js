@@ -8,8 +8,9 @@ import { state, endReasonText } from './state.js';
 import { initLocale, getLocale, t } from '../lib/i18n.mjs';
 import { clientShow, startHelp, initClientView, refreshClientTexts, refreshPermissionsBanner } from './views/client-view.js';
 import { initConnectView, refreshConnectTexts, onServerUrlChanged, showConsoleStatus, handleIncomingGuestLink } from './views/connect-view.js';
-import { cleanupSession, startHostRtc, resetHostRtcState, attachOperator, dropOperator, clearPendingOperators, rehomeOperators, routeOperatorSignal, updateSeenStatus } from './session-media.js';
+import { cleanupSession, startHostRtc, resetHostRtcState, attachOperator, dropOperator, clearPendingOperators, rehomeOperators, routeOperatorSignal, updateSeenStatus, registerClientShow } from './session-media.js';
 import { listenChatWidgetOut } from './session-services.js';
+registerClientShow(clientShow); // CS-2: разрыв цикла session-media ↔ client-view
 listenChatWidgetOut(); // маршрут ответов из чат-виджета в DC чата
 import { checkForUpdate, openFirstRun, updateServerChip, onLocaleChanged, onServerChanged, setOnFirstRunClosed, applyTheme, toggleTheme } from './settings.js';
 

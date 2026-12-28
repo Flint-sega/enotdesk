@@ -104,4 +104,24 @@ test('граф импортов рендерера: только относит�
   assert.ok(graph.includes(path.join('client', 'lib', 'term-protocol.mjs')), 'в графе нет term-protocol.mjs');
   assert.ok(!graph.includes(path.join('client', 'lib', 'term.mjs')),
     'lib/term.mjs (node:child_process) не должен быть в графе рендерера — только term-protocol.mjs');
+
+  // CS-2: в графе ES-модулей рендерера не должно быть циклических импортов
+  const adj = new Map();
+  for (const rel of graph) {
+    const abs = path.join(ROOT, rel);
+    const src = readFileSync(abs, 'utf8');
+    adj.set(abs, staticSpecifiers(src).map((s) => resolveSpecifier(abs, s)));
+  }
+  const color = new Map(); // 0/undef=unvisited, 1=visiting, 2=done
+  const dfs = (u, stack) => {
+    color.set(u, 1);
+    for (const v of adj.get(u) ?? []) {
+      if (color.get(v) === 1) {
+        assert.fail(`найден цикл импортов в рендерере: ${[...stack, v].map((p) => path.relative(ROOT, p)).join(' -> ')}`);
+      }
+      if (!color.get(v)) dfs(v, [...stack, v]);
+    }
+    color.set(u, 2);
+  };
+  for (const u of adj.keys()) if (!color.get(u)) dfs(u, [u]);
 });

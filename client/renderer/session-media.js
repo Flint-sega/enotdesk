@@ -13,9 +13,12 @@ import { summarizeStats } from '../lib/rtc-stats.mjs';
 import { nextTarget, TOP_BITRATE } from '../lib/adaptive-bitrate.mjs';
 import { supportsSystemAudio, audioStateMessage } from '../lib/audio-policy.mjs';
 import { parseVideoProfileCommand, sortCodecPreferences } from '../lib/video-profile.mjs';
-// Цикл client-view ↔ session-media безопасен: client-view берёт cleanupSession
-// только во время исполнения, здесь clientShow — тоже.
-import { clientShow } from './views/client-view.js';
+// Медиатор смены экрана клиента (CS-2, ADR 0047): регистрируется из app.js,
+// чтобы разорвать цикл импортов session-media.js ↔ views/client-view.js.
+let clientShow = () => {};
+export function registerClientShow(fn) {
+  if (typeof fn === 'function') clientShow = fn;
+}
 
 // Пауза трансляции: чёрные кадры оператору, явный статус у клиента + синхронное гашение аудио (0C-3).
 let streamPaused = false;
