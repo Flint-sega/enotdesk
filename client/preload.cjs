@@ -126,6 +126,9 @@ contextBridge.exposeInMainWorld('enot', {
   // Самодиагностика подключения и безопасный экспорт отчёта (ADR 0044)
   runDiagnostics: () => ipcRenderer.invoke('enot:runDiagnostics'),
   exportDiagnostics: (reportText) => ipcRenderer.invoke('enot:exportDiagnostics', String(reportText ?? '')),
+  // Прозрачное SHA-256 самообновление (Волна 4)
+  checkSelfUpdate: () => ipcRenderer.invoke('enot:checkSelfUpdate'),
+  installUpdate: () => ipcRenderer.invoke('enot:installUpdate'),
   // Установка машины (службы агента) из клиента (ADR 0029): main скачивает
   // setup и запускает install-скрипт с UAC; ответ {ok, reason?, log?}
   installAgentService: (code) => ipcRenderer.invoke('enot:installAgentService', { code }),

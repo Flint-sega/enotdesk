@@ -50,6 +50,7 @@ import { createVideoHost } from './lib/video-host.mjs';
 import { inputEventToCommands } from './lib/input-translate.mjs';
 import { resolveConsoleUser, noNewPrivs } from './lib/console-user.mjs';
 import { UPDATE_REPO, updateFeedUrl, notifyFeedName, updateDecision, updateInstallDecision, agentUpdatePolicy } from './lib/updater.mjs';
+import { checkManifestUpdate, downloadAndVerifyUpdate, applyDownloadedUpdate } from './lib/self-update.mjs';
 import { isNewerVersion } from './lib/version-check.mjs';
 import { t, setLocale } from './lib/i18n.mjs';
 import { createSvcDiag, envDiagSlice, maskJoinTokens } from './lib/svc-diag.mjs';
@@ -3350,6 +3351,75 @@ function registerIpc() {
   ipcMain.handle('enot:runDiagnostics', async (e) => {
     guard(e);
     return runDiagnosticsSnapshot();
+  });
+
+  // Волна 4: прозрачное SHA-256 самообновление (primary сервер → GitHub Releases, SEC-010 подтверждение).
+  ipcMain.handle('enot:checkSelfUpdate', async (e) => {
+    guard(e);
+    const currentVersion = app.isPackaged ? app.getVersion() : pkg.version;
+    return checkManifestUpdate({
+      currentVersion,
+      platform: process.platform,
+      arch: process.arch,
+      serverUrl: settings.serverUrl,
+      allowHttpPrimary: settings.allowInsecureHttp === true,
+    });
+  });
+
+  ipcMain.handle('enot:installUpdate', async (e) => {
+    guard(e);
+    if (gate.isOpen()) return { ok: false, reason: 'session-active' };
+    const currentVersion = app.isPackaged ? app.getVersion() : pkg.version;
+    const info = await checkManifestUpdate({
+      currentVersion,
+      platform: process.platform,
+      arch: process.arch,
+      serverUrl: settings.serverUrl,
+      allowHttpPrimary: settings.allowInsecureHttp === true,
+    });
+    if (!info.ok) return { ok: false, reason: info.reason || 'manifest-unreachable' };
+    if (!info.update) return { ok: true, mode: 'up-to-date', version: info.version };
+
+    // SEC-010: явное подтверждение пользователем перед скачиванием и установкой
+    let confirmed = false;
+    try {
+      const dlg = await dialog.showMessageBox(win, {
+        type: 'info',
+        message: t('update.installAsk', { version: info.version }),
+        buttons: [t('update.installConfirm'), t('update.installLater')],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+      confirmed = dlg.response === 0;
+    } catch { /* диалог недоступен — остаёмся на отмене */ }
+    if (!confirmed) return { ok: false, canceled: true };
+
+    if (process.platform === 'win32' && activeUpdater && updateOnQuitVersion) {
+      updateOnQuitVersion = info.version;
+      app.quit();
+      return { ok: true, mode: 'win-updater', version: info.version };
+    }
+
+    const dl = await downloadAndVerifyUpdate({
+      baseUrl: info.baseUrl,
+      entry: info.entry,
+      allowHttp: info.allowHttp === true,
+    });
+    if (!dl.ok) return { ok: false, reason: dl.reason || 'sha256-mismatch' };
+
+    if (process.platform === 'win32') {
+      await shell.openPath(dl.filePath);
+      return { ok: true, mode: 'opened-installer', version: info.version, filePath: dl.filePath };
+    }
+    const applied = await applyDownloadedUpdate({
+      platform: process.platform,
+      filePath: dl.filePath,
+      execPath: process.execPath,
+      openPath: (p) => shell.openPath(p),
+      copyClipboard: (cmd) => clipboard.writeText(cmd),
+    });
+    return { ...applied, version: info.version };
   });
 
   ipcMain.handle('enot:exportDiagnostics', async (e, reportText) => {

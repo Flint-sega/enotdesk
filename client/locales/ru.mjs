@@ -1287,4 +1287,14 @@ export default {
   "fm.sortName": "По имени",
   "fm.sortSize": "По размеру",
   "fm.sortDate": "По дате",
+
+  // Волна 4 (v1.2.0): прозрачное SHA-256 самообновление
+  "update.checkBtn": "Проверить обновления",
+  "update.checking": "Проверяем обновления…",
+  "update.upToDate": "У вас установлена последняя версия EnotDesk.",
+  "update.installing": "Скачиваем и проверяем SHA-256…",
+  "update.appliedRestart": "Обновление {version} установлено — перезапустите EnotDesk.",
+  "update.openedDmg": "Проверенный установщик открыт — завершите установку.",
+  "update.sudoCopied": "Команда обновления скопирована в буфер обмена — выполните её в терминале.",
+  "update.failed": "Не удалось обновить: {reason}",
 };

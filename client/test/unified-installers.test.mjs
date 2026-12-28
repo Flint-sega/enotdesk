@@ -49,6 +49,7 @@ test('make-install-manifest: собирает SHA-256 всех payload-паке�
   fs.writeFileSync(path.join(dist, 'EnotDesk-win-x64-payload.exe'), 'WIN64-BYTES');
   fs.writeFileSync(path.join(dist, 'EnotDesk-win-ia32-payload.exe'), 'WIN32-BYTES');
   fs.writeFileSync(path.join(dist, 'EnotDesk-linux-x64-payload.tar.gz'), 'LIN64-BYTES');
+  fs.writeFileSync(path.join(dist, 'EnotDesk-mac-universal.dmg'), 'MAC-UNI-BYTES');
   fs.writeFileSync(path.join(dist, 'EnotDesk-Setup.exe'), 'SETUP-STUB');
   fs.writeFileSync(path.join(dist, 'random-ignore.bin'), 'IGNORED');
 
@@ -58,7 +59,9 @@ test('make-install-manifest: собирает SHA-256 всех payload-паке�
   assert.equal(path.basename(manifestPath), MANIFEST_NAME);
   assert.equal(manifest.schema, 1);
   assert.equal(manifest.version, '1.1.0');
-  assert.deepEqual(Object.keys(manifest.targets).sort(), ['linux-x64', 'win-ia32', 'win-x64']);
+  assert.deepEqual(Object.keys(manifest.targets).sort(), ['linux-x64', 'mac-universal', 'win-ia32', 'win-x64']);
+  assert.equal(manifest.targets['mac-universal'].minOs, '13.0');
+  assert.equal(manifest.targets['mac-universal'].sha256, crypto.createHash('sha256').update('MAC-UNI-BYTES').digest('hex'));
   assert.equal(manifest.targets['win-x64'].electron, '44.9.3');
   assert.equal(manifest.targets['win-ia32'].electron, ELECTRON_IA32_VERSION);
   assert.equal(manifest.targets['win-x64'].sha256, crypto.createHash('sha256').update('WIN64-BYTES').digest('hex'));

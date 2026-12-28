@@ -51,11 +51,11 @@ jobs:
       - name: Sync version from tag
         shell: bash
         run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
-      # Подпись собственным сертификатом проекта (ADR 0037): если в секретах есть
-      # MAC_SELF_SIGN_P12 (base64 .p12) и MAC_SELF_SIGN_PASSWORD — временный
-      # keychain, build/mac-self-sign.cjs подписывает .app в afterPack, гейт
-      # проверяет подпись внутри zip. Без секретов сборка, как раньше, без подписи.
-      - name: Import self-sign certificate (macOS)
+      # Подпись собственным сертификатом проекта (ADR 0037 + Волна 4): если в секретах есть
+      # MAC_SELF_SIGN_P12 (base64 .p12) и MAC_SELF_SIGN_PASSWORD — пароль кладётся в
+      # chmod 600 файл ENOT_MAC_SIGN_PASS_FILE, а build-mac-unified.mjs поднимает временный
+      # keychain и гарантированно удаляет его в finally.
+      - name: Prepare self-sign pass file (macOS)
         if: runner.os == 'macOS'
         shell: bash
         env:
@@ -63,20 +63,20 @@ jobs:
           MAC_SELF_SIGN_PASSWORD: ${{ secrets.MAC_SELF_SIGN_PASSWORD }}
         run: |
           if [ -z "$MAC_SELF_SIGN_P12" ] || [ -z "$MAC_SELF_SIGN_PASSWORD" ]; then echo "сертификата нет — mac-сборка без подписи"; exit 0; fi
-          KC="$RUNNER_TEMP/enot-sign.keychain-db"; KP="$(openssl rand -hex 16)"
-          printf '%s' "$MAC_SELF_SIGN_P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
-          security create-keychain -p "$KP" "$KC"
-          security set-keychain-settings -lut 3600 "$KC"
-          security unlock-keychain -p "$KP" "$KC"
-          security import "$RUNNER_TEMP/sign.p12" -k "$KC" -P "$MAC_SELF_SIGN_PASSWORD" -T /usr/bin/codesign >/dev/null
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KP" "$KC" >/dev/null
-          rm -f "$RUNNER_TEMP/sign.p12"
-          echo "ENOT_MAC_SIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          (umask 077 && printf '%s' "$MAC_SELF_SIGN_PASSWORD" > "$RUNNER_TEMP/enot-mac-sign.pass")
+          (umask 077 && printf '%s' "$MAC_SELF_SIGN_P12" | base64 --decode > "$RUNNER_TEMP/enot-mac-sign.p12")
+          echo "ENOT_MAC_SIGN_P12=$RUNNER_TEMP/enot-mac-sign.p12" >> "$GITHUB_ENV"
+          echo "ENOT_MAC_SIGN_PASS_FILE=$RUNNER_TEMP/enot-mac-sign.pass" >> "$GITHUB_ENV"
           echo "ENOT_MAC_SIGN_IDENTITY=EnotDesk Project Signing" >> "$GITHUB_ENV"
+          echo "ENOT_MAC_SIGNED=1" >> "$GITHUB_ENV"
       - name: Pack (macOS universal dmg — arm64 + x64)
         if: runner.os == 'macOS'
         shell: bash
         run: ENOT_BAKED_SERVER_URL="$ENOT_SERVER_URL" node scripts/build-mac-unified.mjs
+      - name: Cleanup self-sign temp files (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/enot-mac-sign.pass" "$RUNNER_TEMP/enot-mac-sign.p12"
       - name: "Gate: подпись и universal-архитектуры mac-сборки"
         if: runner.os == 'macOS'
         shell: bash
@@ -91,7 +91,7 @@ jobs:
           echo "$ARCHS" | grep -q 'arm64'
           test -f "$MNT/EnotDesk.app/Contents/Resources/app.asar.unpacked/node_modules/@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node"
           test -f "$MNT/EnotDesk.app/Contents/Resources/app.asar.unpacked/node_modules/@koromix/koffi-darwin-x64/darwin_x64/koffi.node"
-          if [ -n "${ENOT_MAC_SIGN_KEYCHAIN:-}" ]; then
+          if [ "${ENOT_MAC_SIGNED:-0}" = "1" ]; then
             codesign --verify --deep --strict "$MNT/EnotDesk.app"
             codesign -dr - "$MNT/EnotDesk.app" 2>&1 | grep -q 'certificate root = H"'
           fi

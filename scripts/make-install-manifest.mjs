@@ -33,9 +33,14 @@ export const PAYLOAD_SPECS = Object.freeze({
     file: 'EnotDesk-linux-arm64-payload.tar.gz',
     electron: ELECTRON_MAIN_VERSION,
   },
+  'mac-universal': {
+    file: 'EnotDesk-mac-universal.dmg',
+    electron: ELECTRON_MAIN_VERSION,
+    minOs: '13.0',
+  },
 });
 
-export const PAYLOAD_FILE_RE = /^EnotDesk-(?:win-(?:x64|ia32)-payload\.exe|linux-(?:x64|arm64)-payload\.tar\.gz)$/;
+export const PAYLOAD_FILE_RE = /^EnotDesk-(?:win-(?:x64|ia32)-payload\.exe|linux-(?:x64|arm64)-payload\.tar\.gz|mac-universal\.dmg)$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
 
 export function hashFile(filePath, algo = 'sha256', enc = 'hex') {

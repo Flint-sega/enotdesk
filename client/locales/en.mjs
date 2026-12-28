@@ -1287,4 +1287,14 @@ export default {
   "fm.sortName": "Name",
   "fm.sortSize": "Size",
   "fm.sortDate": "Date",
+
+  // Wave 4 (v1.2.0): transparent SHA-256 self-update
+  "update.checkBtn": "Check for updates",
+  "update.checking": "Checking for updates…",
+  "update.upToDate": "You already have the latest version of EnotDesk.",
+  "update.installing": "Downloading & verifying SHA-256…",
+  "update.appliedRestart": "Update {version} installed — restart EnotDesk to finish.",
+  "update.openedDmg": "Verified installer opened — complete the installation.",
+  "update.sudoCopied": "Update command copied to clipboard — run it in your terminal.",
+  "update.failed": "Update failed: {reason}",
 };

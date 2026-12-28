@@ -56,7 +56,10 @@
         <button id="btn-account-logout" class="btn btn-xs ghost-btn" type="button" data-i18n="auth.signOut">Выйти</button>
       </div>
     </div>
-    <p id="update-banner" class="update-banner hidden" role="status"></p>
+    <div id="update-banner" class="update-banner hidden" role="status">
+      <span id="update-banner-text"></span>
+      <button id="btn-update-now" class="btn btn-xs hidden" type="button" data-i18n="update.installConfirm">Обновить сейчас</button>
+    </div>
 
     <!-- Разделённые экраны (ADR 0042): на главном экране — только «Этот компьютер»,
          исходящие подключения и списки — на отдельной вкладке «Подключиться». -->
@@ -414,6 +417,7 @@
         <p id="settings-error" class="err-text" role="alert"></p>
         <div class="row gap">
           <button id="btn-settings-save" class="cta" type="button" data-i18n="settings.save">Сохранить и проверить</button>
+          <button id="btn-settings-check-update" class="btn ghost-btn" type="button" data-i18n="update.checkBtn">Проверить обновления</button>
           <button id="btn-settings-close" class="btn" type="button" data-i18n="settings.close">Закрыть</button>
         </div>
         <p id="perm-report" class="note"></p>

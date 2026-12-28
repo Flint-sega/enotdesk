@@ -182,8 +182,7 @@ async function checkHealth() {
     if (min) {
       const s = await enot.getSettings().catch(() => null);
       if (s?.version && isNewerVersion(s.version, min)) {
-        text($('update-banner'), t('settings.clientTooOld', { version: min }));
-        show($('update-banner'));
+        showUpdateBanner(t('settings.clientTooOld', { version: min }), true);
       }
     }
     return { ok, version, error: ok ? null : t('settings.serverBad') };
@@ -264,6 +263,62 @@ $('btn-settings-save').addEventListener('click', async () => {
   }
 });
 
+function showUpdateBanner(message, canInstall = false) {
+  text($('update-banner-text'), message);
+  (canInstall ? show : hide)($('btn-update-now'));
+  show($('update-banner'));
+}
+
+async function runSelfUpdateInstall(triggerBtn, statusEl) {
+  setBusy(triggerBtn, true, t('update.installing'));
+  try {
+    const r = await enot.installUpdate?.();
+    if (r?.canceled) return;
+    if (!r?.ok) {
+      const msg = t('update.failed', { reason: r?.reason || 'unknown' });
+      if (statusEl) text(statusEl, msg);
+      else showUpdateBanner(msg, true);
+      return;
+    }
+    let doneMsg = t('update.appliedRestart', { version: r.version || '' });
+    if (r.mode === 'up-to-date') doneMsg = t('update.upToDate');
+    else if (r.mode === 'opened-dmg' || r.mode === 'opened-installer') doneMsg = t('update.openedDmg');
+    else if (r.mode === 'sudo-command' || r.mode === 'manual-local') doneMsg = t('update.sudoCopied');
+    if (statusEl) text(statusEl, doneMsg);
+    showUpdateBanner(doneMsg, false);
+  } catch (err) {
+    const msg = t('update.failed', { reason: err?.message || 'error' });
+    if (statusEl) text(statusEl, msg);
+  } finally {
+    setBusy(triggerBtn, false);
+  }
+}
+
+$('btn-update-now')?.addEventListener('click', () => {
+  void runSelfUpdateInstall($('btn-update-now'), null);
+});
+
+$('btn-settings-check-update')?.addEventListener('click', async () => {
+  const btn = $('btn-settings-check-update');
+  setBusy(btn, true, t('update.checking'));
+  text($('settings-error'), '');
+  try {
+    const info = await enot.checkSelfUpdate?.();
+    if (!info?.ok) {
+      text($('settings-status'), t('update.failed', { reason: info?.reason || 'unreachable' }));
+      return;
+    }
+    if (!info.update) {
+      text($('settings-status'), t('update.upToDate'));
+      return;
+    }
+    showUpdateBanner(t('settings.updateBanner', { version: info.version }), true);
+    await runSelfUpdateInstall(btn, $('settings-status'));
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
 // Баннер «доступна новая версия»: сравниваем свою версию со сборками на сервере.
 // Сетевые сбои молча игнорируются — баннер не критичен.
 export async function checkForUpdate(currentVersion) {
@@ -272,19 +327,17 @@ export async function checkForUpdate(currentVersion) {
     if (res.status !== 200 || !Array.isArray(res.body?.items)) return;
     const latest = latestVersionFrom(res.body.items.map((f) => f.name));
     if (latest && currentVersion && isNewerVersion(currentVersion, latest)) {
-      text($('update-banner'), t('settings.updateBanner', { version: latest }));
-      show($('update-banner'));
+      showUpdateBanner(t('settings.updateBanner', { version: latest }), true);
     }
   } catch { /* не критично */ }
 }
 
-// Автообновление через GitHub Releases (история 34): main решает сам и сообщает
+// Автообновление через GitHub Releases (история 34 + Волна 4): main решает сам и сообщает
 // сюда. auto=true — сборка скачается и применится при перезапуске; auto=false —
-// платформа не умеет автоустановку (портативный .exe Windows), только уведомление.
+// кнопка «Обновить сейчас» запускает прозрачное SHA-256 обновление через манифест.
 enot.onUpdate?.(({ version, auto }) => {
   if (!version) return;
-  text($('update-banner'), t(auto ? 'update.autoBanner' : 'update.manualBanner', { version }));
-  show($('update-banner'));
+  showUpdateBanner(t(auto ? 'update.autoBanner' : 'update.manualBanner', { version }), true);
 });
 
 // ---------- первый запуск (ADR 0042): чек-лист разрешений ОС + статус сервера ----------
