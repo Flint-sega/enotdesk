@@ -152,14 +152,15 @@ test('Host Mini-HUD: sandboxed preload, строгий CSP и очистка п�
   const hudHtml = read('client/renderer/session-hud.html');
   const hudPreload = read('client/renderer/session-hud-preload.cjs');
   const mainJs = read('client/main.mjs');
+  const hudWinJs = read('client/main/hud-window.mjs');
   const mediaJs = read('client/renderer/session-media.js');
 
   assert.match(hudHtml, /default-src 'none'; script-src 'self'; style-src 'self'/);
   assert.doesNotMatch(hudHtml, /unsafe-inline/);
   assert.match(hudPreload, /exposeInMainWorld\('enotHud'/);
-  assert.match(mainJs, /session-hud-preload\.cjs/);
-  assert.match(mainJs, /contextIsolation: true, nodeIntegration: false, sandbox: true/);
-  assert.match(mainJs, /setWindowOpenHandler\(\(\) => \(\{ action: 'deny' \}\)\)/);
+  assert.match(hudWinJs, /session-hud-preload\.cjs/);
+  assert.match(hudWinJs, /contextIsolation: true, nodeIntegration: false, sandbox: true/);
+  assert.match(hudWinJs, /setWindowOpenHandler\(\(\) => \(\{ action: 'deny' \}\)\)/);
   assert.match(mainJs, /destroySessionHud\(\)/);
   assert.match(mediaJs, /enot\.hudClose\?\.\(\)/);
 });

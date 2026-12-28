@@ -202,13 +202,13 @@ test('build-mac-unified: prepareMacSigningEnv читает пароль из ENO
 });
 
 test('self-update: контракты preload, main SEC-010 confirmation и UI кнопок', () => {
-  const mainJs = read('client/main.mjs');
+  const diagIpc = read('client/main/diagnostics-ipc.mjs');
   const preload = read('client/preload.cjs');
   const html = read('client/renderer/index.html');
   assert.match(preload, /installUpdate:\s*\(\) => ipcRenderer\.invoke\('enot:installUpdate'\)/);
   assert.match(preload, /checkSelfUpdate:\s*\(\) => ipcRenderer\.invoke\('enot:checkSelfUpdate'\)/);
-  assert.match(mainJs, /ipcMain\.handle\('enot:installUpdate'/);
-  assert.match(mainJs, /dialog\.showMessageBox\(win/);
+  assert.match(diagIpc, /ipcMain\.handle\('enot:installUpdate'/);
+  assert.match(diagIpc, /dialog\.showMessageBox\(win/);
   assert.ok(html.includes('id="btn-update-now"'));
   assert.ok(html.includes('id="btn-settings-check-update"'));
 });

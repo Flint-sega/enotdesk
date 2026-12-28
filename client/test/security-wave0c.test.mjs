@@ -44,9 +44,10 @@ test('0C-1, 0C-2, 0C-3, 0C-8: main.mjs закрывает join bypass, роти�
   assert.match(MAIN_SRC, /if \(hostStreamPaused && !wasPaused\)[\s\S]{0,250}nativeInput\.end\(\)/);
   assert.match(MAIN_SRC, /else if \(!hostStreamPaused && wasPaused\)[\s\S]{0,200}clipEchoGuard\.seed/);
 
-  // 0C-8: disableWebInstaller = true и gate.isOpen() для hostToken в runDiagnosticsSnapshot
+  // 0C-8: disableWebInstaller = true и gate.isOpen() для hostToken в runDiagnosticsSnapshot (CS-4: client/main/diagnostics-ipc.mjs)
   assert.ok((MAIN_SRC.match(/autoUpdater\.disableWebInstaller = true/g)?.length ?? 0) >= 2);
-  assert.match(MAIN_SRC, /\(gate\.isOpen\(\) && api\.hostToken\) \? api\.hostToken : null/);
+  const DIAG_IPC_SRC = fs.readFileSync(path.join(import.meta.dirname, '..', 'main', 'diagnostics-ipc.mjs'), 'utf8');
+  assert.match(DIAG_IPC_SRC, /\(gate\.isOpen\(\) && api\.hostToken\) \? api\.hostToken : null/);
 });
 
 test('0C-4: annotate rate-limiter режет флуд clear и draw/end; осиротевший draw/end не создаёт штрих', () => {

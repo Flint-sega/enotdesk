@@ -10,7 +10,6 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn as nodeSpawn, execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
-import WebSocket from 'ws';
 import { createApi } from './lib/api.mjs';
 import { createSignalClient } from './lib/signal.mjs';
 import { createInputGate } from './lib/protocol.mjs';
@@ -50,7 +49,8 @@ import { createVideoHost } from './lib/video-host.mjs';
 import { inputEventToCommands } from './lib/input-translate.mjs';
 import { resolveConsoleUser, noNewPrivs } from './lib/console-user.mjs';
 import { UPDATE_REPO, updateFeedUrl, notifyFeedName, updateDecision, updateInstallDecision, agentUpdatePolicy } from './lib/updater.mjs';
-import { checkManifestUpdate, downloadAndVerifyUpdate, applyDownloadedUpdate } from './lib/self-update.mjs';
+import { registerDiagnosticsAndUpdateIpc } from './main/diagnostics-ipc.mjs';
+import { createSessionHudController } from './main/hud-window.mjs';
 import { isNewerVersion } from './lib/version-check.mjs';
 import { t, setLocale } from './lib/i18n.mjs';
 import { createSvcDiag, envDiagSlice, maskJoinTokens } from './lib/svc-diag.mjs';
@@ -64,7 +64,6 @@ import { gdmVideoStatus } from './lib/gdm-status.mjs';
 import { applyDesktopEntry } from './lib/desktop-entry.mjs';
 import { createClipEchoGuard } from './lib/clipboard-sync.mjs';
 import { parseAnnotateMessage, createAnnotateRateLimiter } from './lib/annotate.mjs';
-import { formatDiagnosticsReport, tailLogLines } from './lib/diagnostics.mjs';
 
 // Вехи старта (мс от начала процесса, performance.now): смоук печатает их строкой
 // SMOKE timing — замер «до/после» оптимизаций запуска без внешних инструментов.
@@ -1393,89 +1392,25 @@ function destroyChatWidget() {
 }
 
 // ---------------------------------------------------------------------------
-// Host Mini-HUD (Волна 2): компактная плавающая пилюля 360×48 (сворачивается
-// в 48×48) в верхней части экрана во время активного сеанса. Строгий харденинг:
-// sandbox: true, contextIsolation: true, nodeIntegration: false, CSP без inline,
-// will-navigate & setWindowOpenHandler deny, автоуборка в finishSignal/quit.
+// Host Mini-HUD (Волна 2, вынесено в client/main/hud-window.mjs, CS-4)
 // ---------------------------------------------------------------------------
-let sessionHudWin = null;
-let sessionHudLoaded = false;
-let sessionHudLastState = null;
-
-function positionSessionHud(w, width = 360) {
-  try {
-    const wa = screen.getPrimaryDisplay().workArea;
-    const x = Math.round(wa.x + (wa.width - width) / 2);
-    const y = Math.round(wa.y + 12);
-    w.setBounds({ x, y, width, height: 48 });
-  } catch { /* дефолтная позиция */ }
-}
-
-function createSessionHud() {
-  if (SMOKE || AGENT) return null;
-  if (sessionHudWin && !sessionHudWin.isDestroyed()) return sessionHudWin;
-  sessionHudWin = new BrowserWindow({
-    width: 360, height: 48,
-    show: false, frame: false, resizable: false, movable: true,
-    alwaysOnTop: true, skipTaskbar: true, focusable: true,
-    title: 'EnotDesk HUD',
-    webPreferences: {
-      preload: path.join(import.meta.dirname, 'renderer', 'session-hud-preload.cjs'),
-      contextIsolation: true, nodeIntegration: false, sandbox: true,
-      backgroundThrottling: false, spellcheck: false,
-    },
+let sessionHud = null;
+function ensureSessionHudController(guardFn) {
+  sessionHud ??= createSessionHudController({
+    BrowserWindow, screen, ipcMain, guard: guardFn, t, bootLog,
+    clientDir: import.meta.dirname,
+    isSmoke: SMOKE,
+    isAgent: AGENT,
+    getWin: () => win,
+    getGate: () => gate,
+    getSignalRole: () => signalRole,
+    effectiveTheme,
+    sendToRenderer,
   });
-  positionSessionHud(sessionHudWin, 360);
-  sessionHudWin.webContents.on('will-navigate', (ev) => ev.preventDefault());
-  sessionHudWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  sessionHudWin.webContents.on('render-process-gone', (_ev, details) => {
-    bootLog.write('session-hud', `render-process-gone ${JSON.stringify(details)}`);
-    destroySessionHud();
-  });
-  sessionHudWin.on('closed', () => { sessionHudWin = null; sessionHudLoaded = false; });
-  sessionHudWin.webContents.once('did-finish-load', () => {
-    sessionHudLoaded = true;
-    if (sessionHudLastState && sessionHudWin && !sessionHudWin.isDestroyed()) {
-      sessionHudWin.webContents.send('enot:hud-state', sessionHudLastState);
-      sessionHudWin.showInactive();
-    }
-  });
-  sessionHudWin.loadFile(path.join(import.meta.dirname, 'renderer', 'session-hud.html')).catch(() => destroySessionHud());
-  return sessionHudWin;
+  return sessionHud;
 }
-
-function updateSessionHud(payload = {}) {
-  if (SMOKE || AGENT || !gate.isOpen() || signalRole !== 'host') return;
-  const st = {
-    theme: effectiveTheme(),
-    operator: typeof payload.operator === 'string' ? payload.operator.slice(0, 80) : '—',
-    startedAt: Number.isFinite(payload.startedAt) ? payload.startedAt : Date.now(),
-    paused: payload.paused === true,
-    audioLive: payload.audioLive === true,
-    labels: {
-      pause: t(payload.paused ? 'client.showScreen' : 'client.hideScreen'),
-      audio: t(payload.audioLive ? 'hud.muteAudio' : 'hud.unmuteAudio'),
-      chat: t('hud.chat'),
-      end: t('client.endSession'),
-      collapse: t('hud.collapse'),
-      expand: t('hud.expand'),
-    },
-  };
-  sessionHudLastState = st;
-  const w = createSessionHud();
-  if (w && sessionHudLoaded && !w.isDestroyed()) {
-    w.webContents.send('enot:hud-state', st);
-    if (!w.isVisible()) w.showInactive();
-  }
-}
-
 function destroySessionHud() {
-  if (sessionHudWin && !sessionHudWin.isDestroyed()) {
-    try { sessionHudWin.destroy(); } catch { /* уже закрыто */ }
-  }
-  sessionHudWin = null;
-  sessionHudLoaded = false;
-  sessionHudLastState = null;
+  sessionHud?.destroy();
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,177 +1581,6 @@ function startClipWatcher() {
     }
   }, 1000);
   if (clipWatchTimer.unref) clipWatchTimer.unref();
-}
-
-// ---------------------------------------------------------------------------
-// Самодиагностика подключения (ADR 0044): проверка /health, WS /signal,
-// статуса TURN/RTC, прав ОС и безопасный хвост enotdesk-boot.log (все секреты
-// вырезаются в diagnostics.mjs).
-// ---------------------------------------------------------------------------
-function probeWsSignal(baseUrl, timeoutMs = 4000) {
-  return new Promise((resolve) => {
-    let wsUrl;
-    try {
-      wsUrl = new URL('/signal', baseUrl).toString().replace(/^http/, 'ws');
-    } catch (err) {
-      resolve({ ok: false, latencyMs: 0, detail: err?.message ?? 'bad-url' });
-      return;
-    }
-    const started = performance.now();
-    let settled = false;
-    let ws = null;
-    const done = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { ws?.terminate?.(); } catch { /* уже закрыт */ }
-      resolve({ ...result, latencyMs: Math.round(performance.now() - started) });
-    };
-    const timer = setTimeout(() => done({ ok: false, detail: 'timeout' }), timeoutMs);
-    try {
-      ws = new WebSocket(wsUrl, { handshakeTimeout: timeoutMs });
-      ws.once('open', () => {
-        try { ws.close(1000, 'diag'); } catch { /* ok */ }
-        done({ ok: true, detail: 'upgrade 101' });
-      });
-      ws.once('error', (err) => done({ ok: false, detail: String(err?.message ?? err) }));
-      ws.once('unexpected-response', (_req, res) => done({ ok: false, detail: `HTTP ${res?.statusCode ?? '?'}` }));
-    } catch (err) {
-      done({ ok: false, detail: String(err?.message ?? err) });
-    }
-  });
-}
-
-async function runDiagnosticsSnapshot() {
-  const generatedAt = new Date().toISOString();
-  const version = app.isPackaged ? app.getVersion() : (pkg.version ?? '?');
-  const checks = [];
-
-  // 1. HTTP(S) /api/v1/health
-  const hStart = performance.now();
-  let healthOk = false;
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4000);
-    try {
-      const res = await fetch(new URL('/api/v1/health', settings.serverUrl), { signal: ctrl.signal, redirect: 'error' });
-      const latencyMs = Math.round(performance.now() - hStart);
-      const body = await res.json().catch(() => null);
-      if (res.ok && body?.ok) {
-        healthOk = true;
-        const extras = [`v${body.version ?? '?'}`];
-        if (typeof body.guestHelp === 'boolean') extras.push(`guestHelp=${body.guestHelp}`);
-        if (body.minClientVersion) extras.push(`minClient=${body.minClientVersion}`);
-        checks.push({ id: 'health', label: t('diag.checkHealth'), status: 'ok', latencyMs, detail: extras.join(', ') });
-      } else {
-        checks.push({ id: 'health', label: t('diag.checkHealth'), status: 'fail', latencyMs, detail: `HTTP ${res.status}` });
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch (err) {
-    checks.push({ id: 'health', label: t('diag.checkHealth'), status: 'fail', latencyMs: Math.round(performance.now() - hStart), detail: String(err?.message ?? err) });
-  }
-
-  // 2. WebSocket /signal
-  const wsRes = await probeWsSignal(settings.serverUrl, 4000);
-  checks.push({
-    id: 'ws',
-    label: t('diag.checkSignal'),
-    status: wsRes.ok ? 'ok' : 'fail',
-    latencyMs: wsRes.latencyMs,
-    detail: wsRes.detail,
-  });
-
-  // 3. ICE / TURN (0C-8: hostToken передаётся только при активном approved-сеансе gate.isOpen())
-  const diagUrls = operatorWindowUrls(settings.serverUrl);
-  const rtcToken = (desktopAuth?.token && diagUrls && desktopAuth.origin === diagUrls.origin)
-    ? desktopAuth.token
-    : ((gate.isOpen() && api.hostToken) ? api.hostToken : null);
-  if (rtcToken && healthOk) {
-    const rStart = performance.now();
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 4000);
-      try {
-        const res = await fetch(new URL('/api/v1/rtc-config', settings.serverUrl), {
-          headers: { authorization: `Bearer ${rtcToken}` },
-          signal: ctrl.signal,
-          redirect: 'error',
-        });
-        const latencyMs = Math.round(performance.now() - rStart);
-        const body = await res.json().catch(() => null);
-        if (res.ok && Array.isArray(body?.iceServers)) {
-          let stun = 0;
-          let turn = 0;
-          for (const srv of body.iceServers) {
-            const urls = Array.isArray(srv?.urls) ? srv.urls : [srv?.urls];
-            for (const u of urls) {
-              if (typeof u !== 'string') continue;
-              if (u.startsWith('turn:') || u.startsWith('turns:')) turn += 1;
-              else if (u.startsWith('stun:')) stun += 1;
-            }
-          }
-          checks.push({
-            id: 'rtc',
-            label: t('diag.checkRtc'),
-            status: turn > 0 ? 'ok' : 'warn',
-            latencyMs,
-            detail: `STUN=${stun}, TURN=${turn}, policy=${body.iceTransportPolicy ?? 'all'}`,
-          });
-        } else {
-          checks.push({ id: 'rtc', label: t('diag.checkRtc'), status: 'warn', latencyMs, detail: `HTTP ${res.status}` });
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-    } catch (err) {
-      checks.push({ id: 'rtc', label: t('diag.checkRtc'), status: 'warn', latencyMs: Math.round(performance.now() - rStart), detail: String(err?.message ?? err) });
-    }
-  } else {
-    checks.push({ id: 'rtc', label: t('diag.checkRtc'), status: 'info', detail: t('diag.rtcNeedsSession') });
-  }
-
-  // 4. Права ОС и нативный ввод
-  const perms = permissionsReport();
-  const permIssues = [];
-  if (perms.platform === 'darwin' && perms.screenCapture !== 'granted') permIssues.push(`screen=${perms.screenCapture}`);
-  if (perms.platform === 'darwin' && perms.accessibility !== true) permIssues.push('accessibility=off');
-  if (perms.wayland) permIssues.push('wayland');
-  if (perms.nativeInput?.checked && !perms.nativeInput.available) permIssues.push(`input=${perms.nativeInput.reason ?? 'unavailable'}`);
-  checks.push({
-    id: 'perms',
-    label: t('diag.checkPerms'),
-    status: permIssues.length ? 'warn' : 'ok',
-    detail: permIssues.length ? permIssues.join(', ') : `${perms.platform} OK`,
-  });
-
-  let bootLogTail = '';
-  try {
-    if (bootLog.logFile) {
-      bootLogTail = tailLogLines(await fs.promises.readFile(bootLog.logFile, 'utf8'));
-    }
-  } catch { /* недоступен — оставим пустым */ }
-
-  const snapshot = {
-    generatedAt,
-    version,
-    electron: process.versions.electron,
-    node: process.versions.node,
-    locale: settings.locale,
-    theme: settings.theme,
-    platform: process.platform,
-    arch: process.arch,
-    osRelease: os.release(),
-    displaysCount: perms.displaysCount,
-    serverUrl: settings.serverUrl,
-    allowInsecureHttp: settings.allowInsecureHttp,
-    checks,
-    permissions: perms,
-    bootLogTail,
-  };
-  const reportText = formatDiagnosticsReport(snapshot, settings.locale);
-  return { ok: true, generatedAt, checks, reportText };
 }
 
 function chatWidgetPushState() {
@@ -2425,16 +2189,7 @@ function registerIpc() {
     configureDisplayMediaHandler(Boolean(selectedSource?.useSystemPicker));
     return { ok: true, enabled: captureWithAudio, supported: supportsSystemAudio(process.platform) };
   });
-  ipcMain.handle('enot:hudUpdate', (e, payload = {}) => {
-    guard(e);
-    updateSessionHud(payload);
-    return { ok: true };
-  });
-  ipcMain.handle('enot:hudClose', (e) => {
-    guard(e);
-    destroySessionHud();
-    return { ok: true };
-  });
+  ensureSessionHudController(guard).registerIpc();
   ipcMain.handle('enot:fm-in', (e, payload = {}) => {
     guard(e);
     const opKey = typeof payload?.opKey === 'string' && payload.opKey ? payload.opKey.slice(0, 80) : 'primary';
@@ -2451,26 +2206,6 @@ function registerIpc() {
     }
     const allowed = hostFm.setAllowed(Boolean(allow));
     return { ok: true, allowed };
-  });
-  const HUD_ACTIONS = new Set(['toggle-pause', 'toggle-audio', 'open-chat', 'end-session']);
-  ipcMain.on('enot:hud-action', (e, action) => {
-    if (!sessionHudWin || sessionHudWin.isDestroyed() || e.sender !== sessionHudWin.webContents) return;
-    if (typeof action !== 'string' || !HUD_ACTIONS.has(action)) return;
-    if (action === 'open-chat' && win && !win.isDestroyed()) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
-    sendToRenderer('enot:hud-action', action);
-  });
-  ipcMain.on('enot:hud-collapse', (e, collapsed) => {
-    if (!sessionHudWin || sessionHudWin.isDestroyed() || e.sender !== sessionHudWin.webContents) return;
-    try {
-      const b = sessionHudWin.getBounds();
-      const nextW = collapsed ? 48 : 360;
-      const nextX = Math.round(b.x + (b.width - nextW) / 2);
-      sessionHudWin.setBounds({ x: nextX, y: b.y, width: nextW, height: 48 });
-    } catch { /* ignore */ }
   });
 
   ipcMain.handle('enot:getSettings', (e) => {
@@ -3348,101 +3083,19 @@ function registerIpc() {
     try { annotateOverlayWin.hide(); } catch { /* уже скрыто */ }
   });
 
-  ipcMain.handle('enot:runDiagnostics', async (e) => {
-    guard(e);
-    return runDiagnosticsSnapshot();
-  });
-
-  // Волна 4: прозрачное SHA-256 самообновление (primary сервер → GitHub Releases, SEC-010 подтверждение).
-  ipcMain.handle('enot:checkSelfUpdate', async (e) => {
-    guard(e);
-    const currentVersion = app.isPackaged ? app.getVersion() : pkg.version;
-    return checkManifestUpdate({
-      currentVersion,
-      platform: process.platform,
-      arch: process.arch,
-      serverUrl: settings.serverUrl,
-      allowHttpPrimary: settings.allowInsecureHttp === true,
-    });
-  });
-
-  ipcMain.handle('enot:installUpdate', async (e) => {
-    guard(e);
-    if (gate.isOpen()) return { ok: false, reason: 'session-active' };
-    const currentVersion = app.isPackaged ? app.getVersion() : pkg.version;
-    const info = await checkManifestUpdate({
-      currentVersion,
-      platform: process.platform,
-      arch: process.arch,
-      serverUrl: settings.serverUrl,
-      allowHttpPrimary: settings.allowInsecureHttp === true,
-    });
-    if (!info.ok) return { ok: false, reason: info.reason || 'manifest-unreachable' };
-    if (!info.update) return { ok: true, mode: 'up-to-date', version: info.version };
-
-    // SEC-010: явное подтверждение пользователем перед скачиванием и установкой
-    let confirmed = false;
-    try {
-      const dlg = await dialog.showMessageBox(win, {
-        type: 'info',
-        message: t('update.installAsk', { version: info.version }),
-        buttons: [t('update.installConfirm'), t('update.installLater')],
-        defaultId: 0,
-        cancelId: 1,
-        noLink: true,
-      });
-      confirmed = dlg.response === 0;
-    } catch { /* диалог недоступен — остаёмся на отмене */ }
-    if (!confirmed) return { ok: false, canceled: true };
-
-    if (process.platform === 'win32' && activeUpdater && updateOnQuitVersion) {
-      updateOnQuitVersion = info.version;
-      app.quit();
-      return { ok: true, mode: 'win-updater', version: info.version };
-    }
-
-    const dl = await downloadAndVerifyUpdate({
-      baseUrl: info.baseUrl,
-      entry: info.entry,
-      allowHttp: info.allowHttp === true,
-    });
-    if (!dl.ok) return { ok: false, reason: dl.reason || 'sha256-mismatch' };
-
-    if (process.platform === 'win32') {
-      await shell.openPath(dl.filePath);
-      return { ok: true, mode: 'opened-installer', version: info.version, filePath: dl.filePath };
-    }
-    const applied = await applyDownloadedUpdate({
-      platform: process.platform,
-      filePath: dl.filePath,
-      execPath: process.execPath,
-      openPath: (p) => shell.openPath(p),
-      copyClipboard: (cmd) => clipboard.writeText(cmd),
-    });
-    return { ...applied, version: info.version };
-  });
-
-  ipcMain.handle('enot:exportDiagnostics', async (e, reportText) => {
-    guard(e);
-    const body = typeof reportText === 'string' ? reportText.slice(0, 256 * 1024) : '';
-    if (!body) return { ok: false, error: 'empty-report' };
-    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
-    const parent = win && !win.isDestroyed() ? win : undefined;
-    const picked = await dialog.showSaveDialog(parent, {
-      title: t('diag.exportTitle'),
-      defaultPath: path.join(app.getPath('desktop'), `enotdesk-diagnostics-${stamp}.txt`),
-      filters: [{ name: 'Text', extensions: ['txt', 'log'] }],
-    });
-    if (picked.canceled || !picked.filePath) return { ok: false, canceled: true };
-    const tmp = `${picked.filePath}.tmp.${process.pid}`;
-    try {
-      fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmp, picked.filePath);
-      return { ok: true, savedPath: picked.filePath };
-    } catch (err) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* ok */ }
-      return { ok: false, error: String(err?.message ?? err) };
-    }
+  registerDiagnosticsAndUpdateIpc({
+    ipcMain, app, dialog, shell, clipboard, guard, t,
+    getWin: () => win,
+    getSettings: () => settings,
+    getPkg: () => pkg,
+    getBootLog: () => bootLog,
+    getGate: () => gate,
+    getApi: () => api,
+    getDesktopAuth: () => desktopAuth,
+    permissionsReport,
+    getActiveUpdater: () => activeUpdater,
+    getUpdateOnQuitVersion: () => updateOnQuitVersion,
+    setUpdateOnQuitVersion: (v) => { updateOnQuitVersion = v; },
   });
 
   // One-click (R04): репорт {sessionId,password} на hub идёт из main — CSP
