@@ -119,10 +119,10 @@ test('rate limit: claim ограничен по sessionId, соседние се
     last = await api(base, 'POST', `/sessions/${reg.json.sessionId}/claim`, { token: admin.token, body: { password: 'неверный' } });
   }
   assert.equal(last.status, 429);
-  // per-ID лимит бьёт только по этому сеансу: другой sessionId отвечает обычным 400
+  // per-ID лимит бьёт только по этому сеансу: другой sessionId отвечает 403 bad_password
   const reg2 = await api(base, 'POST', '/sessions');
   const other = await api(base, 'POST', `/sessions/${reg2.json.sessionId}/claim`, { token: admin.token, body: { password: 'неверный' } });
-  assert.equal(other.status, 400);
+  assert.equal(other.status, 403);
 });
 
 test('body limit: слишком большой запрос — 413', async (t) => {
